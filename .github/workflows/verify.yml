@@ -1,0 +1,22 @@
+name: Rust verification
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --workspace --locked
+      - name: Build prover and verifier separately
+        run: |
+          cargo build --locked -p zkhol-cli
+          cargo build --locked -p zkhol-verifier
+          cargo tree -p zkhol-verifier -e features --prefix none > features.txt
+          if grep -E 'zkhol-backend|zkhol-store feature "storage"|zkhol-zk feature "prover"|zkhol-ir feature "lowering"|zkhol-hol feature "frontend"|zkhol-compute feature "evaluator"' features.txt; then exit 1; fi
+      - name: Cross-process policy verification
+        run: |
+          target/debug/zkhol prove examples/typedef.holp --statement-only -o expected.json
+          target/debug/zkhol prove examples/typedef.holp --max-segment-rows 1 -o sample.zkhol
+          target/debug/zkhol-verify sample.zkhol --statement expected.json
+          if target/debug/zkhol-verify sample.zkhol --statement expected.json --require-zk; then exit 1; fi
