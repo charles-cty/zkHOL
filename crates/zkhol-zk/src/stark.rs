@@ -1,5 +1,9 @@
 #[cfg(feature = "prover")]
 mod coset;
+#[cfg(feature = "prover")]
+mod prepare;
+#[cfg(feature = "prover")]
+pub(crate) use prepare::{Commitment, Plans};
 
 use crate::air::{ConstraintFolder, NUM_QUOTIENT_CHUNKS, eval_chip_full_air};
 #[cfg(feature = "prover")]
@@ -10,15 +14,13 @@ use crate::logup::ChipAuxTrace;
 use crate::merkle::{MerkleProof, MerkleTree};
 #[cfg(feature = "prover")]
 use coset::{Challenges, Coset, Deep};
-#[cfg(feature = "prover")]
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 #[cfg(feature = "prover")]
 use zkhol_backend::ComputeBackend;
-use zkhol_field::{BabyBear, Digest, Ext4, GENERATOR, Transcript, poseidon2_hash};
 #[cfg(feature = "prover")]
-use zkhol_field::{NttPlan, eval_poly_ext4};
+use zkhol_field::ntt::evaluate_columns;
+use zkhol_field::{BabyBear, Digest, Ext4, GENERATOR, Transcript, poseidon2_hash};
 #[cfg(feature = "prover")]
 use zkhol_ir::AstDigestLookup;
 use zkhol_ir::ChipKind;
@@ -27,6 +29,12 @@ const CHIP_DOMAIN: &[u8] = b"zkHOL::TransparentChip::v5";
 
 #[derive(Error, Debug)]
 pub enum StarkError {
+    #[cfg(feature = "prover")]
+    #[error(transparent)]
+    Budget(#[from] zkhol_store::BudgetError),
+    #[cfg(feature = "prover")]
+    #[error(transparent)]
+    Storage(#[from] zkhol_store::SsdError),
     #[error(
         "AIR constraint violation in chip {chip:?}: quotient polynomial has non-zero high-degree terms (max coeff idx {bad_idx})"
     )]
@@ -73,25 +81,6 @@ pub struct ChipStarkProof {
     pub fri: FriProof,
 }
 
-#[cfg(feature = "prover")]
-fn evals_to_coeffs(evals: &[BabyBear], plan_n: &NttPlan) -> Vec<BabyBear> {
-    let mut coeffs = evals.to_vec();
-    plan_n.inverse(&mut coeffs);
-    coeffs
-}
-
-#[cfg(feature = "prover")]
-fn coeffs_to_coset_lde(coeffs: &[BabyBear], shift: BabyBear, plan_lde: &NttPlan) -> Vec<BabyBear> {
-    let mut buf = vec![BabyBear::ZERO; plan_lde.n];
-    let mut pow_s = BabyBear::ONE;
-    for (i, &c) in coeffs.iter().enumerate() {
-        buf[i] = c * pow_s;
-        pow_s *= shift;
-    }
-    plan_lde.forward(&mut buf);
-    buf
-}
-
 /// Prove one chip's main SoA columns + in-row algebraically bound AST digests & LogUp slots
 /// under global Fiat-Shamir challenges `(zeta, alpha, beta)`.
 #[allow(clippy::too_many_arguments)]
@@ -106,39 +95,49 @@ pub fn prove_chip_stark(
     fri_cfg: &FriConfig,
     backend: &dyn ComputeBackend,
 ) -> Result<ChipStarkProof, StarkError> {
-    let num_main_cols = raw_main_cols.len();
+    let n = raw_main_cols[0].len().max(8).next_power_of_two();
+    let plans = Plans::new(n, fri_cfg.blowup);
+    let mut padded = raw_main_cols.to_vec();
+    for c in &mut padded {
+        c.resize(n, BabyBear::ZERO);
+    }
+    let slices: Vec<_> = padded.iter().map(Vec::as_slice).collect();
+    prove_prepared(
+        chip, &slices, digests, zeta, alpha, beta, fri_cfg, backend, &plans, None, true,
+    )
+}
+
+#[cfg(feature = "prover")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prove_prepared(
+    chip: ChipKind,
+    main_cols: &[&[BabyBear]],
+    digests: &AstDigestLookup,
+    zeta: Ext4,
+    alpha: Ext4,
+    beta: Ext4,
+    fri_cfg: &FriConfig,
+    backend: &dyn ComputeBackend,
+    plans: &Plans,
+    prepared: Option<Commitment>,
+    parallel: bool,
+) -> Result<ChipStarkProof, StarkError> {
+    let num_main_cols = main_cols.len();
     assert_eq!(num_main_cols, chip.num_cols());
     let num_aux_cols = chip.num_aux_cols();
-    let domain_size = raw_main_cols[0].len().max(8).next_power_of_two();
+    let domain_size = plans.n.n;
     let blowup = fri_cfg.blowup;
-    let lde_size = domain_size * blowup;
-    let log_n = domain_size.trailing_zeros() as usize;
-    let log_lde = lde_size.trailing_zeros() as usize;
+    let plan_lde = &plans.lde;
+    let lde_size = plan_lde.n;
+    let log_n = plans.n.log_n;
+    let log_lde = plan_lde.log_n;
     let shift = BabyBear::new(GENERATOR);
-
-    let plan_n = NttPlan::new(log_n);
-    let plan_lde = NttPlan::new(log_lde);
-
-    let main_cols: Vec<Vec<BabyBear>> = raw_main_cols
-        .iter()
-        .map(|col| {
-            let mut v = col.clone();
-            v.resize(domain_size, BabyBear::ZERO);
-            v
-        })
-        .collect();
-
-    // 1. Main trace monomials, LDE, and Merkle commitment
-    let main_coeffs: Vec<Vec<BabyBear>> = main_cols
-        .par_iter()
-        .map(|c| evals_to_coeffs(c, &plan_n))
-        .collect();
-    let main_lde: Vec<Vec<BabyBear>> = main_coeffs
-        .par_iter()
-        .map(|c| coeffs_to_coset_lde(c, shift, &plan_lde))
-        .collect();
-    let main_leaves = backend.hash_matrix_rows(&main_lde);
-    let main_tree = MerkleTree::build(&main_leaves, backend);
+    let Commitment {
+        coeffs: main_coeffs,
+        lde: main_lde,
+        tree: main_tree,
+    } = prepared
+        .unwrap_or_else(|| plans.commit(main_cols.iter().map(|c| c.to_vec()).collect(), backend));
     let main_root = main_tree.root();
 
     // Chip Fiat-Shamir transcript bound to chip id, domain size, (zeta, alpha, beta), and main_root
@@ -151,20 +150,13 @@ pub fn prove_chip_stark(
     transcript.absorb_digest(&main_root);
 
     // 2. Build in-row algebraically bound Aux trace (AST digests + LogUp slot quotients + phi)
-    let aux = ChipAuxTrace::build(chip, &main_cols, digests, alpha, beta, backend);
+    let aux = ChipAuxTrace::from_slices(chip, main_cols, digests, alpha, beta, backend, parallel);
     assert_eq!(aux.cols.len(), num_aux_cols);
-
-    let aux_coeffs: Vec<Vec<BabyBear>> = aux
-        .cols
-        .par_iter()
-        .map(|c| evals_to_coeffs(c, &plan_n))
-        .collect();
-    let aux_lde: Vec<Vec<BabyBear>> = aux_coeffs
-        .par_iter()
-        .map(|c| coeffs_to_coset_lde(c, shift, &plan_lde))
-        .collect();
-    let aux_leaves = backend.hash_matrix_rows(&aux_lde);
-    let aux_tree = MerkleTree::build(&aux_leaves, backend);
+    let Commitment {
+        coeffs: aux_coeffs,
+        lde: aux_lde,
+        tree: aux_tree,
+    } = plans.commit(aux.cols, backend);
     let aux_root = aux_tree.root();
 
     transcript.absorb_digest(&aux_root);
@@ -222,12 +214,13 @@ pub fn prove_chip_stark(
         }
     }
 
-    let quot_lde: Vec<Vec<BabyBear>> = quot_chunk_coeffs
-        .par_iter()
-        .map(|c| coeffs_to_coset_lde(c, shift, &plan_lde))
-        .collect();
-    let quot_leaves = backend.hash_matrix_rows(&quot_lde);
-    let quot_tree = MerkleTree::build(&quot_leaves, backend);
+    drop(quot_evals_ext4);
+    drop(per_coord_coeffs);
+    let quot_lde = plans.extend(&quot_chunk_coeffs);
+    let quot_tree = MerkleTree {
+        num_leaves: lde_size,
+        nodes: backend.commit_matrix(&quot_lde),
+    };
     let quotient_root = quot_tree.root();
 
     transcript.absorb_digest(&quotient_root);
@@ -236,14 +229,15 @@ pub fn prove_chip_stark(
     let z = transcript.challenge_ext4();
     let gz = z.mul_base(g);
 
-    let main_at_z: Vec<Ext4> = main_coeffs.iter().map(|c| eval_poly_ext4(c, z)).collect();
-    let main_at_gz: Vec<Ext4> = main_coeffs.iter().map(|c| eval_poly_ext4(c, gz)).collect();
-    let aux_at_z: Vec<Ext4> = aux_coeffs.iter().map(|c| eval_poly_ext4(c, z)).collect();
-    let aux_at_gz: Vec<Ext4> = aux_coeffs.iter().map(|c| eval_poly_ext4(c, gz)).collect();
-    let quot_at_z: Vec<Ext4> = quot_chunk_coeffs
-        .iter()
-        .map(|c| eval_poly_ext4(c, z))
-        .collect();
+    let parallel = parallel && domain_size >= 256;
+    let main_at_z = evaluate_columns(&main_coeffs, z, parallel);
+    let main_at_gz = evaluate_columns(&main_coeffs, gz, parallel);
+    drop(main_coeffs);
+    let aux_at_z = evaluate_columns(&aux_coeffs, z, parallel);
+    let aux_at_gz = evaluate_columns(&aux_coeffs, gz, parallel);
+    drop(aux_coeffs);
+    let quot_at_z = evaluate_columns(&quot_chunk_coeffs, z, parallel);
+    drop(quot_chunk_coeffs);
 
     for &v in main_at_z
         .iter()
@@ -266,6 +260,7 @@ pub fn prove_chip_stark(
         at_gz: &[main_at_gz.as_slice(), &aux_at_gz].concat(),
     });
 
+    drop(coset);
     // 7. Run FRI on DEEP composition polynomial D(X)
     let (fri, query_indices) = fri_prove(deep_evals, shift, fri_cfg, &mut transcript, backend);
 

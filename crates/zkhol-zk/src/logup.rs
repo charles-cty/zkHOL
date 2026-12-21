@@ -1,111 +1,120 @@
+use rayon::prelude::*;
 use zkhol_backend::ComputeBackend;
-use zkhol_field::{BabyBear, Ext4};
+use zkhol_field::{BabyBear as F, Ext4};
 use zkhol_ir::{AstDigestLookup, ChipKind, eval_chip_logup_slots};
 
-/// Built in-row auxiliary trace for a single chip:
-///   - `num_digests` Ext4 columns: canonical bottom-up AST hashes `H_zeta(...)`
-///   - `num_slots`   Ext4 columns: per-slot LogUp quotients `q_j = mult_j / denom_j`
-///   - `1`           Ext4 column:  running LogUp partial sum `phi`
-///
-/// Stored as `4 * (num_digests + num_slots + 1)` BabyBear columns!
+pub(crate) const BLOCK: usize = 256;
+
 #[derive(Clone, Debug)]
 pub struct ChipAuxTrace {
-    pub cols: Vec<Vec<BabyBear>>,
+    pub cols: Vec<Vec<F>>,
     pub claimed_sum: Ext4,
 }
 
 impl ChipAuxTrace {
-    /// Build the cryptographically bound auxiliary trace directly from `main_cols`, `digests`,
-    /// and global Fiat-Shamir challenges `(alpha, beta)`.
     pub fn build(
         chip: ChipKind,
-        main_cols: &[Vec<BabyBear>],
+        main: &[Vec<F>],
         digests: &AstDigestLookup,
         alpha: Ext4,
         beta: Ext4,
         backend: &dyn ComputeBackend,
     ) -> Self {
-        let n = main_cols[0].len();
-        assert!(n.is_power_of_two());
-        let num_digs = chip.num_aux_digests();
-        let num_slots = chip.num_logup_slots();
-        let num_main_cols = main_cols.len();
+        let cols: Vec<_> = main.iter().map(Vec::as_slice).collect();
+        Self::from_slices(chip, &cols, digests, alpha, beta, backend, true)
+    }
 
-        // Collect all per-row AST digests and per-slot denominators/multiplicities
-        let mut all_digs: Vec<Vec<Ext4>> = Vec::with_capacity(n);
-        let mut flat_denoms: Vec<Ext4> = Vec::with_capacity(n * num_slots);
-        let mut flat_mults: Vec<Ext4> = Vec::with_capacity(n * num_slots);
-        let mut flat_gates: Vec<bool> = Vec::with_capacity(n * num_slots);
-
-        let mut row_bb = vec![BabyBear::ZERO; num_main_cols];
-        let mut row_ext = vec![Ext4::ZERO; num_main_cols];
-
-        for r in 0..n {
-            for c in 0..num_main_cols {
-                let v = main_cols[c][r];
-                row_bb[c] = v;
-                row_ext[c] = Ext4::from_base(v);
+    pub(crate) fn from_slices(
+        chip: ChipKind,
+        main: &[&[F]],
+        digests: &AstDigestLookup,
+        alpha: Ext4,
+        beta: Ext4,
+        backend: &dyn ComputeBackend,
+        parallel: bool,
+    ) -> Self {
+        let n = main[0].len();
+        let width = chip.num_aux_cols();
+        let d = chip.num_aux_digests();
+        let mut cols = vec![vec![F::ZERO; n]; width];
+        // Each task writes a disjoint range of every output column.
+        let mut blocks: Vec<Vec<&mut [F]>> = (0..n.div_ceil(BLOCK))
+            .map(|_| Vec::with_capacity(width))
+            .collect();
+        for col in &mut cols {
+            for (block, dst) in blocks.iter_mut().zip(col.chunks_mut(BLOCK)) {
+                block.push(dst);
             }
-            let r_digs = digests.row_digests(chip, &row_bb);
-            debug_assert_eq!(r_digs.len(), num_digs);
-
-            let slots = eval_chip_logup_slots(chip, &row_ext, &r_digs, alpha, beta);
-            debug_assert_eq!(slots.len(), num_slots);
-
-            for s in slots {
-                let active_gate = !s.gate.is_zero();
-                flat_gates.push(active_gate);
-                flat_mults.push(s.mult);
-                flat_denoms.push(if active_gate { s.denom } else { Ext4::ONE });
-            }
-            all_digs.push(r_digs);
         }
 
-        // Batch invert all active denominators across the entire table in one Montgomery pass!
-        let flat_invs = backend.batch_inverse_ext4(&flat_denoms);
-
-        // Allocate `4 * (num_digs + num_slots + 1)` BabyBear columns
-        let total_aux_cols = chip.num_aux_cols();
-        let mut cols = vec![vec![BabyBear::ZERO; n]; total_aux_cols];
-
-        let mut phi = Ext4::ZERO;
-        for r in 0..n {
-            // Write AST digest Ext4 columns
-            for d_idx in 0..num_digs {
-                let v = all_digs[r][d_idx];
-                let base = d_idx * 4;
-                for k in 0..4 {
-                    cols[base + k][r] = v.0[k];
+        let build = |(block, mut dst): (usize, Vec<&mut [F]>)| {
+            let len = dst[0].len();
+            let mut row = vec![F::ZERO; main.len()];
+            let mut ext = vec![Ext4::ZERO; main.len()];
+            let mut denominators = Vec::new();
+            let mut entries = Vec::new();
+            for i in 0..len {
+                for (c, col) in main.iter().enumerate() {
+                    row[c] = col[block * BLOCK + i];
+                    ext[c] = row[c].into();
+                }
+                let digs = digests.row_digests(chip, &row);
+                for (j, digest) in digs.iter().enumerate() {
+                    for k in 0..4 {
+                        dst[4 * j + k][i] = digest.0[k];
+                    }
+                }
+                for (j, slot) in eval_chip_logup_slots(chip, &ext, &digs, alpha, beta)
+                    .into_iter()
+                    .enumerate()
+                {
+                    if !slot.gate.is_zero() && !slot.mult.is_zero() {
+                        denominators.push(slot.denom);
+                        entries.push((i, 4 * (d + j), slot.mult));
+                    }
                 }
             }
-
-            // Write per-slot quotient Ext4 columns and accumulate row sum into `phi`
-            let mut row_sum = Ext4::ZERO;
-            for s_idx in 0..num_slots {
-                let flat_i = r * num_slots + s_idx;
-                let q = if flat_gates[flat_i] {
-                    flat_mults[flat_i] * flat_invs[flat_i]
-                } else {
-                    Ext4::ZERO
-                };
-                row_sum += q;
-                let base = (num_digs + s_idx) * 4;
+            let inverses = if parallel && n >= 2 * BLOCK {
+                // Other blocks already occupy workers.
+                Ext4::batch_inverse(&denominators)
+            } else {
+                backend.batch_inverse_ext4(&denominators)
+            };
+            let mut sums = [Ext4::ZERO; BLOCK];
+            for ((i, c, m), inv) in entries.into_iter().zip(inverses) {
+                let q = m * inv;
+                sums[i] += q;
                 for k in 0..4 {
-                    cols[base + k][r] = q.0[k];
+                    dst[c + k][i] = q.0[k];
                 }
             }
-
-            // Write `phi` BEFORE adding `row_sum` (matches `phi(1) = 0`, `phi(g*x) - phi(x) = sum q_j(x)`)
-            let phi_base = (num_digs + num_slots) * 4;
-            for k in 0..4 {
-                cols[phi_base + k][r] = phi.0[k];
+            let mut phi = Ext4::ZERO;
+            for (i, sum) in sums[..len].iter().enumerate() {
+                for k in 0..4 {
+                    dst[width - 4 + k][i] = phi.0[k];
+                }
+                phi += *sum;
             }
-            phi += row_sum;
+            phi
+        };
+        let sums: Vec<_> = if parallel && n >= 2 * BLOCK {
+            blocks.into_par_iter().enumerate().map(build).collect()
+        } else {
+            blocks.into_iter().enumerate().map(build).collect()
+        };
+        // The trace stores the exclusive prefix. Add each preceding block once.
+        let mut claimed_sum = Ext4::ZERO;
+        for (block, sum) in sums.into_iter().enumerate() {
+            if block != 0 {
+                for k in 0..4 {
+                    for value in &mut cols[width - 4 + k][block * BLOCK..n.min((block + 1) * BLOCK)]
+                    {
+                        *value += claimed_sum.0[k];
+                    }
+                }
+            }
+            claimed_sum += sum;
         }
-
-        Self {
-            cols,
-            claimed_sum: phi,
-        }
+        Self { cols, claimed_sum }
     }
 }
