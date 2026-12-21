@@ -1,0 +1,191 @@
+use crate::terms::{TermDag, TermId};
+use crate::types::TypeId;
+use serde::{Deserialize, Serialize};
+use zkhol_store::{HashConsDag, NodeId};
+
+pub type HypSetId = NodeId;
+
+/// Hash-consed canonical sorted list of hypothesis `TermId`s (strictly ascending).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum HypSetKey {
+    Empty,
+    Cons { head: TermId, tail: HypSetId },
+}
+
+/// Relational set operation witness emitted for the zkVM `HypSetChip`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum HypOpKind {
+    Singleton = 1,
+    Union = 2,
+    Remove = 3,
+    NotFv = 4,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct HypOpWitness {
+    pub kind: HypOpKind,
+    pub lhs: HypSetId,
+    pub rhs: u32, // HypSetId for Union, TermId for Remove/Singleton, var_name_id for NotFv
+    pub result: HypSetId,
+}
+
+/// Hash-consed Hypothesis Set DAG.
+#[derive(Clone, Debug)]
+pub struct HypSetDag {
+    pub dag: HashConsDag<HypSetKey>,
+    pub empty: HypSetId,
+    pub ops: Vec<HypOpWitness>,
+}
+
+impl Default for HypSetDag {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HypSetDag {
+    pub fn new() -> Self {
+        let mut dag = HashConsDag::new();
+        let empty = dag.intern(HypSetKey::Empty);
+        Self {
+            dag,
+            empty,
+            ops: Vec::new(),
+        }
+    }
+
+    pub fn singleton(&mut self, term: TermId) -> HypSetId {
+        let res = self.dag.intern(HypSetKey::Cons {
+            head: term,
+            tail: self.empty,
+        });
+        self.ops.push(HypOpWitness {
+            kind: HypOpKind::Singleton,
+            lhs: self.empty,
+            rhs: term.raw(),
+            result: res,
+        });
+        res
+    }
+
+    pub fn from_terms(&mut self, mut terms: Vec<TermId>) -> HypSetId {
+        terms.sort_unstable();
+        terms.dedup();
+        let mut acc = self.empty;
+        for &t in terms.iter().rev() {
+            acc = self.dag.intern(HypSetKey::Cons { head: t, tail: acc });
+        }
+        acc
+    }
+
+    pub fn to_vec(&self, mut set: HypSetId) -> Vec<TermId> {
+        let mut out = Vec::new();
+        while let HypSetKey::Cons { head, tail } = *self.dag.get(set) {
+            out.push(head);
+            set = tail;
+        }
+        out
+    }
+
+    pub fn union(&mut self, a: HypSetId, b: HypSetId) -> HypSetId {
+        if a == self.empty {
+            return b;
+        }
+        if b == self.empty || a == b {
+            return a;
+        }
+        let res = self.union_rec(a, b);
+        self.ops.push(HypOpWitness {
+            kind: HypOpKind::Union,
+            lhs: a,
+            rhs: b.raw(),
+            result: res,
+        });
+        res
+    }
+
+    fn union_rec(&mut self, a: HypSetId, b: HypSetId) -> HypSetId {
+        if a == self.empty {
+            return b;
+        }
+        if b == self.empty || a == b {
+            return a;
+        }
+        let (ha, ta) = match *self.dag.get(a) {
+            HypSetKey::Cons { head, tail } => (head, tail),
+            HypSetKey::Empty => unreachable!(),
+        };
+        let (hb, tb) = match *self.dag.get(b) {
+            HypSetKey::Cons { head, tail } => (head, tail),
+            HypSetKey::Empty => unreachable!(),
+        };
+        if ha == hb {
+            let t = self.union_rec(ta, tb);
+            self.dag.intern(HypSetKey::Cons { head: ha, tail: t })
+        } else if ha < hb {
+            let t = self.union_rec(ta, b);
+            self.dag.intern(HypSetKey::Cons { head: ha, tail: t })
+        } else {
+            let t = self.union_rec(a, tb);
+            self.dag.intern(HypSetKey::Cons { head: hb, tail: t })
+        }
+    }
+
+    pub fn remove(&mut self, set: HypSetId, target: TermId) -> HypSetId {
+        if set == self.empty {
+            return self.empty;
+        }
+        let res = self.remove_rec(set, target);
+        self.ops.push(HypOpWitness {
+            kind: HypOpKind::Remove,
+            lhs: set,
+            rhs: target.raw(),
+            result: res,
+        });
+        res
+    }
+
+    fn remove_rec(&mut self, set: HypSetId, target: TermId) -> HypSetId {
+        match *self.dag.get(set) {
+            HypSetKey::Empty => self.empty,
+            HypSetKey::Cons { head, tail } => {
+                if head == target {
+                    tail
+                } else if head > target {
+                    set
+                } else {
+                    let nt = self.remove_rec(tail, target);
+                    if nt == tail {
+                        set
+                    } else {
+                        self.dag.intern(HypSetKey::Cons { head, tail: nt })
+                    }
+                }
+            }
+        }
+    }
+
+    /// Check that `(var_name_id, var_ty)` does not occur free in any hypothesis of `set`.
+    pub fn check_not_fv(
+        &mut self,
+        set: HypSetId,
+        var_name_id: u32,
+        var_ty: TypeId,
+        terms: &TermDag,
+    ) -> bool {
+        let mut cur = set;
+        while let HypSetKey::Cons { head, tail } = *self.dag.get(cur) {
+            if terms.has_free_var(head, var_name_id, var_ty) {
+                return false;
+            }
+            cur = tail;
+        }
+        self.ops.push(HypOpWitness {
+            kind: HypOpKind::NotFv,
+            lhs: set,
+            rhs: var_name_id,
+            result: self.empty,
+        });
+        true
+    }
+}

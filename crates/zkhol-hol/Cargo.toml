@@ -1,0 +1,15 @@
+[package]
+name = "zkhol-hol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "HOL+ logic kernel (HOL4 / HOL Light / Isabelle/HOL typeclasses & arXiv:2002.10212 overloading) and proof importers"
+
+[dependencies]
+ahash.workspace = true
+hashbrown.workspace = true
+serde.workspace = true
+smallvec.workspace = true
+thiserror.workspace = true
+zkhol-field.workspace = true
+zkhol-store.workspace = true

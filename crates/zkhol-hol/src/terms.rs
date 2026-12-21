@@ -1,0 +1,742 @@
+use crate::error::HolError;
+use crate::sorts::{SortAlgebra, SortId};
+use crate::types::{TypeDag, TypeId};
+use hashbrown::{HashMap, HashSet};
+use serde::{Deserialize, Serialize};
+use zkhol_field::{BabyBear, poseidon2_hash};
+use zkhol_store::{HashConsDag, NodeId};
+
+pub type TermId = NodeId;
+
+#[derive(Copy, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+pub struct ConstId(pub u32);
+
+pub const CONST_EQ: ConstId = ConstId(0);
+pub const CONST_SELECT: ConstId = ConstId(1);
+pub const CONST_TRUE: ConstId = ConstId(2);
+pub const CONST_FALSE: ConstId = ConstId(3);
+pub const CONST_IMP: ConstId = ConstId(4);
+pub const CONST_AND: ConstId = ConstId(5);
+pub const CONST_OR: ConstId = ConstId(6);
+pub const CONST_NOT: ConstId = ConstId(7);
+pub const CONST_FORALL: ConstId = ConstId(8);
+pub const CONST_EXISTS: ConstId = ConstId(9);
+pub const CONST_NUM_ZERO: ConstId = ConstId(10);
+pub const CONST_NUM_SUC: ConstId = ConstId(11);
+pub const CONST_NUM_ADD: ConstId = ConstId(12);
+pub const CONST_NUM_SUB: ConstId = ConstId(13);
+pub const CONST_NUM_MUL: ConstId = ConstId(14);
+pub const CONST_PAIR: ConstId = ConstId(15);
+pub const CONST_FST: ConstId = ConstId(16);
+pub const CONST_SND: ConstId = ConstId(17);
+
+/// Structural hash-cons key for locally-nameless HOL+ terms.
+/// Alpha-equivalent lambda terms have the exact same key and therefore the exact same `TermId`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TermKey {
+    /// Bound variable with de Bruijn index (0 = innermost binder).
+    BVar { index: u32, ty: TypeId },
+    /// Free variable identified by `(name_id, ty)` (HOL allows same name at different types).
+    FVar { name_id: u32, ty: TypeId },
+    /// Polymorphic/overloaded constant instantiated at type `ty`.
+    Const { const_id: ConstId, ty: TypeId },
+    /// Function application `func arg`.
+    Comb {
+        func: TermId,
+        arg: TermId,
+        ty: TypeId,
+    },
+    /// Lambda abstraction `\(:binder_ty). body` (binder name omitted for canonical alpha-equivalence).
+    Abs {
+        binder_ty: TypeId,
+        body: TermId,
+        ty: TypeId,
+    },
+}
+
+impl TermKey {
+    #[inline]
+    pub fn ty(&self) -> TypeId {
+        match *self {
+            TermKey::BVar { ty, .. }
+            | TermKey::FVar { ty, .. }
+            | TermKey::Const { ty, .. }
+            | TermKey::Comb { ty, .. }
+            | TermKey::Abs { ty, .. } => ty,
+        }
+    }
+}
+
+/// Cached metadata per interned term node.
+#[derive(Clone, Debug)]
+pub struct TermMeta {
+    /// Sorted list of free variables `(name_id, ty)`.
+    pub free_vars: Vec<(u32, TypeId)>,
+    /// Field-native Poseidon2 digest of `free_vars` (first lane used as compact fingerprint in AIR).
+    pub fv_fingerprint: BabyBear,
+}
+
+/// Constant declaration in the global HOL+ signature.
+#[derive(Clone, Debug)]
+pub struct ConstInfo {
+    pub name: String,
+    /// Polymorphic generic type scheme of the constant (may contain sort-annotated TVars).
+    pub poly_ty: TypeId,
+    pub is_overloaded: bool,
+}
+
+/// Relational substitution witness emitted for the zkVM `SubstChip`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SubstKind {
+    OpenBVar = 1,
+    CloseFVar = 2,
+    TermSubst = 3,
+    TypeInst = 4,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SubstWitness {
+    pub subst_id: u32,
+    pub kind: SubstKind,
+    pub src_term: TermId,
+    pub dst_term: TermId,
+    pub aux_param: u32,
+}
+
+/// Hash-consed locally-nameless Term DAG.
+#[derive(Clone, Debug)]
+pub struct TermDag {
+    pub dag: HashConsDag<TermKey, TermMeta>,
+    consts: Vec<ConstInfo>,
+    const_by_name: HashMap<String, ConstId>,
+    var_names: Vec<String>,
+    var_by_name: HashMap<String, u32>,
+    subst_witnesses: Vec<SubstWitness>,
+    next_subst_id: u32,
+}
+
+impl TermDag {
+    pub fn new(types: &mut TypeDag, sorts: &SortAlgebra) -> Self {
+        let mut td = Self {
+            dag: HashConsDag::new(),
+            consts: Vec::new(),
+            const_by_name: HashMap::new(),
+            var_names: Vec::new(),
+            var_by_name: HashMap::new(),
+            subst_witnesses: Vec::new(),
+            next_subst_id: 1,
+        };
+
+        let a = types.mk_tvar("A", sorts.top_sort);
+        let b = types.mk_tvar("B", sorts.top_sort);
+        let ty_bool = types.ty_bool;
+        let ty_num = types.ty_num;
+
+        let eq_ty = {
+            let a_to_bool = types.mk_fun(a, ty_bool);
+            types.mk_fun(a, a_to_bool)
+        };
+        let sel_ty = {
+            let pred = types.mk_fun(a, ty_bool);
+            types.mk_fun(pred, a)
+        };
+        let bool_bin = {
+            let b_to_b = types.mk_fun(ty_bool, ty_bool);
+            types.mk_fun(ty_bool, b_to_b)
+        };
+        let bool_un = types.mk_fun(ty_bool, ty_bool);
+        let quant_ty = {
+            let pred = types.mk_fun(a, ty_bool);
+            types.mk_fun(pred, ty_bool)
+        };
+        let num_un = types.mk_fun(ty_num, ty_num);
+        let num_bin = {
+            let n_to_n = types.mk_fun(ty_num, ty_num);
+            types.mk_fun(ty_num, n_to_n)
+        };
+        let pair_ab = types.mk_pair_ty(a, b);
+        let pair_con_ty = {
+            let b_to_p = types.mk_fun(b, pair_ab);
+            types.mk_fun(a, b_to_p)
+        };
+        let fst_ty = types.mk_fun(pair_ab, a);
+        let snd_ty = types.mk_fun(pair_ab, b);
+
+        let builtins: &[(&str, TypeId)] = &[
+            ("=", eq_ty),
+            ("@", sel_ty),
+            ("T", ty_bool),
+            ("F", ty_bool),
+            ("==>", bool_bin),
+            ("/\\", bool_bin),
+            ("\\/", bool_bin),
+            ("~", bool_un),
+            ("!", quant_ty),
+            ("?", quant_ty),
+            ("0", ty_num),
+            ("SUC", num_un),
+            ("+", num_bin),
+            ("-", num_bin),
+            ("*", num_bin),
+            ("PAIR", pair_con_ty),
+            ("FST", fst_ty),
+            ("SND", snd_ty),
+        ];
+
+        for &(name, poly_ty) in builtins {
+            td.declare_const(name, poly_ty, false);
+        }
+
+        td
+    }
+
+    pub fn declare_const(&mut self, name: &str, poly_ty: TypeId, is_overloaded: bool) -> ConstId {
+        if let Some(&id) = self.const_by_name.get(name) {
+            return id;
+        }
+        let id = ConstId(self.consts.len() as u32);
+        self.consts.push(ConstInfo {
+            name: name.to_string(),
+            poly_ty,
+            is_overloaded,
+        });
+        self.const_by_name.insert(name.to_string(), id);
+        id
+    }
+
+    pub fn lookup_const(&self, name: &str) -> Option<ConstId> {
+        self.const_by_name.get(name).copied()
+    }
+
+    pub fn const_info(&self, id: ConstId) -> &ConstInfo {
+        &self.consts[id.0 as usize]
+    }
+
+    pub fn intern_var_name(&mut self, name: &str) -> u32 {
+        if let Some(&id) = self.var_by_name.get(name) {
+            return id;
+        }
+        let id = self.var_names.len() as u32;
+        self.var_names.push(name.to_string());
+        self.var_by_name.insert(name.to_string(), id);
+        id
+    }
+
+    pub fn var_name(&self, id: u32) -> &str {
+        &self.var_names[id as usize]
+    }
+
+    fn compute_meta(&self, key: &TermKey) -> TermMeta {
+        let mut fvs: Vec<(u32, TypeId)> = match *key {
+            TermKey::BVar { .. } | TermKey::Const { .. } => Vec::new(),
+            TermKey::FVar { name_id, ty } => vec![(name_id, ty)],
+            TermKey::Comb { func, arg, .. } => {
+                let mut v = self.dag.get_meta(func).free_vars.clone();
+                v.extend_from_slice(&self.dag.get_meta(arg).free_vars);
+                v.sort_unstable();
+                v.dedup();
+                v
+            }
+            TermKey::Abs { body, .. } => self.dag.get_meta(body).free_vars.clone(),
+        };
+        fvs.shrink_to_fit();
+        let fv_fingerprint = if fvs.is_empty() {
+            BabyBear::ZERO
+        } else {
+            let mut elems = Vec::with_capacity(fvs.len() * 2);
+            for &(nid, tid) in &fvs {
+                elems.push(BabyBear::from_u64(nid as u64 + 1));
+                elems.push(BabyBear::from_u64(tid.raw() as u64));
+            }
+            poseidon2_hash(&elems)[0]
+        };
+        TermMeta {
+            free_vars: fvs,
+            fv_fingerprint,
+        }
+    }
+
+    fn intern(&mut self, key: TermKey) -> TermId {
+        if let Some(id) = self.dag.lookup(&key) {
+            return id;
+        }
+        let meta = self.compute_meta(&key);
+        self.dag.intern_with(key, |_, _| meta)
+    }
+
+    pub fn mk_bvar(&mut self, index: u32, ty: TypeId) -> TermId {
+        self.intern(TermKey::BVar { index, ty })
+    }
+
+    pub fn mk_fvar(&mut self, name: &str, ty: TypeId) -> TermId {
+        let name_id = self.intern_var_name(name);
+        self.intern(TermKey::FVar { name_id, ty })
+    }
+
+    pub fn mk_fvar_id(&mut self, name_id: u32, ty: TypeId) -> TermId {
+        self.intern(TermKey::FVar { name_id, ty })
+    }
+
+    pub fn mk_const(&mut self, const_id: ConstId, ty: TypeId) -> TermId {
+        self.intern(TermKey::Const { const_id, ty })
+    }
+
+    pub fn mk_comb(
+        &mut self,
+        func: TermId,
+        arg: TermId,
+        types: &TypeDag,
+        sorts: &SortAlgebra,
+    ) -> Result<TermId, HolError> {
+        let f_ty = self.type_of(func);
+        let a_ty = self.type_of(arg);
+        let (dom, cod) = types
+            .dest_fun(f_ty)
+            .ok_or_else(|| HolError::NotAFunctionType(types.format_type(f_ty, sorts)))?;
+        if dom != a_ty {
+            return Err(HolError::TypeMismatch {
+                expected: types.format_type(dom, sorts),
+                actual: types.format_type(a_ty, sorts),
+            });
+        }
+        Ok(self.intern(TermKey::Comb {
+            func,
+            arg,
+            ty: cod,
+        }))
+    }
+
+    /// Build `\x:ty. body` by closing free variable `(name_id, binder_ty)` to `BVar(0)` in `body`.
+    pub fn mk_abs_var(
+        &mut self,
+        var_name_id: u32,
+        binder_ty: TypeId,
+        body: TermId,
+        types: &mut TypeDag,
+    ) -> TermId {
+        let closed_body = self.close_fvar(body, var_name_id, binder_ty);
+        let body_ty = self.type_of(closed_body);
+        let ty = types.mk_fun(binder_ty, body_ty);
+        self.intern(TermKey::Abs {
+            binder_ty,
+            body: closed_body,
+            ty,
+        })
+    }
+
+    /// Build `\(:binder_ty). closed_body` directly from an already locally-nameless body.
+    pub fn mk_abs_raw(
+        &mut self,
+        binder_ty: TypeId,
+        closed_body: TermId,
+        types: &mut TypeDag,
+    ) -> TermId {
+        let body_ty = self.type_of(closed_body);
+        let ty = types.mk_fun(binder_ty, body_ty);
+        self.intern(TermKey::Abs {
+            binder_ty,
+            body: closed_body,
+            ty,
+        })
+    }
+
+    /// Build equality `lhs = rhs` (checks equal types!).
+    pub fn mk_eq(
+        &mut self,
+        lhs: TermId,
+        rhs: TermId,
+        types: &mut TypeDag,
+        sorts: &SortAlgebra,
+    ) -> Result<TermId, HolError> {
+        let lty = self.type_of(lhs);
+        let rty = self.type_of(rhs);
+        if lty != rty {
+            return Err(HolError::TypeMismatch {
+                expected: types.format_type(lty, sorts),
+                actual: types.format_type(rty, sorts),
+            });
+        }
+        let lty_to_bool = types.mk_fun(lty, types.ty_bool);
+        let eq_ty = types.mk_fun(lty, lty_to_bool);
+        let eq_c = self.mk_const(CONST_EQ, eq_ty);
+        let eq_lhs = self.mk_comb(eq_c, lhs, types, sorts)?;
+        self.mk_comb(eq_lhs, rhs, types, sorts)
+    }
+
+    /// Destruct `(= lhs rhs)` into `Some((lhs, rhs))`.
+    pub fn dest_eq(&self, term: TermId) -> Option<(TermId, TermId)> {
+        if let TermKey::Comb { func, arg: rhs, .. } = *self.dag.get(term) {
+            if let TermKey::Comb {
+                func: eq_c,
+                arg: lhs,
+                ..
+            } = *self.dag.get(func)
+            {
+                if let TermKey::Const { const_id, .. } = *self.dag.get(eq_c) {
+                    if const_id == CONST_EQ {
+                        return Some((lhs, rhs));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub fn get(&self, id: TermId) -> &TermKey {
+        self.dag.get(id)
+    }
+
+    #[inline]
+    pub fn meta(&self, id: TermId) -> &TermMeta {
+        self.dag.get_meta(id)
+    }
+
+    #[inline]
+    pub fn type_of(&self, id: TermId) -> TypeId {
+        self.dag.get(id).ty()
+    }
+
+    #[inline]
+    pub fn has_free_var(&self, id: TermId, name_id: u32, ty: TypeId) -> bool {
+        self.dag
+            .get_meta(id)
+            .free_vars
+            .binary_search(&(name_id, ty))
+            .is_ok()
+    }
+
+    /// Close free variable `(name_id, var_ty)` into `BVar(0)` (shifting nested indices).
+    pub fn close_fvar(&mut self, term: TermId, name_id: u32, var_ty: TypeId) -> TermId {
+        let subst_id = self.alloc_subst_id();
+        let res = self.close_fvar_rec(term, name_id, var_ty, 0, subst_id);
+        self.subst_witnesses.push(SubstWitness {
+            subst_id,
+            kind: SubstKind::CloseFVar,
+            src_term: term,
+            dst_term: res,
+            aux_param: name_id,
+        });
+        res
+    }
+
+    fn close_fvar_rec(
+        &mut self,
+        term: TermId,
+        name_id: u32,
+        var_ty: TypeId,
+        depth: u32,
+        subst_id: u32,
+    ) -> TermId {
+        if !self.has_free_var(term, name_id, var_ty) {
+            return term;
+        }
+        match *self.dag.get(term) {
+            TermKey::FVar {
+                name_id: n,
+                ty: t,
+            } if n == name_id && t == var_ty => self.mk_bvar(depth, var_ty),
+            TermKey::Comb { func, arg, ty } => {
+                let nf = self.close_fvar_rec(func, name_id, var_ty, depth, subst_id);
+                let na = self.close_fvar_rec(arg, name_id, var_ty, depth, subst_id);
+                self.intern(TermKey::Comb {
+                    func: nf,
+                    arg: na,
+                    ty,
+                })
+            }
+            TermKey::Abs {
+                binder_ty,
+                body,
+                ty,
+            } => {
+                let nb = self.close_fvar_rec(body, name_id, var_ty, depth + 1, subst_id);
+                self.intern(TermKey::Abs {
+                    binder_ty,
+                    body: nb,
+                    ty,
+                })
+            }
+            _ => term,
+        }
+    }
+
+    /// Open `BVar(0)` in `body` with locally-closed term `replacement` (used by `BETA`).
+    pub fn open_bvar(&mut self, body: TermId, replacement: TermId) -> TermId {
+        let subst_id = self.alloc_subst_id();
+        let res = self.open_bvar_rec(body, replacement, 0);
+        self.subst_witnesses.push(SubstWitness {
+            subst_id,
+            kind: SubstKind::OpenBVar,
+            src_term: body,
+            dst_term: res,
+            aux_param: replacement.raw(),
+        });
+        res
+    }
+
+    fn open_bvar_rec(&mut self, term: TermId, replacement: TermId, depth: u32) -> TermId {
+        match *self.dag.get(term) {
+            TermKey::BVar { index, ty } => {
+                if index == depth {
+                    replacement
+                } else if index > depth {
+                    self.mk_bvar(index - 1, ty)
+                } else {
+                    term
+                }
+            }
+            TermKey::FVar { .. } | TermKey::Const { .. } => term,
+            TermKey::Comb { func, arg, ty } => {
+                let nf = self.open_bvar_rec(func, replacement, depth);
+                let na = self.open_bvar_rec(arg, replacement, depth);
+                if nf == func && na == arg {
+                    term
+                } else {
+                    self.intern(TermKey::Comb {
+                        func: nf,
+                        arg: na,
+                        ty,
+                    })
+                }
+            }
+            TermKey::Abs {
+                binder_ty,
+                body,
+                ty,
+            } => {
+                let nb = self.open_bvar_rec(body, replacement, depth + 1);
+                if nb == body {
+                    term
+                } else {
+                    self.intern(TermKey::Abs {
+                        binder_ty,
+                        body: nb,
+                        ty,
+                    })
+                }
+            }
+        }
+    }
+
+    /// Simultaneous capture-avoiding substitution of free variables `{(name_id, ty) -> term}`.
+    /// Because all bound variables are de Bruijn indexed, substitution of locally-closed terms
+    /// is AUTOMATICALLY capture-avoiding without alpha-renaming!
+    pub fn subst_term(
+        &mut self,
+        term: TermId,
+        subst: &HashMap<(u32, TypeId), TermId>,
+    ) -> TermId {
+        if subst.is_empty() {
+            return term;
+        }
+        let subst_id = self.alloc_subst_id();
+        let res = self.subst_term_rec(term, subst);
+        self.subst_witnesses.push(SubstWitness {
+            subst_id,
+            kind: SubstKind::TermSubst,
+            src_term: term,
+            dst_term: res,
+            aux_param: subst.len() as u32,
+        });
+        res
+    }
+
+    fn subst_term_rec(
+        &mut self,
+        term: TermId,
+        subst: &HashMap<(u32, TypeId), TermId>,
+    ) -> TermId {
+        match *self.dag.get(term) {
+            TermKey::FVar { name_id, ty } => {
+                if let Some(&rep) = subst.get(&(name_id, ty)) {
+                    rep
+                } else {
+                    term
+                }
+            }
+            TermKey::BVar { .. } | TermKey::Const { .. } => term,
+            TermKey::Comb { func, arg, ty } => {
+                let nf = self.subst_term_rec(func, subst);
+                let na = self.subst_term_rec(arg, subst);
+                if nf == func && na == arg {
+                    term
+                } else {
+                    self.intern(TermKey::Comb {
+                        func: nf,
+                        arg: na,
+                        ty,
+                    })
+                }
+            }
+            TermKey::Abs {
+                binder_ty,
+                body,
+                ty,
+            } => {
+                let nb = self.subst_term_rec(body, subst);
+                if nb == body {
+                    term
+                } else {
+                    self.intern(TermKey::Abs {
+                        binder_ty,
+                        body: nb,
+                        ty,
+                    })
+                }
+            }
+        }
+    }
+
+    /// Type instantiation throughout a term (after sort constraints have been validated).
+    pub fn inst_type(
+        &mut self,
+        term: TermId,
+        subst: &HashMap<(u32, SortId), TypeId>,
+        types: &mut TypeDag,
+        sorts: &mut SortAlgebra,
+    ) -> Result<TermId, HolError> {
+        if subst.is_empty() {
+            return Ok(term);
+        }
+        // Validate sort constraints
+        for (&(_, req_sort), &target_ty) in subst {
+            types.check_sort(target_ty, req_sort, sorts)?;
+        }
+        let subst_id = self.alloc_subst_id();
+        let res = self.inst_type_rec(term, subst, types);
+        self.subst_witnesses.push(SubstWitness {
+            subst_id,
+            kind: SubstKind::TypeInst,
+            src_term: term,
+            dst_term: res,
+            aux_param: subst.len() as u32,
+        });
+        Ok(res)
+    }
+
+    fn inst_type_rec(
+        &mut self,
+        term: TermId,
+        subst: &HashMap<(u32, SortId), TypeId>,
+        types: &mut TypeDag,
+    ) -> TermId {
+        match *self.dag.get(term) {
+            TermKey::BVar { index, ty } => {
+                let nty = types.inst_type_unchecked(ty, subst);
+                self.mk_bvar(index, nty)
+            }
+            TermKey::FVar { name_id, ty } => {
+                let nty = types.inst_type_unchecked(ty, subst);
+                self.mk_fvar_id(name_id, nty)
+            }
+            TermKey::Const { const_id, ty } => {
+                let nty = types.inst_type_unchecked(ty, subst);
+                self.mk_const(const_id, nty)
+            }
+            TermKey::Comb { func, arg, ty } => {
+                let nf = self.inst_type_rec(func, subst, types);
+                let na = self.inst_type_rec(arg, subst, types);
+                let nty = types.inst_type_unchecked(ty, subst);
+                self.intern(TermKey::Comb {
+                    func: nf,
+                    arg: na,
+                    ty: nty,
+                })
+            }
+            TermKey::Abs {
+                binder_ty,
+                body,
+                ty,
+            } => {
+                let nbt = types.inst_type_unchecked(binder_ty, subst);
+                let nb = self.inst_type_rec(body, subst, types);
+                let nty = types.inst_type_unchecked(ty, subst);
+                self.intern(TermKey::Abs {
+                    binder_ty: nbt,
+                    body: nb,
+                    ty: nty,
+                })
+            }
+        }
+    }
+
+    /// Collect all constant instances `(const_id, ty)` occurring in `term`.
+    pub fn collect_consts(&self, term: TermId, out: &mut HashSet<(ConstId, TypeId)>) {
+        match *self.dag.get(term) {
+            TermKey::Const { const_id, ty } => {
+                out.insert((const_id, ty));
+            }
+            TermKey::Comb { func, arg, .. } => {
+                self.collect_consts(func, out);
+                self.collect_consts(arg, out);
+            }
+            TermKey::Abs { body, .. } => {
+                self.collect_consts(body, out);
+            }
+            TermKey::BVar { .. } | TermKey::FVar { .. } => {}
+        }
+    }
+
+    /// Collect all type variables appearing anywhere in `term`.
+    pub fn collect_tvars(&self, term: TermId, types: &TypeDag, out: &mut HashSet<(u32, SortId)>) {
+        match *self.dag.get(term) {
+            TermKey::BVar { ty, .. } | TermKey::FVar { ty, .. } | TermKey::Const { ty, .. } => {
+                types.collect_tvars(ty, out);
+            }
+            TermKey::Comb { func, arg, ty } => {
+                types.collect_tvars(ty, out);
+                self.collect_tvars(func, types, out);
+                self.collect_tvars(arg, types, out);
+            }
+            TermKey::Abs {
+                binder_ty,
+                body,
+                ty,
+            } => {
+                types.collect_tvars(binder_ty, out);
+                types.collect_tvars(ty, out);
+                self.collect_tvars(body, types, out);
+            }
+        }
+    }
+
+    pub fn subst_witnesses(&self) -> &[SubstWitness] {
+        &self.subst_witnesses
+    }
+
+    fn alloc_subst_id(&mut self) -> u32 {
+        let id = self.next_subst_id;
+        self.next_subst_id += 1;
+        id
+    }
+
+    pub fn format_term(&self, term: TermId, types: &TypeDag, sorts: &SortAlgebra) -> String {
+        match *self.dag.get(term) {
+            TermKey::BVar { index, .. } => format!("#{index}"),
+            TermKey::FVar { name_id, .. } => self.var_name(name_id).to_string(),
+            TermKey::Const { const_id, .. } => self.const_info(const_id).name.clone(),
+            TermKey::Comb { func, arg, .. } => {
+                if let Some((l, r)) = self.dest_eq(term) {
+                    return format!(
+                        "({} = {})",
+                        self.format_term(l, types, sorts),
+                        self.format_term(r, types, sorts)
+                    );
+                }
+                format!(
+                    "({} {})",
+                    self.format_term(func, types, sorts),
+                    self.format_term(arg, types, sorts)
+                )
+            }
+            TermKey::Abs {
+                binder_ty, body, ..
+            } => format!(
+                "(\\:{} . {})",
+                types.format_type(binder_ty, sorts),
+                self.format_term(body, types, sorts)
+            ),
+        }
+    }
+}
