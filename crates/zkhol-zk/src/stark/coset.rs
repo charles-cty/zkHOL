@@ -18,6 +18,7 @@ pub(super) struct Coset<'a> {
     pub main: &'a [Vec<F>],
     pub aux: &'a [Vec<F>],
     pub points: Vec<F>,
+    pub domain_size: usize,
     pub blowup: usize,
     pub g_last: F,
 }
@@ -67,7 +68,7 @@ impl Coset<'_> {
 
     fn quotient_for<V: PackedBabyBear>(&self, c: &Challenges) -> Vec<Ext4> {
         let size = self.points.len();
-        let n = size / self.blowup;
+        let n = self.domain_size;
         // x^n cycles through only `blowup` values. The other vanishing
         // denominators are base-field elements on the entire coset.
         let zh: Vec<_> = self.points[..self.blowup]
@@ -96,7 +97,7 @@ impl Coset<'_> {
             },
             |(main, next, aux), (block, dst)| {
                 let i = block * V::WIDTH;
-                let j = (i + self.blowup) % size;
+                let j = (i + self.blowup) % self.main[0].len();
                 main.clear();
                 next.clear();
                 aux.clear();

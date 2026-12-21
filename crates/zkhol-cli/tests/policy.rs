@@ -121,3 +121,31 @@ fn pinned_verification_is_explicit_and_fails_closed() {
     bytes.push(42);
     assert!(zkhol_verifier::decode(&bytes).is_err());
 }
+
+#[test]
+fn budget_failure_preserves_an_existing_output() {
+    let d = tempdir().unwrap();
+    fs::write(
+        d.path().join("input.holp"),
+        "(refl t (var x num)) (export t)",
+    )
+    .unwrap();
+    fs::write(d.path().join("out.zkhol"), b"keep").unwrap();
+    for cap in ["0", "18446744073709551615"] {
+        let result = run(
+            d.path(),
+            &[
+                "prove",
+                "input.holp",
+                "--ram-budget-mb",
+                cap,
+                "-o",
+                "out.zkhol",
+            ],
+            false,
+        );
+        assert!(result.status.code().is_some());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("Error:"));
+        assert_eq!(fs::read(d.path().join("out.zkhol")).unwrap(), b"keep");
+    }
+}

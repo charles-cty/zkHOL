@@ -103,7 +103,7 @@ pub fn prove_chip_stark(
     }
     let slices: Vec<_> = padded.iter().map(Vec::as_slice).collect();
     prove_prepared(
-        chip, &slices, digests, zeta, alpha, beta, fri_cfg, backend, &plans, None, true,
+        chip, &slices, digests, zeta, alpha, beta, fri_cfg, backend, &plans, None, true, None,
     )
 }
 
@@ -121,6 +121,7 @@ pub(crate) fn prove_prepared(
     plans: &Plans,
     prepared: Option<Commitment>,
     parallel: bool,
+    ssd: Option<&std::sync::Arc<zkhol_store::SsdStreamStore>>,
 ) -> Result<ChipStarkProof, StarkError> {
     let num_main_cols = main_cols.len();
     assert_eq!(num_main_cols, chip.num_cols());
@@ -136,8 +137,10 @@ pub(crate) fn prove_prepared(
         coeffs: main_coeffs,
         lde: main_lde,
         tree: main_tree,
-    } = prepared
-        .unwrap_or_else(|| plans.commit(main_cols.iter().map(|c| c.to_vec()).collect(), backend));
+    } = match prepared {
+        Some(data) => data,
+        None => plans.commit(main_cols.iter().map(|c| c.to_vec()).collect(), backend, ssd)?,
+    };
     let main_root = main_tree.root();
 
     // Chip Fiat-Shamir transcript bound to chip id, domain size, (zeta, alpha, beta), and main_root
@@ -156,7 +159,7 @@ pub(crate) fn prove_prepared(
         coeffs: aux_coeffs,
         lde: aux_lde,
         tree: aux_tree,
-    } = plans.commit(aux.cols, backend);
+    } = plans.commit(aux.cols, backend, ssd)?;
     let aux_root = aux_tree.root();
 
     transcript.absorb_digest(&aux_root);
@@ -168,23 +171,65 @@ pub(crate) fn prove_prepared(
     let g_last = g.pow((domain_size - 1) as u64);
     let omega_lde = BabyBear::two_adic_generator(log_lde);
 
-    let coset = Coset {
-        chip,
-        main: &main_lde,
-        aux: &aux_lde,
-        blowup,
-        g_last,
-        points: std::iter::successors(Some(shift), |&x| Some(x * omega_lde))
-            .take(lde_size)
-            .collect(),
-    };
-    let quot_evals_ext4 = coset.quotient(&Challenges {
+    let stride = main_lde.stride(lde_size);
+    let challenges = Challenges {
         claimed_sum: aux.claimed_sum,
         zeta,
         alpha,
         beta,
         lambda,
-    });
+    };
+    // Keep one arithmetic implementation for resident and tiled matrices.
+    struct Composition<'a> {
+        quotient: &'a prepare::Matrix,
+        z: Ext4,
+        gz: Ext4,
+        eta: Ext4,
+        at_z: &'a [Ext4],
+        at_gz: &'a [Ext4],
+    }
+    let traverse = |deep: Option<Composition<'_>>| -> Result<Vec<Ext4>, StarkError> {
+        let mut out = Vec::new();
+        for start in (0..lde_size).step_by(stride) {
+            let halo = if deep.is_none() { blowup } else { 0 };
+            let main = main_lde.window(start, stride, halo)?;
+            let aux = aux_lde.window(start, stride, halo)?;
+            let first = shift * omega_lde.pow(start as u64);
+            let coset = Coset {
+                chip,
+                main: &main,
+                aux: &aux,
+                domain_size,
+                blowup,
+                g_last,
+                points: std::iter::successors(Some(first), |&x| Some(x * omega_lde))
+                    .take(stride)
+                    .collect(),
+            };
+            let tile = if let Some(d) = &deep {
+                let quotient = d.quotient.window(start, stride, 0)?;
+                coset.deep(&Deep {
+                    quotient: &quotient,
+                    z: d.z,
+                    gz: d.gz,
+                    eta: d.eta,
+                    at_z: d.at_z,
+                    at_gz: d.at_gz,
+                })
+            } else {
+                coset.quotient(&challenges)
+            };
+            if stride == lde_size {
+                return Ok(tile);
+            }
+            if start == 0 {
+                out.reserve_exact(lde_size);
+            }
+            out.extend(tile);
+        }
+        Ok(out)
+    };
+    let quot_evals_ext4 = traverse(None)?;
 
     // 4. Interpolate quotient Q(X) on coset D -> verify degree < 3*N -> split into 3 degree-<N chunks
     let inv_shift = shift.inv();
@@ -216,11 +261,11 @@ pub(crate) fn prove_prepared(
 
     drop(quot_evals_ext4);
     drop(per_coord_coeffs);
-    let quot_lde = plans.extend(&quot_chunk_coeffs);
-    let quot_tree = MerkleTree {
-        num_leaves: lde_size,
-        nodes: backend.commit_matrix(&quot_lde),
-    };
+    let Commitment {
+        coeffs: quot_chunk_coeffs,
+        lde: quot_lde,
+        tree: quot_tree,
+    } = plans.encode(quot_chunk_coeffs, backend, ssd)?;
     let quotient_root = quot_tree.root();
 
     transcript.absorb_digest(&quotient_root);
@@ -251,16 +296,15 @@ pub(crate) fn prove_prepared(
 
     // 6. DEEP composition polynomial D(X) over coset D
     let eta = transcript.challenge_ext4();
-    let deep_evals = coset.deep(&Deep {
+    let deep_evals = traverse(Some(Composition {
         quotient: &quot_lde,
         z,
         gz,
         eta,
         at_z: &[main_at_z.as_slice(), &aux_at_z, &quot_at_z].concat(),
         at_gz: &[main_at_gz.as_slice(), &aux_at_gz].concat(),
-    });
+    }))?;
 
-    drop(coset);
     // 7. Run FRI on DEEP composition polynomial D(X)
     let (fri, query_indices) = fri_prove(deep_evals, shift, fri_cfg, &mut transcript, backend);
 
@@ -268,22 +312,17 @@ pub(crate) fn prove_prepared(
     let openings: Vec<StarkQueryOpening> = query_indices
         .into_iter()
         .map(|idx| {
-            let main_row: Vec<BabyBear> = (0..num_main_cols).map(|c| main_lde[c][idx]).collect();
-            let aux_row: Vec<BabyBear> = (0..num_aux_cols).map(|c| aux_lde[c][idx]).collect();
-            let quot_row: Vec<BabyBear> = (0..(NUM_QUOTIENT_CHUNKS * 4))
-                .map(|c| quot_lde[c][idx])
-                .collect();
-            StarkQueryOpening {
+            Ok::<_, StarkError>(StarkQueryOpening {
                 query_idx: idx,
-                main_row,
+                main_row: main_lde.row(idx)?,
                 main_proof: main_tree.open(idx),
-                aux_row,
+                aux_row: aux_lde.row(idx)?,
                 aux_proof: aux_tree.open(idx),
-                quot_row,
+                quot_row: quot_lde.row(idx)?,
                 quot_proof: quot_tree.open(idx),
-            }
+            })
         })
-        .collect();
+        .collect::<Result<_, _>>()?;
 
     Ok(ChipStarkProof {
         chip,

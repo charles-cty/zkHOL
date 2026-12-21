@@ -10,6 +10,8 @@ pub(crate) struct Cost {
     pub main: u64,
     pub workspace: u64,
     pub proof: u64,
+    pub streamed: u64,
+    pub streamed_main: u64,
 }
 
 impl Cost {
@@ -43,7 +45,17 @@ impl Cost {
         let active = n.min(workers * BLOCK as u64);
         let auxiliary = main + 4 * a * n + active * slots * 112;
         let workspace = late.max(auxiliary) + 65536 + workers.min(n) * 32768;
+        let tile = (n * 4).min(4096);
+        let streamed_main = n * (4 * m + 416) + tile * (4 * m + 64) + 65536;
+        // Coefficients, three resident trees, quotient and FRI buffers.
+        let streamed = (n * (4 * (m + a + 12) + 1152) + tile * (4 * (m + a + 12) + 128))
+            .max(n * 1408)
+            .max(n * (4 * (m + a) + 256) + slots * BLOCK as u64 * 112)
+            + 65536
+            + workers.min(n) * 32768;
         Ok(Self {
+            streamed,
+            streamed_main,
             plan,
             main,
             workspace,

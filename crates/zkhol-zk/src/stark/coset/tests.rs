@@ -33,6 +33,7 @@ fn all_chips_match_scalar_ood_and_deep_formulas() {
         let aux = matrix(chip.num_aux_cols(), 3000);
         let quotient = matrix(12, 6000);
         let coset = Coset {
+            domain_size: n,
             chip,
             main: &main,
             aux: &aux,

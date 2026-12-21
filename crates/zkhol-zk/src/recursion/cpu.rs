@@ -68,7 +68,14 @@ pub(super) fn prove(
             }
             let proof = rt.budget.try_reserve(cost.proof, "retained chip proof")?;
             let p = plan(&mut plans, rt, n, cost, cfg)?;
-            let permit = rt.budget.try_reserve(cost.main, chip.name())?;
+            let (permit, stream) = match rt.budget.try_reserve(cost.main, chip.name()) {
+                Ok(permit) => (permit, false),
+                Err(_) if cost.streamed_main < cost.main => (
+                    rt.budget.try_reserve(cost.streamed_main, chip.name())?,
+                    true,
+                ),
+                Err(e) => return Err(e.into()),
+            };
             let main = p.commit(
                 tbl.all_col_slices()
                     .unwrap()
@@ -76,12 +83,14 @@ pub(super) fn prove(
                     .map(<[_]>::to_vec)
                     .collect(),
                 rt.backend.as_ref(),
-            );
+                stream.then_some(&rt.ssd),
+            )?;
             let root = main.tree.root();
             transcript.absorb_u64(seg.segment_id as u64);
             transcript.absorb_u64(*chip as u64);
             transcript.absorb_digest(&root);
-            let cache = !was_spilled
+            let cache = !stream
+                && !was_spilled
                 && rt.budget.pressure() == MemoryPressure::Normal
                 && rt.budget.available() > largest + digest_bytes;
             let cached = cache.then_some((main, permit));
@@ -164,16 +173,24 @@ pub(super) fn prove(
             }
             let p = plan(&mut plans, rt, n, cost, cfg)?;
             let need = cost.workspace - if entry.cached.is_some() { cost.main } else { 0 };
-            let permit = rt.budget.try_reserve(need, kind.name())?;
-            batch.push((p, permit));
+            let (permit, stream) = match rt.budget.try_reserve(need, kind.name()) {
+                Ok(permit) => (permit, false),
+                Err(_) if !batch.is_empty() => break,
+                Err(_) if cost.streamed < need => {
+                    entry.cached = None;
+                    (rt.budget.try_reserve(cost.streamed, kind.name())?, true)
+                }
+                Err(e) => return Err(e.into()),
+            };
+            batch.push((p, permit, stream));
             if n >= 2048 {
                 break;
             }
         }
         let count = batch.len();
-        let work = |((_, kind, table, entry), (p, _permit)): (
+        let work = |((_, kind, table, entry), (p, _permit, stream)): (
             &mut (usize, ChipKind, &mut SoaTable, &mut Entry),
-            (Arc<Plans>, Reservation),
+            (Arc<Plans>, Reservation, bool),
         )| {
             let (main, _cached_permit) = entry.cached.take().unzip();
             let cols = table.all_col_slices().unwrap();
@@ -188,7 +205,8 @@ pub(super) fn prove(
                 rt.backend.as_ref(),
                 &p,
                 main,
-                !serial,
+                !serial && !stream,
+                stream.then_some(&rt.ssd),
             )?;
             if proof.main_root != entry.root {
                 return Err(StarkError::VerificationFailed(

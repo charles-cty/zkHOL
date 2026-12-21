@@ -1,11 +1,11 @@
-#[cfg(feature="prover")]
-pub mod schedule;
 pub mod air;
 pub mod fri;
 #[cfg(feature = "prover")]
 pub mod logup;
 pub mod merkle;
 pub mod recursion;
+#[cfg(feature = "prover")]
+pub mod schedule;
 pub mod stark;
 
 pub use fri::{FriConfig, FriProof};
