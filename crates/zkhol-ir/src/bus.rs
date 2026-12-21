@@ -1,17 +1,37 @@
+use crate::ast_hash::{PublicHypSetAst, PublicTermAst};
 use serde::{Deserialize, Serialize};
 use zkhol_field::{BabyBear, Ext4};
 
-/// Typed cross-table Lookup Bus identifiers in the zkHOL Relational SSA Proof IR.
+/// Typed cross-table Lookup Bus identifiers in the cryptographically hardened zkHOL zkVM.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[repr(u32)]
 pub enum BusId {
-    TypeNode = 1,
-    TermNode = 2,
-    Theorem = 3,
-    SortCheck = 4,
-    SubstRel = 5,
-    ComputeBridge = 6,
-    PublicExport = 7,
+    /// `(type_id, d_type)` — binds internal TypeId to its canonical AST hash `H_zeta(type)`.
+    TypeDigest = 1,
+    /// `(type_id, dom_id, cod_id)` — proves `type_id == Fun(dom_id, cod_id)`.
+    FunType = 2,
+    /// `(term_id, d_term, ty_id)` — binds TermId to its canonical AST hash `H_zeta(term)` and TypeId.
+    TermDigest = 3,
+    /// `(term_id, tag, arg0, arg1, ty_id)` — exposes exact structural decomposition of Comb/Abs/Const.
+    TermStruct = 4,
+    /// `(eq_term_id, lhs_id, rhs_id)` — proven by `EqTable`: `eq_term_id == ((= lhs_id) rhs_id)`.
+    EqTerm = 5,
+    /// `(set_id, d_hyps)` — binds HypSetId to canonical sorted hypothesis-set AST hash.
+    HypDigest = 6,
+    /// `(op_tag, lhs_set, rhs_val, res_set)` — proven by `HypSetTable` (Singleton/Union/Remove/NotFv).
+    HypOp = 7,
+    /// `(thm_id, hyps_id, concl_id)` — proven by `ProofRuleTable`.
+    Theorem = 8,
+    /// `(witness_id, type_id, sort_id)` — proven by `SortClassTable`.
+    SortCheck = 9,
+    /// `(subst_id, kind_tag, src_term, dst_term, aux_param)` — proven by `SubstTable`.
+    SubstRel = 10,
+    /// `(trace_id, fn_id, lhs_term_id, rhs_term_id)` — proven by `ComputeTable`.
+    ComputeBridge = 11,
+    /// `(d_hyps, d_concl)` — ID-independent canonical AST hashes of exported theorems!
+    PublicExport = 12,
+    /// `(d_prop)` — ID-independent canonical AST hash of every AXIOM step used!
+    PublicAxiom = 13,
 }
 
 impl BusId {
@@ -19,97 +39,78 @@ impl BusId {
     pub const fn as_fe(self) -> BabyBear {
         BabyBear::new_checked(self as u32)
     }
-}
-
-/// Single relational lookup bus interaction (provide: mult > 0, consume: mult < 0).
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct BusInteraction {
-    pub bus: BusId,
-    pub values: [BabyBear; 4],
-    pub multiplicity: i32,
-}
-
-impl BusInteraction {
-    #[inline]
-    pub fn provide(bus: BusId, values: [BabyBear; 4], mult: u32) -> Self {
-        Self {
-            bus,
-            values,
-            multiplicity: mult as i32,
-        }
-    }
 
     #[inline]
-    pub fn consume(bus: BusId, values: [BabyBear; 4]) -> Self {
-        Self {
-            bus,
-            values,
-            multiplicity: -1,
-        }
-    }
-
-    /// Compress `(bus, values[0..4])` via Fiat-Shamir random linear combination:
-    ///   rlc = alpha + beta*bus + beta^2*v0 + beta^3*v1 + beta^4*v2 + beta^5*v3
-    #[inline]
-    pub fn fingerprint(&self, alpha: Ext4, beta: Ext4) -> Ext4 {
-        let mut acc = Ext4::from_base(self.values[3]);
-        acc = acc * beta + Ext4::from_base(self.values[2]);
-        acc = acc * beta + Ext4::from_base(self.values[1]);
-        acc = acc * beta + Ext4::from_base(self.values[0]);
-        acc = acc * beta + Ext4::from_base(self.bus.as_fe());
-        acc * beta + alpha
-    }
-
-    /// Contribution to the Haböck LogUp sum: `mult / fingerprint(alpha, beta)`.
-    #[inline]
-    pub fn logup_term(&self, alpha: Ext4, beta: Ext4) -> Ext4 {
-        if self.multiplicity == 0 {
-            return Ext4::ZERO;
-        }
-        let m = BabyBear::from_i64(self.multiplicity as i64);
-        self.fingerprint(alpha, beta).inv().mul_base(m)
+    pub const fn as_ext4(self) -> Ext4 {
+        Ext4::from_base(self.as_fe())
     }
 }
 
-/// Public statement of a verified zkHOL proof (exposed to the verifier).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PublicStatement {
-    /// Exported theorems: `(thm_id, hyps_id, concl_id, human_summary)`.
-    pub exported_theorems: Vec<ExportedTheorem>,
-    /// Exact axiom labels relied upon by the proof (empty for purely constructive/definitional proofs!).
-    pub axioms_used: Vec<String>,
-    /// Total number of SSA proof steps across all segments.
-    pub total_proof_steps: usize,
-    /// Total number of verified coprocessor compute steps.
-    pub total_compute_steps: usize,
+/// Exact RLC denominator over F_{p^4} used identically by BOTH:
+///   1. AIR constraints in `zkhol-zk/src/air.rs`
+///   2. Aux trace builder in `zkhol-zk/src/logup.rs`
+///   3. Verifier's `PublicStatement::public_logup_sum()`
+///
+///   rlc(bus, [v0, v1, v2, v3, v4]) = alpha + beta*bus + beta^2*v0 + ... + beta^6*v4
+#[inline]
+pub fn rlc_tuple(bus: BusId, vals: &[Ext4], alpha: Ext4, beta: Ext4) -> Ext4 {
+    let mut acc = alpha + beta * bus.as_ext4();
+    let mut bp = beta * beta;
+    for &v in vals {
+        acc += bp * v;
+        bp *= beta;
+    }
+    acc
 }
 
+/// Publicly exported theorem carrying its FULL canonical AST (no hidden/unverified internal IDs!).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportedTheorem {
     pub name: String,
-    pub thm_id: u32,
-    pub hyps_id: u32,
-    pub concl_id: u32,
+    pub hyps_ast: PublicHypSetAst,
+    pub concl_ast: PublicTermAst,
     pub pretty: String,
 }
 
+/// Publicly declared axiom carrying its FULL canonical AST proposition!
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicAxiom {
+    pub label: String,
+    pub prop_ast: PublicTermAst,
+    pub pretty: String,
+}
+
+/// Complete Public Statement verified independently by the client verifier.
+/// Binds every exported theorem and every axiom relied upon via exact AST hashes `H_zeta`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicStatement {
+    pub exported_theorems: Vec<ExportedTheorem>,
+    pub axioms_used: Vec<PublicAxiom>,
+    pub total_proof_steps: usize,
+    pub total_compute_steps: usize,
+}
+
 impl PublicStatement {
-    /// Public boundary interactions consumed by the verifier (`BusId::PublicExport`).
-    /// These cancel the `PublicExport` provides emitted by `ProofRuleTable`!
-    pub fn public_bus_interactions(&self) -> Vec<BusInteraction> {
-        self.exported_theorems
-            .iter()
-            .map(|t| {
-                BusInteraction::consume(
-                    BusId::PublicExport,
-                    [
-                        BabyBear::from_u64(t.thm_id as u64),
-                        BabyBear::from_u64(t.hyps_id as u64),
-                        BabyBear::from_u64(t.concl_id as u64),
-                        BabyBear::ZERO,
-                    ],
-                )
-            })
-            .collect()
+    /// Verifier-side independent computation of the public LogUp boundary sum:
+    ///   - For each exported theorem: `-1 / rlc(PublicExport, [H_zeta(hyps_ast), H_zeta(concl_ast)])`
+    ///   - For each declared axiom:   `-1 / rlc(PublicAxiom,  [H_zeta(prop_ast)])`
+    ///
+    /// Note: These consume the exact `+1` provides emitted by `ProofRuleTable` rows, so:
+    ///   - Prover CANNOT swap theorem text / forge theorem ASTs
+    ///   - Prover CANNOT hide undeclared AXIOM steps
+    pub fn public_logup_sum(&self, zeta: Ext4, alpha: Ext4, beta: Ext4) -> Ext4 {
+        let mut sum = Ext4::ZERO;
+        for thm in &self.exported_theorems {
+            let dh = thm.hyps_ast.hash(zeta);
+            let dc = thm.concl_ast.hash(zeta);
+            let den = rlc_tuple(BusId::PublicExport, &[dh, dc], alpha, beta);
+            sum -= den.inv();
+        }
+        for ax in &self.axioms_used {
+            let dp = ax.prop_ast.hash(zeta);
+            let den = rlc_tuple(BusId::PublicAxiom, &[dp], alpha, beta);
+            sum -= den.inv();
+        }
+        sum
     }
 }

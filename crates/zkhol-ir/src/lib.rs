@@ -1,23 +1,34 @@
+pub mod ast_hash;
 pub mod bus;
 pub mod lower;
+pub mod slot_specs;
 pub mod tables;
 
-pub use bus::{BusId, BusInteraction, ExportedTheorem, PublicStatement};
-pub use lower::{IrSegment, RelationalIrProgram};
+pub use ast_hash::{
+    PublicHypSetAst, PublicTermAst, PublicTypeAst, TAG_ABS, TAG_BVAR, TAG_COMB, TAG_CONST,
+    TAG_FVAR, TAG_HYP_CONS, TAG_HYP_EMPTY, TAG_TCON, TAG_TVAR, hash_abs_fields, hash_bvar_fields,
+    hash_comb_fields, hash_const_fields, hash_fvar_fields, hash_hyp_cons_fields, hash_hyp_empty,
+    hash_tcon_fields, hash_tvar_fields, symbol_fingerprint,
+};
+pub use bus::{BusId, ExportedTheorem, PublicAxiom, PublicStatement, rlc_tuple};
+pub use lower::{AstDigestLookup, IrSegment, RelationalIrProgram};
+pub use slot_specs::{
+    CONST_EQ_ID, EMPTY_HYPS_ID, SlotEval, TY_BOOL_ID, eval_chip_logup_slots,
+};
 pub use tables::{
-    ChipKind, compute_cols, hyp_cols, proof_cols, sort_cols, subst_cols, term_cols, type_cols,
+    ChipKind, compute_cols, eq_cols, hyp_cols, proof_cols, sort_cols, subst_cols, term_cols,
+    type_cols,
 };
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use zkhol_compute::{CvProgram, eval_and_bridge_to_hol};
-    use zkhol_field::{BabyBear, Ext4};
     use zkhol_hol::{HolKernel, execute_holp_script};
     use zkhol_store::MemoryBudget;
 
     #[test]
-    fn test_relational_ir_lowering_and_logup_conservation() {
+    fn test_hardened_relational_ir_and_13_bus_conservation() {
         let script = r#"
             (class semigroup)
             (class monoid semigroup)
@@ -25,12 +36,19 @@ mod tests {
             (refl r0 (var x 'A::monoid))
             (inst_type r1 ((A monoid num)) r0)
             (trans r2 r1 r1)
-            (export r2)
+            (abs r3 x num r2)
+            (beta r4 (app (lam z num (var z num)) (const 0 num)))
+            (assume a0 (var p bool))
+            (deduct_antisym d0 a0 a0)
+            (axiom ax0 "TEST_AX" (const T bool))
+            (export r3)
+            (export r4)
+            (export d0)
+            (export ax0)
         "#;
         let mut kernel = HolKernel::new();
         let res = execute_holp_script(&mut kernel, script).unwrap();
 
-        // Also bridge a CV coprocessor computation into the SAME proof DAG!
         let (fib_prog, fib_id) = CvProgram::with_fib();
         let (fib_thm, fib_trace) =
             eval_and_bridge_to_hol(&mut kernel, &fib_prog, fib_id, &[10], 1).unwrap();
@@ -39,35 +57,12 @@ mod tests {
         exports.push(("fib_10".to_string(), fib_thm));
 
         let budget = MemoryBudget::default_cpu();
-        // Test multi-segment partitioning (max_segment_rows = 2 -> 2 segments)
-        let ir = RelationalIrProgram::lower(&kernel, &[fib_trace], &exports, 2, budget);
-        assert!(ir.verify_bus_conservation());
-
-        // Verify algebraic LogUp cancellation over F_{p^4} at random Fiat-Shamir point
-        let alpha = Ext4::new(
-            BabyBear::new(111),
-            BabyBear::new(222),
-            BabyBear::new(333),
-            BabyBear::new(444),
+        let ir = RelationalIrProgram::lower(&kernel, &[fib_trace], &exports, 3, budget);
+        assert!(ir.segments.len() >= 3);
+        assert_eq!(ir.statement.axioms_used.len(), 1);
+        assert!(
+            ir.verify_bus_conservation(),
+            "All 13 in-row Lookup Buses + AST hashes + PublicExport + PublicAxiom must balance to 0"
         );
-        let beta = Ext4::new(
-            BabyBear::new(555),
-            BabyBear::new(666),
-            BabyBear::new(777),
-            BabyBear::new(888),
-        );
-
-        let mut total = Ext4::ZERO;
-        for seg in &ir.segments {
-            for (_, inters) in &seg.chip_interactions {
-                for inter in inters {
-                    total += inter.logup_term(alpha, beta);
-                }
-            }
-        }
-        for pub_inter in ir.statement.public_bus_interactions() {
-            total += pub_inter.logup_term(alpha, beta);
-        }
-        assert_eq!(total, Ext4::ZERO, "Global LogUp sum must vanish identically");
     }
 }

@@ -1,8 +1,6 @@
-use crate::air::{
-    ConstraintFolder, LOGUP_AUX_COLS, NUM_QUOTIENT_CHUNKS, eval_chip_air, eval_logup_air,
-};
+use crate::air::{ConstraintFolder, NUM_QUOTIENT_CHUNKS, eval_chip_full_air};
 use crate::fri::{FriConfig, FriProof, fri_prove, fri_verify};
-use crate::logup::LogUpAuxTrace;
+use crate::logup::ChipAuxTrace;
 use crate::merkle::{MerkleProof, MerkleTree};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -11,7 +9,7 @@ use zkhol_backend::ComputeBackend;
 use zkhol_field::{
     BabyBear, Digest, Ext4, GENERATOR, NttPlan, Transcript, eval_poly_ext4, poseidon2_hash,
 };
-use zkhol_ir::{BusInteraction, ChipKind};
+use zkhol_ir::{AstDigestLookup, ChipKind};
 
 #[derive(Error, Debug)]
 pub enum StarkError {
@@ -49,6 +47,7 @@ pub struct ChipStarkProof {
     pub chip: ChipKind,
     pub domain_size: usize,
     pub num_main_cols: usize,
+    pub num_aux_cols: usize,
     pub main_root: Digest,
     pub aux_root: Digest,
     pub quotient_root: Digest,
@@ -58,14 +57,12 @@ pub struct ChipStarkProof {
     pub fri: FriProof,
 }
 
-/// Prepare monomial coefficients of a column given its evaluations on H = <g>.
 fn evals_to_coeffs(evals: &[BabyBear], plan_n: &NttPlan) -> Vec<BabyBear> {
     let mut coeffs = evals.to_vec();
     plan_n.inverse(&mut coeffs);
     coeffs
 }
 
-/// Coset LDE directly from monomial coefficients of degree < n onto `shift * <omega_{n*blowup}>`.
 fn coeffs_to_coset_lde(
     coeffs: &[BabyBear],
     shift: BabyBear,
@@ -81,23 +78,23 @@ fn coeffs_to_coset_lde(
     buf
 }
 
-/// Prove one chip's main SoA columns + LogUp interactions under shared segment challenges `(alpha, beta)`.
+/// Prove one chip's main SoA columns + in-row algebraically bound AST digests & LogUp slots
+/// under global Fiat-Shamir challenges `(zeta, alpha, beta)`.
+#[allow(clippy::too_many_arguments)]
 pub fn prove_chip_stark(
     chip: ChipKind,
     raw_main_cols: &[Vec<BabyBear>],
-    interactions: &[BusInteraction],
+    digests: &AstDigestLookup,
+    zeta: Ext4,
     alpha: Ext4,
     beta: Ext4,
     fri_cfg: &FriConfig,
     backend: &dyn ComputeBackend,
 ) -> Result<ChipStarkProof, StarkError> {
     let num_main_cols = raw_main_cols.len();
-    assert!(num_main_cols > 0);
-    let raw_rows = raw_main_cols[0].len();
-    let domain_size = raw_rows
-        .max(interactions.len())
-        .max(8)
-        .next_power_of_two();
+    assert_eq!(num_main_cols, chip.num_cols());
+    let num_aux_cols = chip.num_aux_cols();
+    let domain_size = raw_main_cols[0].len().max(8).next_power_of_two();
     let blowup = fri_cfg.blowup;
     let lde_size = domain_size * blowup;
     let log_n = domain_size.trailing_zeros() as usize;
@@ -107,7 +104,6 @@ pub fn prove_chip_stark(
     let plan_n = NttPlan::new(log_n);
     let plan_lde = NttPlan::new(log_lde);
 
-    // Pad main columns to `domain_size` with zero (inactive) rows if interactions exceeded main rows
     let main_cols: Vec<Vec<BabyBear>> = raw_main_cols
         .iter()
         .map(|col| {
@@ -130,17 +126,20 @@ pub fn prove_chip_stark(
     let main_tree = MerkleTree::build(&main_leaves, backend);
     let main_root = main_tree.root();
 
-    // Chip Fiat-Shamir transcript bound to chip id, domain size, shared LogUp challenges, and main_root
-    let mut transcript = Transcript::new(b"zkHOL::ChipStark::v1");
+    // Chip Fiat-Shamir transcript bound to chip id, domain size, (zeta, alpha, beta), and main_root
+    let mut transcript = Transcript::new(b"zkHOL::ChipStark::v2");
     transcript.absorb_u64(chip as u64);
     transcript.absorb_u64(domain_size as u64);
+    transcript.absorb_ext4(zeta);
     transcript.absorb_ext4(alpha);
     transcript.absorb_ext4(beta);
     transcript.absorb_digest(&main_root);
 
-    // 2. LogUp auxiliary trace, monomials, LDE, and Merkle commitment
-    let logup = LogUpAuxTrace::build(interactions, domain_size, alpha, beta, backend);
-    let aux_coeffs: Vec<Vec<BabyBear>> = logup
+    // 2. Build in-row algebraically bound Aux trace (AST digests + LogUp slot quotients + phi)
+    let aux = ChipAuxTrace::build(chip, &main_cols, digests, alpha, beta, backend);
+    assert_eq!(aux.cols.len(), num_aux_cols);
+
+    let aux_coeffs: Vec<Vec<BabyBear>> = aux
         .cols
         .par_iter()
         .map(|c| evals_to_coeffs(c, &plan_n))
@@ -154,7 +153,7 @@ pub fn prove_chip_stark(
     let aux_root = aux_tree.root();
 
     transcript.absorb_digest(&aux_root);
-    transcript.absorb_ext4(logup.claimed_sum);
+    transcript.absorb_ext4(aux.claimed_sum);
 
     // 3. Constraint batching challenge `lambda` and quotient evaluation over coset D
     let lambda = transcript.challenge_ext4();
@@ -174,16 +173,26 @@ pub fn prove_chip_stark(
                 cur_main.push(Ext4::from_base(main_lde[c][i]));
                 next_main.push(Ext4::from_base(main_lde[c][next_i]));
             }
-            let mut cur_aux = Vec::with_capacity(LOGUP_AUX_COLS);
-            let mut next_aux = Vec::with_capacity(LOGUP_AUX_COLS);
-            for c in 0..LOGUP_AUX_COLS {
+            let mut cur_aux = Vec::with_capacity(num_aux_cols);
+            let mut next_aux = Vec::with_capacity(num_aux_cols);
+            for c in 0..num_aux_cols {
                 cur_aux.push(Ext4::from_base(aux_lde[c][i]));
                 next_aux.push(Ext4::from_base(aux_lde[c][next_i]));
             }
 
             let mut folder = ConstraintFolder::new(x, domain_size, g_last, lambda);
-            eval_chip_air(chip, &cur_main, &next_main, &mut folder);
-            eval_logup_air(&cur_aux, &next_aux, logup.claimed_sum, &mut folder);
+            eval_chip_full_air(
+                chip,
+                &cur_main,
+                &next_main,
+                &cur_aux,
+                &next_aux,
+                aux.claimed_sum,
+                zeta,
+                alpha,
+                beta,
+                &mut folder,
+            );
             folder.acc
         })
         .collect();
@@ -192,7 +201,6 @@ pub fn prove_chip_stark(
     let inv_shift = shift.inv();
     let mut quot_chunk_coeffs: Vec<Vec<BabyBear>> =
         Vec::with_capacity(NUM_QUOTIENT_CHUNKS * 4);
-    // Order: chunk 0 coords 0..4, chunk 1 coords 0..4, chunk 2 coords 0..4
     let mut per_coord_coeffs = vec![Vec::new(); 4];
     for coord in 0..4 {
         let mut buf: Vec<BabyBear> = quot_evals_ext4.iter().map(|e| e.0[coord]).collect();
@@ -202,7 +210,6 @@ pub fn prove_chip_stark(
             *c *= inv_s_pow;
             inv_s_pow *= inv_shift;
         }
-        // Soundness self-check: every coefficient >= NUM_QUOTIENT_CHUNKS * domain_size MUST be 0!
         for j in (NUM_QUOTIENT_CHUNKS * domain_size)..lde_size {
             if !buf[j].is_zero() {
                 return Err(StarkError::ConstraintViolation { chip, bad_idx: j });
@@ -271,7 +278,7 @@ pub fn prove_chip_stark(
                 acc_gz += eta_pow * (fx - main_at_gz[c]);
                 eta_pow *= eta;
             }
-            for c in 0..LOGUP_AUX_COLS {
+            for c in 0..num_aux_cols {
                 let fx = Ext4::from_base(aux_lde[c][i]);
                 acc_z += eta_pow * (fx - aux_at_z[c]);
                 acc_gz += eta_pow * (fx - aux_at_gz[c]);
@@ -295,7 +302,7 @@ pub fn prove_chip_stark(
         .into_iter()
         .map(|idx| {
             let main_row: Vec<BabyBear> = (0..num_main_cols).map(|c| main_lde[c][idx]).collect();
-            let aux_row: Vec<BabyBear> = (0..LOGUP_AUX_COLS).map(|c| aux_lde[c][idx]).collect();
+            let aux_row: Vec<BabyBear> = (0..num_aux_cols).map(|c| aux_lde[c][idx]).collect();
             let quot_row: Vec<BabyBear> = (0..(NUM_QUOTIENT_CHUNKS * 4))
                 .map(|c| quot_lde[c][idx])
                 .collect();
@@ -315,10 +322,11 @@ pub fn prove_chip_stark(
         chip,
         domain_size,
         num_main_cols,
+        num_aux_cols,
         main_root,
         aux_root,
         quotient_root,
-        claimed_logup_sum: logup.claimed_sum,
+        claimed_logup_sum: aux.claimed_sum,
         ood: OodEvaluations {
             main_at_z,
             main_at_gz,
@@ -331,9 +339,10 @@ pub fn prove_chip_stark(
     })
 }
 
-/// Cryptographically verify a single chip STARK proof (DEEP-ALI + LogUp AIR + Merkle + FRI).
+/// Cryptographically verify a single chip STARK proof (Main AIR + AST H_zeta + In-Row LogUp + FRI).
 pub fn verify_chip_stark(
     proof: &ChipStarkProof,
+    zeta: Ext4,
     alpha: Ext4,
     beta: Ext4,
     fri_cfg: &FriConfig,
@@ -347,10 +356,15 @@ pub fn verify_chip_stark(
             "unexpected main column count".into(),
         ));
     }
+    if proof.num_aux_cols != proof.chip.num_aux_cols() {
+        return Err(StarkError::VerificationFailed(
+            "unexpected aux column count".into(),
+        ));
+    }
     if proof.ood.main_at_z.len() != proof.num_main_cols
         || proof.ood.main_at_gz.len() != proof.num_main_cols
-        || proof.ood.aux_at_z.len() != LOGUP_AUX_COLS
-        || proof.ood.aux_at_gz.len() != LOGUP_AUX_COLS
+        || proof.ood.aux_at_z.len() != proof.num_aux_cols
+        || proof.ood.aux_at_gz.len() != proof.num_aux_cols
         || proof.ood.quot_at_z.len() != NUM_QUOTIENT_CHUNKS * 4
     {
         return Err(StarkError::VerificationFailed(
@@ -367,9 +381,10 @@ pub fn verify_chip_stark(
     let omega_lde = BabyBear::two_adic_generator(log_lde);
 
     // 1. Replay Fiat-Shamir transcript identically
-    let mut transcript = Transcript::new(b"zkHOL::ChipStark::v1");
+    let mut transcript = Transcript::new(b"zkHOL::ChipStark::v2");
     transcript.absorb_u64(proof.chip as u64);
     transcript.absorb_u64(n as u64);
+    transcript.absorb_ext4(zeta);
     transcript.absorb_ext4(alpha);
     transcript.absorb_ext4(beta);
     transcript.absorb_digest(&proof.main_root);
@@ -396,20 +411,20 @@ pub fn verify_chip_stark(
 
     // 2. Verify DEEP-ALI constraint identity at OOD point `z`!
     let mut folder = ConstraintFolder::new(z, n, g_last, lambda);
-    eval_chip_air(
+    eval_chip_full_air(
         proof.chip,
         &proof.ood.main_at_z,
         &proof.ood.main_at_gz,
-        &mut folder,
-    );
-    eval_logup_air(
         &proof.ood.aux_at_z,
         &proof.ood.aux_at_gz,
         proof.claimed_logup_sum,
+        zeta,
+        alpha,
+        beta,
         &mut folder,
     );
 
-    // Reconstruct Q(z) = Q_0(z) + z^n Q_1(z) + z^{2n} Q_2(z) from base-coordinate openings
+    // Reconstruct Q(z) = Q_0(z) + z^n Q_1(z) + z^{2n} Q_2(z)
     let x1 = Ext4::new(BabyBear::ZERO, BabyBear::ONE, BabyBear::ZERO, BabyBear::ZERO);
     let x2 = Ext4::new(BabyBear::ZERO, BabyBear::ZERO, BabyBear::ONE, BabyBear::ZERO);
     let x3 = Ext4::new(BabyBear::ZERO, BabyBear::ZERO, BabyBear::ZERO, BabyBear::ONE);
@@ -455,7 +470,7 @@ pub fn verify_chip_stark(
             ));
         }
         if opening.main_row.len() != proof.num_main_cols
-            || opening.aux_row.len() != LOGUP_AUX_COLS
+            || opening.aux_row.len() != proof.num_aux_cols
             || opening.quot_row.len() != NUM_QUOTIENT_CHUNKS * 4
         {
             return Err(StarkError::VerificationFailed(
@@ -508,7 +523,7 @@ pub fn verify_chip_stark(
             acc_gz += eta_pow * (fx - proof.ood.main_at_gz[c]);
             eta_pow *= eta;
         }
-        for c in 0..LOGUP_AUX_COLS {
+        for c in 0..proof.num_aux_cols {
             let fx = Ext4::from_base(opening.aux_row[c]);
             acc_z += eta_pow * (fx - proof.ood.aux_at_z[c]);
             acc_gz += eta_pow * (fx - proof.ood.aux_at_gz[c]);

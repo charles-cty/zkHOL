@@ -88,13 +88,13 @@ impl HypSetDag {
     }
 
     pub fn union(&mut self, a: HypSetId, b: HypSetId) -> HypSetId {
-        if a == self.empty {
-            return b;
-        }
-        if b == self.empty || a == b {
-            return a;
-        }
-        let res = self.union_rec(a, b);
+        let res = if a == self.empty {
+            b
+        } else if b == self.empty || a == b {
+            a
+        } else {
+            self.union_rec(a, b)
+        };
         self.ops.push(HypOpWitness {
             kind: HypOpKind::Union,
             lhs: a,
@@ -132,10 +132,11 @@ impl HypSetDag {
     }
 
     pub fn remove(&mut self, set: HypSetId, target: TermId) -> HypSetId {
-        if set == self.empty {
-            return self.empty;
-        }
-        let res = self.remove_rec(set, target);
+        let res = if set == self.empty {
+            self.empty
+        } else {
+            self.remove_rec(set, target)
+        };
         self.ops.push(HypOpWitness {
             kind: HypOpKind::Remove,
             lhs: set,

@@ -185,12 +185,18 @@ fn main() -> Result<()> {
             let t0 = Instant::now();
             verify_zkhol_proof(&proof)?;
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let ax_labels: Vec<&str> = proof
+                .statement
+                .axioms_used
+                .iter()
+                .map(|a| a.label.as_str())
+                .collect();
             println!(
                 "[zkHOL] VERIFIED OK in {:.2} ms | {} steps | {} segments | axioms: {:?}",
                 ms,
                 proof.statement.total_proof_steps,
                 proof.tree.num_leaves(),
-                proof.statement.axioms_used
+                ax_labels
             );
             for thm in &proof.statement.exported_theorems {
                 println!("  Theorem [{}]: {}", thm.name, thm.pretty);
@@ -313,7 +319,13 @@ fn run_demo(fib_n: u32, ram_budget_mb: u64) -> Result<()> {
     for thm in &proof.statement.exported_theorems {
         println!("  * {}: {}", thm.name, thm.pretty);
     }
-    println!("Axioms relied upon: {:?}", proof.statement.axioms_used);
+    let ax_labels: Vec<&str> = proof
+        .statement
+        .axioms_used
+        .iter()
+        .map(|a| a.label.as_str())
+        .collect();
+    println!("Axioms relied upon: {:?}", ax_labels);
     Ok(())
 }
 

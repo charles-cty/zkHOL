@@ -1,39 +1,82 @@
-use crate::bus::{BusId, BusInteraction, ExportedTheorem, PublicStatement};
-use crate::tables::ChipKind;
-use hashbrown::HashMap;
+use crate::ast_hash::{
+    PublicHypSetAst, PublicTermAst, PublicTypeAst, TAG_ABS, TAG_BVAR, TAG_COMB, TAG_CONST,
+    TAG_FVAR, canonical_sort_key, symbol_fingerprint,
+};
+use crate::bus::{ExportedTheorem, PublicAxiom, PublicStatement};
+use crate::slot_specs::{CONST_EQ_ID, EMPTY_HYPS_ID, eval_chip_logup_slots};
+use crate::tables::{ChipKind, eq_cols, hyp_cols, proof_cols, sort_cols, subst_cols, term_cols, type_cols};
+use hashbrown::{HashMap, HashSet};
 use std::sync::Arc;
 use zkhol_compute::{ComputeTrace, CvOp};
-use zkhol_field::BabyBear;
+use zkhol_field::{BabyBear, Ext4};
 use zkhol_hol::{
-    HolKernel, HypSetKey, RuleTag, SortWitnessKind, TermKey, ThmId, TypeKey,
+    HolKernel, HypOpKind, HypSetKey, RuleTag, SortWitnessKind, SubstKind, TCON_FUN, TermId,
+    TermKey, ThmId, TypeKey,
 };
 use zkhol_store::{MemoryBudget, SoaTable};
 
-/// A single self-contained Relational SSA IR segment bounded in row count for memory-adaptive proving.
+/// Self-contained Relational SSA IR segment bounded in proof-rule row count.
 #[derive(Debug)]
 pub struct IrSegment {
     pub segment_id: usize,
     pub tables: Vec<(ChipKind, SoaTable)>,
-    /// Per-chip lookup bus interactions emitted by active rows of each table.
-    pub chip_interactions: Vec<(ChipKind, Vec<BusInteraction>)>,
-    /// Segment-level public/boundary interactions needed to balance cross-segment references.
-    /// For a single-segment proof, this equals `PublicStatement::public_bus_interactions()`.
-    /// Across multi-segment proofs, summing all `boundary_interactions` across all segments equals
-    /// `PublicStatement::public_bus_interactions()` (internal cross-segment edges cancel to 0!).
-    pub boundary_interactions: Vec<BusInteraction>,
     pub proof_step_range: (usize, usize),
 }
 
-/// Complete lowered Typed Relational SSA Proof IR program.
+/// Complete lowered Typed Relational SSA Proof IR program with full canonical AST public statement.
 #[derive(Debug)]
 pub struct RelationalIrProgram {
     pub segments: Vec<IrSegment>,
     pub statement: PublicStatement,
+    /// Precomputed canonical ASTs indexed by internal ID (used by Prover to build aux digest columns
+    /// after sampling Fiat-Shamir `zeta`!). NOT included in the `.zkhol` proof artifact.
+    pub type_asts: Vec<PublicTypeAst>,
+    pub term_asts: Vec<PublicTermAst>,
+    pub hyp_asts: Vec<PublicHypSetAst>,
+}
+
+/// Extracted `EqTable` row for a term `eq_term_id == ((= lhs_id) rhs_id)`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+struct EqRow {
+    eq_term_id: u32,
+    eq_app_id: u32,
+    eq_const_id: u32,
+    lhs_id: u32,
+    rhs_id: u32,
+}
+
+fn extract_eq_row(kernel: &HolKernel, term: TermId) -> Option<EqRow> {
+    if let TermKey::Comb {
+        func: app_id,
+        arg: rhs_id,
+        ..
+    } = *kernel.terms.get(term)
+    {
+        if let TermKey::Comb {
+            func: eq_const_id,
+            arg: lhs_id,
+            ..
+        } = *kernel.terms.get(app_id)
+        {
+            if let TermKey::Const { const_id, .. } = *kernel.terms.get(eq_const_id) {
+                if const_id.0 == CONST_EQ_ID {
+                    return Some(EqRow {
+                        eq_term_id: term.raw(),
+                        eq_app_id: app_id.raw(),
+                        eq_const_id: eq_const_id.raw(),
+                        lhs_id: lhs_id.raw(),
+                        rhs_id: rhs_id.raw(),
+                    });
+                }
+            }
+        }
+    }
+    None
 }
 
 impl RelationalIrProgram {
-    /// Lower a verified `HolKernel` and optional coprocessor traces into a single-segment or
-    /// multi-segment Typed Relational SSA Proof IR, bounded by `max_segment_rows`.
+    /// Lower a verified `HolKernel` (+ optional CV compute traces) into the 8-table
+    /// cryptographically hardened Relational SSA IR, partitioned into segments of `max_segment_rows`.
     pub fn lower(
         kernel: &HolKernel,
         compute_traces: &[ComputeTrace],
@@ -41,9 +84,17 @@ impl RelationalIrProgram {
         max_segment_rows: usize,
         budget: Arc<MemoryBudget>,
     ) -> Self {
-        let exported_set: HashMap<u32, String> = exported
-            .iter()
-            .map(|(name, tid)| (tid.raw(), name.clone()))
+        let exported_set: HashSet<u32> = exported.iter().map(|(_, tid)| tid.raw()).collect();
+
+        // Build full canonical ASTs for every interned TypeId, TermId, HypSetId (1-indexed -> vec[id-1])
+        let type_asts: Vec<PublicTypeAst> = (1..=kernel.types.dag.len() as u32)
+            .map(|id| PublicTypeAst::from_kernel(kernel, zkhol_store::NodeId::new(id)))
+            .collect();
+        let term_asts: Vec<PublicTermAst> = (1..=kernel.terms.dag.len() as u32)
+            .map(|id| PublicTermAst::from_kernel(kernel, zkhol_store::NodeId::new(id)))
+            .collect();
+        let hyp_asts: Vec<PublicHypSetAst> = (1..=kernel.hyps.dag.len() as u32)
+            .map(|id| PublicHypSetAst::from_kernel(kernel, zkhol_store::NodeId::new(id)))
             .collect();
 
         let exported_theorems: Vec<ExportedTheorem> = exported
@@ -52,9 +103,21 @@ impl RelationalIrProgram {
                 let step = kernel.get_thm(*tid);
                 ExportedTheorem {
                     name: name.clone(),
-                    thm_id: step.id.raw(),
-                    hyps_id: step.hyps.raw(),
-                    concl_id: step.concl.raw(),
+                    hyps_ast: hyp_asts[step.hyps.index()].clone(),
+                    concl_ast: term_asts[step.concl.index()].clone(),
+                    pretty: kernel.format_thm(*tid),
+                }
+            })
+            .collect();
+
+        let axioms_used: Vec<PublicAxiom> = kernel
+            .axioms_used()
+            .iter()
+            .map(|(label, tid)| {
+                let step = kernel.get_thm(*tid);
+                PublicAxiom {
+                    label: label.clone(),
+                    prop_ast: term_asts[step.concl.index()].clone(),
                     pretty: kernel.format_thm(*tid),
                 }
             })
@@ -63,69 +126,228 @@ impl RelationalIrProgram {
         let total_compute_steps: usize = compute_traces.iter().map(|t| t.rows.len()).sum();
         let statement = PublicStatement {
             exported_theorems,
-            axioms_used: kernel
-                .axioms_used()
-                .iter()
-                .map(|(label, _)| label.clone())
-                .collect(),
+            axioms_used,
             total_proof_steps: kernel.steps().len(),
             total_compute_steps,
         };
 
-        // Count global multiplicities across all buses so every provide matches its exact consumers.
+        // ---------------------------------------------------------------------
+        // Pass 1: Collect ALL cross-table consumers so every provider table gets
+        // exact, bug-free multiplicities for all 13 Lookup Buses!
+        // ---------------------------------------------------------------------
+        let mut type_dig_consumers: HashMap<u32, u32> = HashMap::new();
+        let mut fun_type_consumers: HashMap<u32, u32> = HashMap::new();
+        let mut term_dig_consumers: HashMap<u32, u32> = HashMap::new();
+        let mut term_struct_consumers: HashMap<u32, u32> = HashMap::new();
+        let mut eq_consumers: HashMap<u32, u32> = HashMap::new();
+        let mut eq_rows_map: HashMap<u32, EqRow> = HashMap::new();
+        let mut hyp_dig_consumers: HashMap<u32, u32> = HashMap::new();
+        let mut hyp_op_consumers: HashMap<(u32, u32, u32, u32), u32> = HashMap::new();
         let mut thm_consumers: HashMap<u32, u32> = HashMap::new();
-        let mut term_consumers: HashMap<u32, u32> = HashMap::new();
-        let mut type_consumers: HashMap<u32, u32> = HashMap::new();
-        let mut compute_consumers: HashMap<(u32, u32), u32> = HashMap::new();
+        let mut subst_consumers: HashMap<u32, u32> = HashMap::new();
+        let mut compute_consumers: HashMap<(u32, u32, u32, u32), u32> = HashMap::new();
 
+        // 1a. TypeTable self-consumers (TCon args)
+        for (_, key, _) in kernel.types.dag.iter() {
+            if let TypeKey::TCon { args, .. } = key {
+                for &a in args.iter().take(2) {
+                    *type_dig_consumers.entry(a.raw()).or_insert(0) += 1;
+                }
+            }
+        }
+
+        // 1b. TermTable consumers (ty_id, child terms, binder_ty, FunType)
+        for (_, key, _) in kernel.terms.dag.iter() {
+            *type_dig_consumers.entry(key.ty().raw()).or_insert(0) += 1;
+            match *key {
+                TermKey::Comb { func, arg, .. } => {
+                    *term_dig_consumers.entry(func.raw()).or_insert(0) += 1;
+                    *term_dig_consumers.entry(arg.raw()).or_insert(0) += 1;
+                    let func_ty = kernel.terms.type_of(func);
+                    *fun_type_consumers.entry(func_ty.raw()).or_insert(0) += 1;
+                }
+                TermKey::Abs {
+                    binder_ty,
+                    body,
+                    ty,
+                } => {
+                    *type_dig_consumers.entry(binder_ty.raw()).or_insert(0) += 1;
+                    *term_dig_consumers.entry(body.raw()).or_insert(0) += 1;
+                    *fun_type_consumers.entry(ty.raw()).or_insert(0) += 1;
+                }
+                _ => {}
+            }
+        }
+
+        // 1c. HypSetTable Cons consumers (head term, tail set)
+        for (_, key, _) in kernel.hyps.dag.iter() {
+            if let HypSetKey::Cons { head, tail } = *key {
+                *term_dig_consumers.entry(head.raw()).or_insert(0) += 1;
+                *hyp_dig_consumers.entry(tail.raw()).or_insert(0) += 1;
+            }
+        }
+
+        // 1d. SortClassTable consumers (type_id)
+        for w in kernel.sorts.witnesses() {
+            *type_dig_consumers.entry(w.type_id.raw()).or_insert(0) += 1;
+        }
+
+        // 1e. SubstTable consumers (src_term, dst_term)
+        for sw in kernel.terms.subst_witnesses() {
+            *term_dig_consumers.entry(sw.src_term.raw()).or_insert(0) += 1;
+            *term_dig_consumers.entry(sw.dst_term.raw()).or_insert(0) += 1;
+        }
+
+        // Helper to register an EqTerm consumption
+        let mut register_eq = |tid: TermId| {
+            let row = extract_eq_row(kernel, tid).expect("valid equality term in HOL+ kernel");
+            eq_rows_map.entry(tid.raw()).or_insert(row);
+            *eq_consumers.entry(tid.raw()).or_insert(0) += 1;
+        };
+
+        // 1f. ProofRuleTable consumers across ALL steps
         for step in kernel.steps() {
+            *term_dig_consumers.entry(step.concl.raw()).or_insert(0) += 1;
+            *hyp_dig_consumers.entry(step.hyps.raw()).or_insert(0) += 1;
             if !step.prem1.is_null() {
                 *thm_consumers.entry(step.prem1.raw()).or_insert(0) += 1;
             }
             if !step.prem2.is_null() {
                 *thm_consumers.entry(step.prem2.raw()).or_insert(0) += 1;
             }
-            *term_consumers.entry(step.concl.raw()).or_insert(0) += 1;
-            if step.rule == RuleTag::ComputeEval {
-                *compute_consumers.entry((step.aux1, step.aux2)).or_insert(0) += 1;
+
+            let p1 = if !step.prem1.is_null() {
+                Some(kernel.get_thm(step.prem1))
+            } else {
+                None
+            };
+            let p2 = if !step.prem2.is_null() {
+                Some(kernel.get_thm(step.prem2))
+            } else {
+                None
+            };
+
+            match step.rule {
+                RuleTag::Refl => {
+                    register_eq(step.concl);
+                }
+                RuleTag::Trans => {
+                    let s1 = p1.unwrap();
+                    let s2 = p2.unwrap();
+                    register_eq(step.concl);
+                    register_eq(s1.concl);
+                    register_eq(s2.concl);
+                    *hyp_op_consumers
+                        .entry((HypOpKind::Union as u32, s1.hyps.raw(), s2.hyps.raw(), step.hyps.raw()))
+                        .or_insert(0) += 1;
+                }
+                RuleTag::MkComb => {
+                    let s1 = p1.unwrap();
+                    let s2 = p2.unwrap();
+                    register_eq(step.concl);
+                    register_eq(s1.concl);
+                    register_eq(s2.concl);
+                    let (eq_lhs, eq_rhs) = kernel.terms.dest_eq(step.concl).unwrap();
+                    *term_struct_consumers.entry(eq_lhs.raw()).or_insert(0) += 1;
+                    *term_struct_consumers.entry(eq_rhs.raw()).or_insert(0) += 1;
+                    *hyp_op_consumers
+                        .entry((HypOpKind::Union as u32, s1.hyps.raw(), s2.hyps.raw(), step.hyps.raw()))
+                        .or_insert(0) += 1;
+                }
+                RuleTag::Abs => {
+                    let s1 = p1.unwrap();
+                    register_eq(step.concl);
+                    register_eq(s1.concl);
+                    let (eq_lhs, eq_rhs) = kernel.terms.dest_eq(step.concl).unwrap();
+                    *term_struct_consumers.entry(eq_lhs.raw()).or_insert(0) += 1;
+                    *term_struct_consumers.entry(eq_rhs.raw()).or_insert(0) += 1;
+                    *hyp_op_consumers
+                        .entry((HypOpKind::NotFv as u32, s1.hyps.raw(), step.aux1, EMPTY_HYPS_ID))
+                        .or_insert(0) += 1;
+                }
+                RuleTag::Beta => {
+                    register_eq(step.concl);
+                    let (redex, _rhs) = kernel.terms.dest_eq(step.concl).unwrap();
+                    let lam = match *kernel.terms.get(redex) {
+                        TermKey::Comb { func, .. } => func,
+                        _ => unreachable!(),
+                    };
+                    *term_struct_consumers.entry(redex.raw()).or_insert(0) += 1;
+                    *term_struct_consumers.entry(lam.raw()).or_insert(0) += 1;
+                    *subst_consumers.entry(step.aux2).or_insert(0) += 1;
+                }
+                RuleTag::Assume => {
+                    *hyp_op_consumers
+                        .entry((
+                            HypOpKind::Singleton as u32,
+                            EMPTY_HYPS_ID,
+                            step.concl.raw(),
+                            step.hyps.raw(),
+                        ))
+                        .or_insert(0) += 1;
+                }
+                RuleTag::EqMp => {
+                    let s1 = p1.unwrap();
+                    let s2 = p2.unwrap();
+                    register_eq(s1.concl);
+                    *hyp_op_consumers
+                        .entry((HypOpKind::Union as u32, s1.hyps.raw(), s2.hyps.raw(), step.hyps.raw()))
+                        .or_insert(0) += 1;
+                }
+                RuleTag::DeductAntisym => {
+                    let s1 = p1.unwrap();
+                    let s2 = p2.unwrap();
+                    register_eq(step.concl);
+                    // aux1 = h1 \ {q}, aux2 = h2 \ {p}, hyps = union(aux1, aux2)
+                    *hyp_op_consumers
+                        .entry((HypOpKind::Union as u32, step.aux1, step.aux2, step.hyps.raw()))
+                        .or_insert(0) += 1;
+                    *hyp_op_consumers
+                        .entry((HypOpKind::Remove as u32, s1.hyps.raw(), s2.concl.raw(), step.aux1))
+                        .or_insert(0) += 1;
+                    *hyp_op_consumers
+                        .entry((HypOpKind::Remove as u32, s2.hyps.raw(), s1.concl.raw(), step.aux2))
+                        .or_insert(0) += 1;
+                }
+                RuleTag::InstType | RuleTag::Inst => {
+                    *subst_consumers.entry(step.aux1).or_insert(0) += 1;
+                }
+                RuleTag::DefineConst | RuleTag::DefineType => {
+                    register_eq(step.concl);
+                }
+                RuleTag::Axiom => {}
+                RuleTag::ComputeEval => {
+                    register_eq(step.concl);
+                    let (lhs, rhs) = kernel.terms.dest_eq(step.concl).unwrap();
+                    *compute_consumers
+                        .entry((step.aux1, step.aux2, lhs.raw(), rhs.raw()))
+                        .or_insert(0) += 1;
+                }
             }
         }
 
-        for (_, key, _) in kernel.terms.dag.iter() {
-            *type_consumers.entry(key.ty().raw()).or_insert(0) += 1;
-            match *key {
-                TermKey::Comb { func, arg, .. } => {
-                    *term_consumers.entry(func.raw()).or_insert(0) += 1;
-                    *term_consumers.entry(arg.raw()).or_insert(0) += 1;
-                }
-                TermKey::Abs {
-                    binder_ty, body, ..
-                } => {
-                    *type_consumers.entry(binder_ty.raw()).or_insert(0) += 1;
-                    *term_consumers.entry(body.raw()).or_insert(0) += 1;
-                }
-                _ => {}
+        // 1g. EqTable itself consumes 3 TermStruct lookups per EqRow
+        let mut eq_rows: Vec<EqRow> = eq_rows_map.into_values().collect();
+        eq_rows.sort_unstable_by_key(|r| r.eq_term_id);
+        for r in &eq_rows {
+            *term_struct_consumers.entry(r.eq_term_id).or_insert(0) += 1;
+            *term_struct_consumers.entry(r.eq_app_id).or_insert(0) += 1;
+            *term_struct_consumers.entry(r.eq_const_id).or_insert(0) += 1;
+        }
+
+        // Deduplicate HypOp witnesses into unique canonical tuples
+        let mut unique_hyp_ops: Vec<(u32, u32, u32, u32)> = Vec::new();
+        let mut seen_hyp_ops: HashSet<(u32, u32, u32, u32)> = HashSet::new();
+        for op in &kernel.hyps.ops {
+            let key = (op.kind as u32, op.lhs.raw(), op.rhs, op.result.raw());
+            if seen_hyp_ops.insert(key) {
+                unique_hyp_ops.push(key);
             }
         }
 
-        for (_, key, _) in kernel.types.dag.iter() {
-            if let TypeKey::TCon { args, .. } = key {
-                for &a in args.iter().take(2) {
-                    *type_consumers.entry(a.raw()).or_insert(0) += 1;
-                }
-            }
-        }
-
-        for w in kernel.sorts.witnesses() {
-            *type_consumers.entry(w.type_id.raw()).or_insert(0) += 1;
-        }
-
-        for sw in kernel.terms.subst_witnesses() {
-            *term_consumers.entry(sw.src_term.raw()).or_insert(0) += 1;
-            *term_consumers.entry(sw.dst_term.raw()).or_insert(0) += 1;
-        }
-
-        // Partition proof steps into topological segments of size <= max_segment_rows
+        // ---------------------------------------------------------------------
+        // Pass 2: Materialize the 8 SoA Tables across topological segments!
+        // ---------------------------------------------------------------------
         let total_steps = kernel.steps().len();
         let seg_cap = max_segment_rows.max(1);
         let num_segments = if total_steps == 0 {
@@ -139,243 +361,204 @@ impl RelationalIrProgram {
         for seg_idx in 0..num_segments {
             let step_start = seg_idx * seg_cap;
             let step_end = ((seg_idx + 1) * seg_cap).min(total_steps);
-
-            // Segment 0 hosts the shared Type/Term/HypSet/Sort/Subst/Compute tables (or partitioned if large);
-            // each segment hosts its topological slice of ProofRuleTable and emits exact boundary deltas
-            // so recursive aggregation cancels cross-segment Theorem/Term/Compute buses to 0!
-            let include_base_tables = seg_idx == 0;
+            let include_base = seg_idx == 0;
 
             let mut tables: Vec<(ChipKind, SoaTable)> = Vec::new();
-            let mut chip_interactions: Vec<(ChipKind, Vec<BusInteraction>)> = Vec::new();
 
-            // 1. TypeTable
+            // 1. TypeTable (16 cols)
             let mut type_tbl = SoaTable::new(
                 format!("seg{seg_idx}_TypeTable"),
                 ChipKind::TypeTable.col_names(),
                 64,
                 budget.clone(),
             );
-            let mut type_bus = Vec::new();
-            if include_base_tables {
+            if include_base {
                 for (id, key, _) in kernel.types.dag.iter() {
-                    let mult = *type_consumers.get(&id.raw()).unwrap_or(&0);
-                    let (is_tvar, is_tcon, con_or_name, a0, a1, sort_id) = match key {
+                    let bmult = *type_dig_consumers.get(&id.raw()).unwrap_or(&0);
+                    let fmult = *fun_type_consumers.get(&id.raw()).unwrap_or(&0);
+                    let mut row = [BabyBear::ZERO; 16];
+                    row[type_cols::ACTIVE] = BabyBear::ONE;
+                    row[type_cols::TYPE_ID] = BabyBear::from_u64(id.raw() as u64);
+                    row[type_cols::BUS_MULT] = BabyBear::from_u64(bmult as u64);
+                    row[type_cols::FUN_MULT] = BabyBear::from_u64(fmult as u64);
+
+                    match key {
                         TypeKey::TVar { name_id, sort_id } => {
-                            (1u32, 0u32, *name_id, 0u32, 0u32, sort_id.raw())
+                            let (slo, shi) = symbol_fingerprint(kernel.types.tvar_name(*name_id));
+                            let skey = canonical_sort_key(kernel, *sort_id);
+                            let (klo, khi) = symbol_fingerprint(&skey);
+                            row[type_cols::IS_TVAR] = BabyBear::ONE;
+                            row[type_cols::SYM_LO] = slo;
+                            row[type_cols::SYM_HI] = shi;
+                            row[type_cols::SORT_LO] = klo;
+                            row[type_cols::SORT_HI] = khi;
                         }
                         TypeKey::TCon { con_id, args } => {
-                            let arg0 = args.first().map(|x| x.raw()).unwrap_or(0);
-                            let arg1 = args.get(1).map(|x| x.raw()).unwrap_or(0);
-                            (0u32, 1u32, con_id.0, arg0, arg1, 0u32)
-                        }
-                    };
-                    type_tbl.push_row(&[
-                        BabyBear::ONE,
-                        BabyBear::from_u64(id.raw() as u64),
-                        BabyBear::new(is_tvar),
-                        BabyBear::new(is_tcon),
-                        BabyBear::from_u64(con_or_name as u64),
-                        BabyBear::from_u64(a0 as u64),
-                        BabyBear::from_u64(a1 as u64),
-                        BabyBear::from_u64(sort_id as u64),
-                        BabyBear::from_u64(mult as u64),
-                    ]);
-                    if mult > 0 {
-                        type_bus.push(BusInteraction::provide(
-                            BusId::TypeNode,
-                            [
-                                BabyBear::from_u64(id.raw() as u64),
-                                BabyBear::ZERO,
-                                BabyBear::ZERO,
-                                BabyBear::ZERO,
-                            ],
-                            mult,
-                        ));
-                    }
-                    if is_tcon == 1 {
-                        if a0 != 0 {
-                            type_bus.push(BusInteraction::consume(
-                                BusId::TypeNode,
-                                [
-                                    BabyBear::from_u64(a0 as u64),
-                                    BabyBear::ZERO,
-                                    BabyBear::ZERO,
-                                    BabyBear::ZERO,
-                                ],
-                            ));
-                        }
-                        if a1 != 0 {
-                            type_bus.push(BusInteraction::consume(
-                                BusId::TypeNode,
-                                [
-                                    BabyBear::from_u64(a1 as u64),
-                                    BabyBear::ZERO,
-                                    BabyBear::ZERO,
-                                    BabyBear::ZERO,
-                                ],
-                            ));
+                            let info = kernel.types.tcon_info(*con_id);
+                            let (slo, shi) = symbol_fingerprint(&info.name);
+                            let a0 = args.first().map(|x| x.raw()).unwrap_or(0);
+                            let a1 = args.get(1).map(|x| x.raw()).unwrap_or(0);
+                            row[type_cols::IS_TCON] = BabyBear::ONE;
+                            row[type_cols::IS_FUN] = BabyBear::from_bool(*con_id == TCON_FUN);
+                            row[type_cols::SYM_LO] = slo;
+                            row[type_cols::SYM_HI] = shi;
+                            row[type_cols::ARITY] = BabyBear::from_u64(args.len() as u64);
+                            row[type_cols::ARG0] = BabyBear::from_u64(a0 as u64);
+                            row[type_cols::ARG1] = BabyBear::from_u64(a1 as u64);
+                            row[type_cols::HAS_ARG0] = BabyBear::from_bool(!args.is_empty());
+                            row[type_cols::HAS_ARG1] = BabyBear::from_bool(args.len() >= 2);
                         }
                     }
+                    type_tbl.push_row(&row);
                 }
             }
             type_tbl.pad_to_power_of_two(8);
             tables.push((ChipKind::TypeTable, type_tbl));
-            chip_interactions.push((ChipKind::TypeTable, type_bus));
 
-            // 2. TermTable
+            // 2. TermTable (18 cols)
             let mut term_tbl = SoaTable::new(
                 format!("seg{seg_idx}_TermTable"),
                 ChipKind::TermTable.col_names(),
                 64,
                 budget.clone(),
             );
-            let mut term_bus = Vec::new();
-            if include_base_tables {
+            if include_base {
                 for (id, key, meta) in kernel.terms.dag.iter() {
-                    let mult = *term_consumers.get(&id.raw()).unwrap_or(&0);
-                    let (b, f, c, cb, ab, ty, a0, a1) = match *key {
-                        TermKey::BVar { index, ty } => (1, 0, 0, 0, 0, ty.raw(), index, 0),
-                        TermKey::FVar { name_id, ty } => (0, 1, 0, 0, 0, ty.raw(), name_id, 0),
-                        TermKey::Const { const_id, ty } => (0, 0, 1, 0, 0, ty.raw(), const_id.0, 0),
-                        TermKey::Comb { func, arg, ty } => {
-                            (0, 0, 0, 1, 0, ty.raw(), func.raw(), arg.raw())
+                    let bmult = *term_dig_consumers.get(&id.raw()).unwrap_or(&0);
+                    let smult = *term_struct_consumers.get(&id.raw()).unwrap_or(&0);
+                    let mut row = [BabyBear::ZERO; 18];
+                    row[term_cols::ACTIVE] = BabyBear::ONE;
+                    row[term_cols::TERM_ID] = BabyBear::from_u64(id.raw() as u64);
+                    row[term_cols::TY_ID] = BabyBear::from_u64(key.ty().raw() as u64);
+                    row[term_cols::FV_FP] = meta.fv_fingerprint;
+                    row[term_cols::BUS_MULT] = BabyBear::from_u64(bmult as u64);
+                    row[term_cols::STRUCT_MULT] = BabyBear::from_u64(smult as u64);
+
+                    match *key {
+                        TermKey::BVar { index, .. } => {
+                            row[term_cols::IS_BVAR] = BabyBear::ONE;
+                            row[term_cols::TAG_NUM] = BabyBear::new(TAG_BVAR);
+                            row[term_cols::ARG0] = BabyBear::from_u64(index as u64);
+                        }
+                        TermKey::FVar { name_id, .. } => {
+                            let (slo, shi) = symbol_fingerprint(kernel.terms.var_name(name_id));
+                            row[term_cols::IS_FVAR] = BabyBear::ONE;
+                            row[term_cols::TAG_NUM] = BabyBear::new(TAG_FVAR);
+                            row[term_cols::SYM_LO] = slo;
+                            row[term_cols::SYM_HI] = shi;
+                            row[term_cols::ARG0] = BabyBear::from_u64(name_id as u64);
+                        }
+                        TermKey::Const { const_id, .. } => {
+                            let (slo, shi) =
+                                symbol_fingerprint(&kernel.terms.const_info(const_id).name);
+                            row[term_cols::IS_CONST] = BabyBear::ONE;
+                            row[term_cols::TAG_NUM] = BabyBear::new(TAG_CONST);
+                            row[term_cols::SYM_LO] = slo;
+                            row[term_cols::SYM_HI] = shi;
+                            row[term_cols::ARG0] = BabyBear::from_u64(const_id.0 as u64);
+                        }
+                        TermKey::Comb { func, arg, .. } => {
+                            let fty = kernel.terms.type_of(func);
+                            let aty = kernel.terms.type_of(arg);
+                            row[term_cols::IS_COMB] = BabyBear::ONE;
+                            row[term_cols::TAG_NUM] = BabyBear::new(TAG_COMB);
+                            row[term_cols::ARG0] = BabyBear::from_u64(func.raw() as u64);
+                            row[term_cols::ARG1] = BabyBear::from_u64(arg.raw() as u64);
+                            row[term_cols::FUNC_OR_BODY_TY] = BabyBear::from_u64(fty.raw() as u64);
+                            row[term_cols::ARG_TY] = BabyBear::from_u64(aty.raw() as u64);
                         }
                         TermKey::Abs {
-                            binder_ty,
-                            body,
-                            ty,
-                        } => (0, 0, 0, 0, 1, ty.raw(), binder_ty.raw(), body.raw()),
-                    };
-                    term_tbl.push_row(&[
-                        BabyBear::ONE,
-                        BabyBear::from_u64(id.raw() as u64),
-                        BabyBear::new(b),
-                        BabyBear::new(f),
-                        BabyBear::new(c),
-                        BabyBear::new(cb),
-                        BabyBear::new(ab),
-                        BabyBear::from_u64(ty as u64),
-                        BabyBear::from_u64(a0 as u64),
-                        BabyBear::from_u64(a1 as u64),
-                        meta.fv_fingerprint,
-                        BabyBear::from_u64(mult as u64),
-                    ]);
-                    if mult > 0 {
-                        term_bus.push(BusInteraction::provide(
-                            BusId::TermNode,
-                            [
-                                BabyBear::from_u64(id.raw() as u64),
-                                BabyBear::ZERO,
-                                BabyBear::ZERO,
-                                BabyBear::ZERO,
-                            ],
-                            mult,
-                        ));
+                            binder_ty, body, ..
+                        } => {
+                            let bty = kernel.terms.type_of(body);
+                            row[term_cols::IS_ABS] = BabyBear::ONE;
+                            row[term_cols::TAG_NUM] = BabyBear::new(TAG_ABS);
+                            row[term_cols::ARG0] = BabyBear::from_u64(binder_ty.raw() as u64);
+                            row[term_cols::ARG1] = BabyBear::from_u64(body.raw() as u64);
+                            row[term_cols::FUNC_OR_BODY_TY] = BabyBear::from_u64(bty.raw() as u64);
+                            row[term_cols::ARG_TY] = BabyBear::from_u64(bty.raw() as u64);
+                        }
                     }
-                    term_bus.push(BusInteraction::consume(
-                        BusId::TypeNode,
-                        [
-                            BabyBear::from_u64(ty as u64),
-                            BabyBear::ZERO,
-                            BabyBear::ZERO,
-                            BabyBear::ZERO,
-                        ],
-                    ));
-                    if cb == 1 {
-                        term_bus.push(BusInteraction::consume(
-                            BusId::TermNode,
-                            [
-                                BabyBear::from_u64(a0 as u64),
-                                BabyBear::ZERO,
-                                BabyBear::ZERO,
-                                BabyBear::ZERO,
-                            ],
-                        ));
-                        term_bus.push(BusInteraction::consume(
-                            BusId::TermNode,
-                            [
-                                BabyBear::from_u64(a1 as u64),
-                                BabyBear::ZERO,
-                                BabyBear::ZERO,
-                                BabyBear::ZERO,
-                            ],
-                        ));
-                    } else if ab == 1 {
-                        term_bus.push(BusInteraction::consume(
-                            BusId::TypeNode,
-                            [
-                                BabyBear::from_u64(a0 as u64),
-                                BabyBear::ZERO,
-                                BabyBear::ZERO,
-                                BabyBear::ZERO,
-                            ],
-                        ));
-                        term_bus.push(BusInteraction::consume(
-                            BusId::TermNode,
-                            [
-                                BabyBear::from_u64(a1 as u64),
-                                BabyBear::ZERO,
-                                BabyBear::ZERO,
-                                BabyBear::ZERO,
-                            ],
-                        ));
-                    }
+                    term_tbl.push_row(&row);
                 }
             }
             term_tbl.pad_to_power_of_two(8);
             tables.push((ChipKind::TermTable, term_tbl));
-            chip_interactions.push((ChipKind::TermTable, term_bus));
 
-            // 3. HypSetTable
+            // 3. EqTable (7 cols)
+            let mut eq_tbl = SoaTable::new(
+                format!("seg{seg_idx}_EqTable"),
+                ChipKind::EqTable.col_names(),
+                32,
+                budget.clone(),
+            );
+            if include_base {
+                for r in &eq_rows {
+                    let mult = *eq_consumers.get(&r.eq_term_id).unwrap_or(&0);
+                    let mut row = [BabyBear::ZERO; 7];
+                    row[eq_cols::ACTIVE] = BabyBear::ONE;
+                    row[eq_cols::EQ_TERM_ID] = BabyBear::from_u64(r.eq_term_id as u64);
+                    row[eq_cols::EQ_APP_ID] = BabyBear::from_u64(r.eq_app_id as u64);
+                    row[eq_cols::EQ_CONST_ID] = BabyBear::from_u64(r.eq_const_id as u64);
+                    row[eq_cols::LHS_ID] = BabyBear::from_u64(r.lhs_id as u64);
+                    row[eq_cols::RHS_ID] = BabyBear::from_u64(r.rhs_id as u64);
+                    row[eq_cols::EQ_MULT] = BabyBear::from_u64(mult as u64);
+                    eq_tbl.push_row(&row);
+                }
+            }
+            eq_tbl.pad_to_power_of_two(8);
+            tables.push((ChipKind::EqTable, eq_tbl));
+
+            // 4. HypSetTable (13 cols)
             let mut hyp_tbl = SoaTable::new(
                 format!("seg{seg_idx}_HypSetTable"),
                 ChipKind::HypSetTable.col_names(),
                 32,
                 budget.clone(),
             );
-            if include_base_tables {
+            if include_base {
                 for (id, key, _) in kernel.hyps.dag.iter() {
-                    let (head, tail) = match *key {
-                        HypSetKey::Empty => (0u32, 0u32),
-                        HypSetKey::Cons { head, tail } => (head.raw(), tail.raw()),
-                    };
-                    hyp_tbl.push_row(&[
-                        BabyBear::ONE,
-                        BabyBear::ZERO,
-                        BabyBear::from_u64(id.raw() as u64),
-                        BabyBear::ZERO,
-                        BabyBear::ZERO,
-                        BabyBear::from_u64(id.raw() as u64),
-                        BabyBear::from_u64(head as u64),
-                        BabyBear::from_u64(tail as u64),
-                    ]);
+                    let dmult = *hyp_dig_consumers.get(&id.raw()).unwrap_or(&0);
+                    let mut row = [BabyBear::ZERO; 13];
+                    row[hyp_cols::ACTIVE] = BabyBear::ONE;
+                    row[hyp_cols::SET_ID] = BabyBear::from_u64(id.raw() as u64);
+                    row[hyp_cols::DIG_MULT] = BabyBear::from_u64(dmult as u64);
+                    match *key {
+                        HypSetKey::Empty => {
+                            row[hyp_cols::IS_EMPTY] = BabyBear::ONE;
+                        }
+                        HypSetKey::Cons { head, tail } => {
+                            row[hyp_cols::IS_CONS] = BabyBear::ONE;
+                            row[hyp_cols::HEAD_TERM] = BabyBear::from_u64(head.raw() as u64);
+                            row[hyp_cols::TAIL_SET] = BabyBear::from_u64(tail.raw() as u64);
+                        }
+                    }
+                    hyp_tbl.push_row(&row);
                 }
-                for op in &kernel.hyps.ops {
-                    hyp_tbl.push_row(&[
-                        BabyBear::ONE,
-                        BabyBear::new(op.kind as u32),
-                        BabyBear::from_u64(op.result.raw() as u64),
-                        BabyBear::from_u64(op.lhs.raw() as u64),
-                        BabyBear::from_u64(op.rhs as u64),
-                        BabyBear::from_u64(op.result.raw() as u64),
-                        BabyBear::ZERO,
-                        BabyBear::ZERO,
-                    ]);
+                for &(op_tag, lhs, rhs, res) in &unique_hyp_ops {
+                    let omult = *hyp_op_consumers.get(&(op_tag, lhs, rhs, res)).unwrap_or(&0);
+                    let mut row = [BabyBear::ZERO; 13];
+                    row[hyp_cols::ACTIVE] = BabyBear::ONE;
+                    row[hyp_cols::IS_OP] = BabyBear::ONE;
+                    row[hyp_cols::OP_TAG] = BabyBear::from_u64(op_tag as u64);
+                    row[hyp_cols::LHS_ID] = BabyBear::from_u64(lhs as u64);
+                    row[hyp_cols::RHS_ID] = BabyBear::from_u64(rhs as u64);
+                    row[hyp_cols::RES_ID] = BabyBear::from_u64(res as u64);
+                    row[hyp_cols::OP_MULT] = BabyBear::from_u64(omult as u64);
+                    hyp_tbl.push_row(&row);
                 }
             }
             hyp_tbl.pad_to_power_of_two(8);
             tables.push((ChipKind::HypSetTable, hyp_tbl));
-            chip_interactions.push((ChipKind::HypSetTable, Vec::new()));
 
-            // 4. SortClassTable
+            // 5. SortClassTable (8 cols)
             let mut sort_tbl = SoaTable::new(
                 format!("seg{seg_idx}_SortClassTable"),
                 ChipKind::SortClassTable.col_names(),
                 16,
                 budget.clone(),
             );
-            let mut sort_bus = Vec::new();
-            if include_base_tables {
+            if include_base {
                 for w in kernel.sorts.witnesses() {
                     let (ktag, a0, a1) = match &w.kind {
                         SortWitnessKind::TopSort => (1u32, 0u32, 0u32),
@@ -389,213 +572,294 @@ impl RelationalIrProgram {
                             (4, sub_witnesses.len() as u32, 0)
                         }
                     };
-                    sort_tbl.push_row(&[
-                        BabyBear::ONE,
-                        BabyBear::from_u64(w.id as u64),
-                        BabyBear::from_u64(w.type_id.raw() as u64),
-                        BabyBear::from_u64(w.sort_id.raw() as u64),
-                        BabyBear::new(ktag),
-                        BabyBear::from_u64(a0 as u64),
-                        BabyBear::from_u64(a1 as u64),
-                        BabyBear::ZERO,
-                    ]);
-                    sort_bus.push(BusInteraction::consume(
-                        BusId::TypeNode,
-                        [
-                            BabyBear::from_u64(w.type_id.raw() as u64),
-                            BabyBear::ZERO,
-                            BabyBear::ZERO,
-                            BabyBear::ZERO,
-                        ],
-                    ));
+                    let mut row = [BabyBear::ZERO; 8];
+                    row[sort_cols::ACTIVE] = BabyBear::ONE;
+                    row[sort_cols::WITNESS_ID] = BabyBear::from_u64(w.id as u64);
+                    row[sort_cols::TYPE_ID] = BabyBear::from_u64(w.type_id.raw() as u64);
+                    row[sort_cols::SORT_ID] = BabyBear::from_u64(w.sort_id.raw() as u64);
+                    row[sort_cols::KIND_TAG] = BabyBear::new(ktag);
+                    row[sort_cols::ARG0] = BabyBear::from_u64(a0 as u64);
+                    row[sort_cols::ARG1] = BabyBear::from_u64(a1 as u64);
+                    row[sort_cols::BUS_MULT] = BabyBear::ZERO;
+                    sort_tbl.push_row(&row);
                 }
             }
             sort_tbl.pad_to_power_of_two(8);
             tables.push((ChipKind::SortClassTable, sort_tbl));
-            chip_interactions.push((ChipKind::SortClassTable, sort_bus));
 
-            // 5. SubstTable
+            // 6. SubstTable (9 cols)
             let mut subst_tbl = SoaTable::new(
                 format!("seg{seg_idx}_SubstTable"),
                 ChipKind::SubstTable.col_names(),
                 16,
                 budget.clone(),
             );
-            let mut subst_bus = Vec::new();
-            if include_base_tables {
+            if include_base {
                 for sw in kernel.terms.subst_witnesses() {
-                    subst_tbl.push_row(&[
-                        BabyBear::ONE,
-                        BabyBear::from_u64(sw.subst_id as u64),
-                        BabyBear::new(sw.kind as u32),
-                        BabyBear::from_u64(sw.src_term.raw() as u64),
-                        BabyBear::from_u64(sw.dst_term.raw() as u64),
-                        BabyBear::from_u64(sw.aux_param as u64),
-                        BabyBear::ZERO,
-                    ]);
-                    subst_bus.push(BusInteraction::consume(
-                        BusId::TermNode,
-                        [
-                            BabyBear::from_u64(sw.src_term.raw() as u64),
-                            BabyBear::ZERO,
-                            BabyBear::ZERO,
-                            BabyBear::ZERO,
-                        ],
-                    ));
-                    subst_bus.push(BusInteraction::consume(
-                        BusId::TermNode,
-                        [
-                            BabyBear::from_u64(sw.dst_term.raw() as u64),
-                            BabyBear::ZERO,
-                            BabyBear::ZERO,
-                            BabyBear::ZERO,
-                        ],
-                    ));
+                    let mult = *subst_consumers.get(&sw.subst_id).unwrap_or(&0);
+                    let src_ty = kernel.terms.type_of(sw.src_term);
+                    let dst_ty = kernel.terms.type_of(sw.dst_term);
+                    let mut row = [BabyBear::ZERO; 9];
+                    row[subst_cols::ACTIVE] = BabyBear::ONE;
+                    row[subst_cols::SUBST_ID] = BabyBear::from_u64(sw.subst_id as u64);
+                    row[subst_cols::KIND_TAG] = BabyBear::new(sw.kind as u32);
+                    row[subst_cols::SRC_TERM] = BabyBear::from_u64(sw.src_term.raw() as u64);
+                    row[subst_cols::DST_TERM] = BabyBear::from_u64(sw.dst_term.raw() as u64);
+                    row[subst_cols::AUX_PARAM] = BabyBear::from_u64(sw.aux_param as u64);
+                    row[subst_cols::SRC_TY] = BabyBear::from_u64(src_ty.raw() as u64);
+                    row[subst_cols::DST_TY] = BabyBear::from_u64(dst_ty.raw() as u64);
+                    row[subst_cols::BUS_MULT] = BabyBear::from_u64(mult as u64);
+                    subst_tbl.push_row(&row);
                 }
             }
             subst_tbl.pad_to_power_of_two(8);
             tables.push((ChipKind::SubstTable, subst_tbl));
-            chip_interactions.push((ChipKind::SubstTable, subst_bus));
 
-            // 6. ProofRuleTable (topological slice `[step_start .. step_end)`)
+            // 7. ProofRuleTable (51 cols)
             let mut proof_tbl = SoaTable::new(
                 format!("seg{seg_idx}_ProofRuleTable"),
                 ChipKind::ProofRuleTable.col_names(),
                 (step_end - step_start).max(16),
                 budget.clone(),
             );
-            let mut proof_bus = Vec::new();
             for step in &kernel.steps()[step_start..step_end] {
-                let (p1h, p1c) = if !step.prem1.is_null() {
-                    let s = kernel.get_thm(step.prem1);
-                    (s.hyps.raw(), s.concl.raw())
-                } else {
-                    (0, 0)
-                };
-                let (p2h, p2c) = if !step.prem2.is_null() {
-                    let s = kernel.get_thm(step.prem2);
-                    (s.hyps.raw(), s.concl.raw())
-                } else {
-                    (0, 0)
-                };
-                let (eq_lhs, eq_rhs) = kernel
-                    .terms
-                    .dest_eq(step.concl)
-                    .map(|(l, r)| (l.raw(), r.raw()))
-                    .unwrap_or((0, 0));
+                let mut row = [BabyBear::ZERO; 51];
+                row[proof_cols::ACTIVE] = BabyBear::ONE;
+                row[proof_cols::THM_ID] = BabyBear::from_u64(step.id.raw() as u64);
+                row[proof_cols::HYPS_ID] = BabyBear::from_u64(step.hyps.raw() as u64);
+                row[proof_cols::CONCL_ID] = BabyBear::from_u64(step.concl.raw() as u64);
+                row[proof_cols::CONCL_TY] =
+                    BabyBear::from_u64(kernel.terms.type_of(step.concl).raw() as u64);
+
                 let mult = *thm_consumers.get(&step.id.raw()).unwrap_or(&0);
-                let is_exp = u32::from(exported_set.contains_key(&step.id.raw()));
-                let is_refl = u32::from(step.rule == RuleTag::Refl);
-                let is_eqmp = u32::from(step.rule == RuleTag::EqMp);
+                row[proof_cols::THM_MULT] = BabyBear::from_u64(mult as u64);
+                row[proof_cols::IS_EXPORTED] =
+                    BabyBear::from_bool(exported_set.contains(&step.id.raw()));
 
-                proof_tbl.push_row(&[
-                    BabyBear::ONE,
-                    BabyBear::from_u64(step.id.raw() as u64),
-                    BabyBear::new(step.rule as u32),
-                    BabyBear::from_u64(step.hyps.raw() as u64),
-                    BabyBear::from_u64(step.concl.raw() as u64),
-                    BabyBear::from_u64(step.prem1.raw() as u64),
-                    BabyBear::from_u64(step.prem2.raw() as u64),
-                    BabyBear::from_u64(p1h as u64),
-                    BabyBear::from_u64(p1c as u64),
-                    BabyBear::from_u64(p2h as u64),
-                    BabyBear::from_u64(p2c as u64),
-                    BabyBear::from_u64(eq_lhs as u64),
-                    BabyBear::from_u64(eq_rhs as u64),
-                    BabyBear::from_u64(step.aux1 as u64),
-                    BabyBear::from_u64(step.aux2 as u64),
-                    BabyBear::from_u64(mult as u64),
-                    BabyBear::new(is_exp),
-                    BabyBear::new(is_refl),
-                    BabyBear::new(is_eqmp),
-                ]);
+                let p1 = if !step.prem1.is_null() {
+                    let s = kernel.get_thm(step.prem1);
+                    row[proof_cols::PREM1_ID] = BabyBear::from_u64(s.id.raw() as u64);
+                    row[proof_cols::PREM1_H] = BabyBear::from_u64(s.hyps.raw() as u64);
+                    row[proof_cols::PREM1_C] = BabyBear::from_u64(s.concl.raw() as u64);
+                    row[proof_cols::HAS_PREM1] = BabyBear::ONE;
+                    Some(s)
+                } else {
+                    None
+                };
+                let p2 = if !step.prem2.is_null() {
+                    let s = kernel.get_thm(step.prem2);
+                    row[proof_cols::PREM2_ID] = BabyBear::from_u64(s.id.raw() as u64);
+                    row[proof_cols::PREM2_H] = BabyBear::from_u64(s.hyps.raw() as u64);
+                    row[proof_cols::PREM2_C] = BabyBear::from_u64(s.concl.raw() as u64);
+                    row[proof_cols::HAS_PREM2] = BabyBear::ONE;
+                    Some(s)
+                } else {
+                    None
+                };
 
-                if mult > 0 {
-                    proof_bus.push(BusInteraction::provide(
-                        BusId::Theorem,
-                        [
-                            BabyBear::from_u64(step.id.raw() as u64),
-                            BabyBear::from_u64(step.hyps.raw() as u64),
-                            BabyBear::from_u64(step.concl.raw() as u64),
-                            BabyBear::ZERO,
-                        ],
-                        mult,
-                    ));
+                let set_concl_eq = |row: &mut [BabyBear; 51]| {
+                    let (l, r) = kernel.terms.dest_eq(step.concl).unwrap();
+                    row[proof_cols::EQ_LHS] = BabyBear::from_u64(l.raw() as u64);
+                    row[proof_cols::EQ_RHS] = BabyBear::from_u64(r.raw() as u64);
+                    row[proof_cols::HAS_CONCL_EQ] = BabyBear::ONE;
+                    (l, r)
+                };
+                let set_p1_eq = |row: &mut [BabyBear; 51], s1_concl: TermId| {
+                    let (l, r) = kernel.terms.dest_eq(s1_concl).unwrap();
+                    row[proof_cols::P1_LHS] = BabyBear::from_u64(l.raw() as u64);
+                    row[proof_cols::P1_RHS] = BabyBear::from_u64(r.raw() as u64);
+                    row[proof_cols::HAS_P1_EQ] = BabyBear::ONE;
+                    (l, r)
+                };
+                let set_p2_eq = |row: &mut [BabyBear; 51], s2_concl: TermId| {
+                    let (l, r) = kernel.terms.dest_eq(s2_concl).unwrap();
+                    row[proof_cols::P2_LHS] = BabyBear::from_u64(l.raw() as u64);
+                    row[proof_cols::P2_RHS] = BabyBear::from_u64(r.raw() as u64);
+                    row[proof_cols::HAS_P2_EQ] = BabyBear::ONE;
+                    (l, r)
+                };
+
+                match step.rule {
+                    RuleTag::Refl => {
+                        row[proof_cols::R_REFL] = BabyBear::ONE;
+                        set_concl_eq(&mut row);
+                        row[proof_cols::AUX1] = BabyBear::from_u64(step.aux1 as u64);
+                    }
+                    RuleTag::Trans => {
+                        let s1 = p1.unwrap();
+                        let s2 = p2.unwrap();
+                        row[proof_cols::R_TRANS] = BabyBear::ONE;
+                        set_concl_eq(&mut row);
+                        set_p1_eq(&mut row, s1.concl);
+                        set_p2_eq(&mut row, s2.concl);
+                        row[proof_cols::HYP_OP_TAG] = BabyBear::new(HypOpKind::Union as u32);
+                        row[proof_cols::HYP_OP_LHS] = BabyBear::from_u64(s1.hyps.raw() as u64);
+                        row[proof_cols::HYP_OP_RHS] = BabyBear::from_u64(s2.hyps.raw() as u64);
+                        row[proof_cols::HYP_OP_RES] = BabyBear::from_u64(step.hyps.raw() as u64);
+                        row[proof_cols::HAS_HYP_OP1] = BabyBear::ONE;
+                    }
+                    RuleTag::MkComb => {
+                        let s1 = p1.unwrap();
+                        let s2 = p2.unwrap();
+                        row[proof_cols::R_MK_COMB] = BabyBear::ONE;
+                        set_concl_eq(&mut row);
+                        set_p1_eq(&mut row, s1.concl);
+                        set_p2_eq(&mut row, s2.concl);
+                        row[proof_cols::HAS_TS1] = BabyBear::ONE;
+                        row[proof_cols::HAS_TS2] = BabyBear::ONE;
+                        row[proof_cols::HYP_OP_TAG] = BabyBear::new(HypOpKind::Union as u32);
+                        row[proof_cols::HYP_OP_LHS] = BabyBear::from_u64(s1.hyps.raw() as u64);
+                        row[proof_cols::HYP_OP_RHS] = BabyBear::from_u64(s2.hyps.raw() as u64);
+                        row[proof_cols::HYP_OP_RES] = BabyBear::from_u64(step.hyps.raw() as u64);
+                        row[proof_cols::HAS_HYP_OP1] = BabyBear::ONE;
+                    }
+                    RuleTag::Abs => {
+                        let s1 = p1.unwrap();
+                        row[proof_cols::R_ABS] = BabyBear::ONE;
+                        let (abs_l, abs_r) = set_concl_eq(&mut row);
+                        set_p1_eq(&mut row, s1.concl);
+                        let (bty_l, closed_l) = match *kernel.terms.get(abs_l) {
+                            TermKey::Abs {
+                                binder_ty, body, ..
+                            } => (binder_ty, body),
+                            _ => unreachable!(),
+                        };
+                        let closed_r = match *kernel.terms.get(abs_r) {
+                            TermKey::Abs { body, .. } => body,
+                            _ => unreachable!(),
+                        };
+                        row[proof_cols::AUX1] = BabyBear::from_u64(step.aux1 as u64); // var_name_id
+                        row[proof_cols::AUX2] = BabyBear::from_u64(bty_l.raw() as u64); // binder_ty
+                        row[proof_cols::AUX3] = BabyBear::from_u64(closed_l.raw() as u64);
+                        row[proof_cols::AUX4] = BabyBear::from_u64(closed_r.raw() as u64);
+                        row[proof_cols::HAS_TS1] = BabyBear::ONE;
+                        row[proof_cols::HAS_TS2] = BabyBear::ONE;
+                        row[proof_cols::HYP_OP_TAG] = BabyBear::new(HypOpKind::NotFv as u32);
+                        row[proof_cols::HYP_OP_LHS] = BabyBear::from_u64(s1.hyps.raw() as u64);
+                        row[proof_cols::HYP_OP_RHS] = BabyBear::from_u64(step.aux1 as u64);
+                        row[proof_cols::HYP_OP_RES] = BabyBear::from_u64(EMPTY_HYPS_ID as u64);
+                        row[proof_cols::HAS_HYP_OP1] = BabyBear::ONE;
+                    }
+                    RuleTag::Beta => {
+                        row[proof_cols::R_BETA] = BabyBear::ONE;
+                        let (redex, _reduced) = set_concl_eq(&mut row);
+                        let (lam, arg) = match *kernel.terms.get(redex) {
+                            TermKey::Comb { func, arg, .. } => (func, arg),
+                            _ => unreachable!(),
+                        };
+                        let (binder_ty, body) = match *kernel.terms.get(lam) {
+                            TermKey::Abs {
+                                binder_ty, body, ..
+                            } => (binder_ty, body),
+                            _ => unreachable!(),
+                        };
+                        row[proof_cols::P1_LHS] = BabyBear::from_u64(body.raw() as u64);
+                        row[proof_cols::AUX1] = BabyBear::from_u64(binder_ty.raw() as u64);
+                        row[proof_cols::AUX2] = BabyBear::from_u64(step.aux2 as u64); // subst_id
+                        row[proof_cols::AUX3] = BabyBear::from_u64(lam.raw() as u64);
+                        row[proof_cols::AUX4] = BabyBear::from_u64(arg.raw() as u64);
+                        row[proof_cols::HAS_TS1] = BabyBear::ONE;
+                        row[proof_cols::HAS_TS2] = BabyBear::ONE;
+                        row[proof_cols::HAS_SUBST] = BabyBear::ONE;
+                    }
+                    RuleTag::Assume => {
+                        row[proof_cols::R_ASSUME] = BabyBear::ONE;
+                        row[proof_cols::HYP_OP_TAG] = BabyBear::new(HypOpKind::Singleton as u32);
+                        row[proof_cols::HYP_OP_LHS] = BabyBear::from_u64(EMPTY_HYPS_ID as u64);
+                        row[proof_cols::HYP_OP_RHS] = BabyBear::from_u64(step.concl.raw() as u64);
+                        row[proof_cols::HYP_OP_RES] = BabyBear::from_u64(step.hyps.raw() as u64);
+                        row[proof_cols::HAS_HYP_OP1] = BabyBear::ONE;
+                    }
+                    RuleTag::EqMp => {
+                        let s1 = p1.unwrap();
+                        let s2 = p2.unwrap();
+                        row[proof_cols::R_EQMP] = BabyBear::ONE;
+                        set_p1_eq(&mut row, s1.concl);
+                        row[proof_cols::HYP_OP_TAG] = BabyBear::new(HypOpKind::Union as u32);
+                        row[proof_cols::HYP_OP_LHS] = BabyBear::from_u64(s1.hyps.raw() as u64);
+                        row[proof_cols::HYP_OP_RHS] = BabyBear::from_u64(s2.hyps.raw() as u64);
+                        row[proof_cols::HYP_OP_RES] = BabyBear::from_u64(step.hyps.raw() as u64);
+                        row[proof_cols::HAS_HYP_OP1] = BabyBear::ONE;
+                    }
+                    RuleTag::DeductAntisym => {
+                        row[proof_cols::R_DEDUCT] = BabyBear::ONE;
+                        set_concl_eq(&mut row);
+                        row[proof_cols::AUX1] = BabyBear::from_u64(step.aux1 as u64); // h1 \ {q}
+                        row[proof_cols::AUX2] = BabyBear::from_u64(step.aux2 as u64); // h2 \ {p}
+                        row[proof_cols::HYP_OP_TAG] = BabyBear::new(HypOpKind::Union as u32);
+                        row[proof_cols::HYP_OP_LHS] = BabyBear::from_u64(step.aux1 as u64);
+                        row[proof_cols::HYP_OP_RHS] = BabyBear::from_u64(step.aux2 as u64);
+                        row[proof_cols::HYP_OP_RES] = BabyBear::from_u64(step.hyps.raw() as u64);
+                        row[proof_cols::HAS_HYP_OP1] = BabyBear::ONE;
+                        row[proof_cols::HAS_HYP_OP2] = BabyBear::ONE;
+                    }
+                    RuleTag::InstType => {
+                        row[proof_cols::R_INST_TYPE] = BabyBear::ONE;
+                        let sw = kernel
+                            .terms
+                            .subst_witnesses()
+                            .iter()
+                            .find(|w| w.subst_id == step.aux1 && w.kind == SubstKind::TypeInst)
+                            .expect("TypeInst SubstWitness must exist");
+                        row[proof_cols::AUX1] = BabyBear::from_u64(sw.subst_id as u64);
+                        row[proof_cols::AUX2] = BabyBear::from_u64(step.aux2 as u64);
+                        row[proof_cols::AUX3] = BabyBear::from_u64(sw.aux_param as u64);
+                        row[proof_cols::HAS_SUBST] = BabyBear::ONE;
+                    }
+                    RuleTag::Inst => {
+                        row[proof_cols::R_INST] = BabyBear::ONE;
+                        let sw = kernel
+                            .terms
+                            .subst_witnesses()
+                            .iter()
+                            .find(|w| w.subst_id == step.aux1 && w.kind == SubstKind::TermSubst)
+                            .expect("TermSubst SubstWitness must exist");
+                        row[proof_cols::AUX1] = BabyBear::from_u64(sw.subst_id as u64);
+                        row[proof_cols::AUX3] = BabyBear::from_u64(sw.aux_param as u64);
+                        row[proof_cols::HAS_SUBST] = BabyBear::ONE;
+                    }
+                    RuleTag::DefineConst => {
+                        row[proof_cols::R_DEF_CONST] = BabyBear::ONE;
+                        set_concl_eq(&mut row);
+                        row[proof_cols::AUX1] = BabyBear::from_u64(step.aux1 as u64);
+                        row[proof_cols::AUX2] = BabyBear::from_u64(step.aux2 as u64);
+                    }
+                    RuleTag::DefineType => {
+                        row[proof_cols::R_DEF_TYPE] = BabyBear::ONE;
+                        set_concl_eq(&mut row);
+                        row[proof_cols::AUX1] = BabyBear::from_u64(step.aux1 as u64);
+                        row[proof_cols::AUX2] = BabyBear::from_u64(step.aux2 as u64);
+                    }
+                    RuleTag::Axiom => {
+                        row[proof_cols::R_AXIOM] = BabyBear::ONE;
+                        row[proof_cols::AUX1] = BabyBear::from_u64(step.aux1 as u64);
+                    }
+                    RuleTag::ComputeEval => {
+                        row[proof_cols::R_COMPUTE] = BabyBear::ONE;
+                        set_concl_eq(&mut row);
+                        row[proof_cols::AUX1] = BabyBear::from_u64(step.aux1 as u64); // trace_id
+                        row[proof_cols::AUX2] = BabyBear::from_u64(step.aux2 as u64); // fn_id
+                    }
                 }
-                if !step.prem1.is_null() {
-                    proof_bus.push(BusInteraction::consume(
-                        BusId::Theorem,
-                        [
-                            BabyBear::from_u64(step.prem1.raw() as u64),
-                            BabyBear::from_u64(p1h as u64),
-                            BabyBear::from_u64(p1c as u64),
-                            BabyBear::ZERO,
-                        ],
-                    ));
-                }
-                if !step.prem2.is_null() {
-                    proof_bus.push(BusInteraction::consume(
-                        BusId::Theorem,
-                        [
-                            BabyBear::from_u64(step.prem2.raw() as u64),
-                            BabyBear::from_u64(p2h as u64),
-                            BabyBear::from_u64(p2c as u64),
-                            BabyBear::ZERO,
-                        ],
-                    ));
-                }
-                proof_bus.push(BusInteraction::consume(
-                    BusId::TermNode,
-                    [
-                        BabyBear::from_u64(step.concl.raw() as u64),
-                        BabyBear::ZERO,
-                        BabyBear::ZERO,
-                        BabyBear::ZERO,
-                    ],
-                ));
-                if step.rule == RuleTag::ComputeEval {
-                    proof_bus.push(BusInteraction::consume(
-                        BusId::ComputeBridge,
-                        [
-                            BabyBear::from_u64(step.aux1 as u64),
-                            BabyBear::from_u64(step.aux2 as u64),
-                            BabyBear::ZERO,
-                            BabyBear::ZERO,
-                        ],
-                    ));
-                }
-                if is_exp == 1 {
-                    proof_bus.push(BusInteraction::provide(
-                        BusId::PublicExport,
-                        [
-                            BabyBear::from_u64(step.id.raw() as u64),
-                            BabyBear::from_u64(step.hyps.raw() as u64),
-                            BabyBear::from_u64(step.concl.raw() as u64),
-                            BabyBear::ZERO,
-                        ],
-                        1,
-                    ));
-                }
+                proof_tbl.push_row(&row);
             }
             proof_tbl.pad_to_power_of_two(8);
             tables.push((ChipKind::ProofRuleTable, proof_tbl));
-            chip_interactions.push((ChipKind::ProofRuleTable, proof_bus));
 
-            // 7. ComputeTable
+            // 8. ComputeTable (17 cols)
             let mut comp_tbl = SoaTable::new(
                 format!("seg{seg_idx}_ComputeTable"),
                 ChipKind::ComputeTable.col_names(),
                 32,
                 budget.clone(),
             );
-            let mut comp_bus = Vec::new();
-            if include_base_tables {
+            if include_base {
                 for trace in compute_traces {
                     for row in &trace.rows {
                         let is_cr = u32::from(row.op == CvOp::CallRet);
                         let bmult = if is_cr == 1 {
                             *compute_consumers
-                                .get(&(row.trace_id, row.fn_id))
+                                .get(&(row.trace_id, row.fn_id, row.aux0, row.aux1))
                                 .unwrap_or(&0)
                         } else {
                             0
@@ -624,49 +888,15 @@ impl RelationalIrProgram {
                             BabyBear::new(is_divmod),
                             BabyBear::new(is_eq),
                         ]);
-                        if is_cr == 1 && bmult > 0 {
-                            comp_bus.push(BusInteraction::provide(
-                                BusId::ComputeBridge,
-                                [
-                                    BabyBear::from_u64(row.trace_id as u64),
-                                    BabyBear::from_u64(row.fn_id as u64),
-                                    BabyBear::ZERO,
-                                    BabyBear::ZERO,
-                                ],
-                                bmult,
-                            ));
-                        }
                     }
                 }
             }
             comp_tbl.pad_to_power_of_two(8);
             tables.push((ChipKind::ComputeTable, comp_tbl));
-            chip_interactions.push((ChipKind::ComputeTable, comp_bus));
-
-            // Compute exact boundary interactions for this segment = negation of net unbalanced bus items!
-            // Summing `boundary_interactions` across all segments equals `statement.public_bus_interactions()`.
-            let mut net: HashMap<(BusId, [BabyBear; 4]), i64> = HashMap::new();
-            for (_, inters) in &chip_interactions {
-                for inter in inters {
-                    *net.entry((inter.bus, inter.values)).or_insert(0) += inter.multiplicity as i64;
-                }
-            }
-            let mut boundary_interactions = Vec::new();
-            for ((bus, values), bal) in net {
-                if bal != 0 {
-                    boundary_interactions.push(BusInteraction {
-                        bus,
-                        values,
-                        multiplicity: (-bal) as i32,
-                    });
-                }
-            }
 
             segments.push(IrSegment {
                 segment_id: seg_idx,
                 tables,
-                chip_interactions,
-                boundary_interactions,
                 proof_step_range: (step_start, step_end),
             });
         }
@@ -674,24 +904,168 @@ impl RelationalIrProgram {
         Self {
             segments,
             statement,
+            type_asts,
+            term_asts,
+            hyp_asts,
         }
     }
 
-    /// Sanity-check global LogUp bus conservation across ALL segments + public statement.
-    /// Returns true iff every bus tuple balances to exact 0!
+    /// Compute the canonical AST digests `H_zeta(node)` for all interned types, terms, and hyp sets.
+    pub fn compute_ast_digests(&self, zeta: Ext4) -> AstDigestLookup {
+        let type_digests: Vec<Ext4> = self.type_asts.iter().map(|t| t.hash(zeta)).collect();
+        let term_digests: Vec<Ext4> = self.term_asts.iter().map(|t| t.hash(zeta)).collect();
+        let hyp_digests: Vec<Ext4> = self.hyp_asts.iter().map(|h| h.hash(zeta)).collect();
+        AstDigestLookup {
+            type_digests,
+            term_digests,
+            hyp_digests,
+        }
+    }
+
+    /// Sanity-check exact global LogUp bus conservation across ALL 8 tables + ALL segments +
+    /// PublicStatement (using the exact `eval_chip_logup_slots` formulas enforced by the STARK AIR!).
     pub fn verify_bus_conservation(&self) -> bool {
-        let mut net: HashMap<(BusId, [BabyBear; 4]), i64> = HashMap::new();
+        let zeta = Ext4::new(
+            BabyBear::new(101),
+            BabyBear::new(202),
+            BabyBear::new(303),
+            BabyBear::new(404),
+        );
+        let alpha = Ext4::new(
+            BabyBear::new(111),
+            BabyBear::new(222),
+            BabyBear::new(333),
+            BabyBear::new(444),
+        );
+        let beta = Ext4::new(
+            BabyBear::new(555),
+            BabyBear::new(666),
+            BabyBear::new(777),
+            BabyBear::new(888),
+        );
+        let digs = self.compute_ast_digests(zeta);
+        let mut total = self.statement.public_logup_sum(zeta, alpha, beta);
+
         for seg in &self.segments {
-            for (_, inters) in &seg.chip_interactions {
-                for inter in inters {
-                    *net.entry((inter.bus, inter.values)).or_insert(0) += inter.multiplicity as i64;
+            for (chip, tbl) in &seg.tables {
+                let n = tbl.num_rows();
+                for r in 0..n {
+                    let row = tbl.get_row(r);
+                    if row[0].is_zero() {
+                        continue;
+                    }
+                    let main_ext: Vec<Ext4> = row.iter().map(|&v| Ext4::from_base(v)).collect();
+                    let row_digs = digs.row_digests(*chip, &row);
+                    let slots = eval_chip_logup_slots(*chip, &main_ext, &row_digs, alpha, beta);
+                    for s in slots {
+                        if !s.gate.is_zero() && !s.mult.is_zero() {
+                            total += s.mult * s.denom.inv();
+                        }
+                    }
                 }
             }
         }
-        for pub_inter in self.statement.public_bus_interactions() {
-            *net.entry((pub_inter.bus, pub_inter.values)).or_insert(0) +=
-                pub_inter.multiplicity as i64;
+        total.is_zero()
+    }
+}
+
+/// Precomputed per-ID canonical AST hashes `H_zeta` for building auxiliary trace digest columns.
+#[derive(Clone, Debug)]
+pub struct AstDigestLookup {
+    pub type_digests: Vec<Ext4>,
+    pub term_digests: Vec<Ext4>,
+    pub hyp_digests: Vec<Ext4>,
+}
+
+impl AstDigestLookup {
+    #[inline]
+    pub fn type_d(&self, id: u32) -> Ext4 {
+        if id == 0 {
+            Ext4::ZERO
+        } else {
+            self.type_digests[(id - 1) as usize]
         }
-        net.values().all(|&v| v == 0)
+    }
+
+    #[inline]
+    pub fn term_d(&self, id: u32) -> Ext4 {
+        if id == 0 {
+            Ext4::ZERO
+        } else {
+            self.term_digests[(id - 1) as usize]
+        }
+    }
+
+    #[inline]
+    pub fn hyp_d(&self, id: u32) -> Ext4 {
+        if id == 0 {
+            Ext4::ZERO
+        } else {
+            self.hyp_digests[(id - 1) as usize]
+        }
+    }
+
+    /// Extract the exact auxiliary AST digest vector `digs` for a single main-trace row of `chip`.
+    pub fn row_digests(&self, chip: ChipKind, row: &[BabyBear]) -> Vec<Ext4> {
+        if row[0].is_zero() {
+            return vec![Ext4::ZERO; chip.num_aux_digests()];
+        }
+        match chip {
+            ChipKind::TypeTable => {
+                let tid = row[type_cols::TYPE_ID].as_u32();
+                let a0 = row[type_cols::ARG0].as_u32();
+                let a1 = row[type_cols::ARG1].as_u32();
+                vec![self.type_d(tid), self.type_d(a0), self.type_d(a1)]
+            }
+            ChipKind::TermTable => {
+                let tid = row[term_cols::TERM_ID].as_u32();
+                let ty = row[term_cols::TY_ID].as_u32();
+                let is_comb = !row[term_cols::IS_COMB].is_zero();
+                let is_abs = !row[term_cols::IS_ABS].is_zero();
+                let a0 = row[term_cols::ARG0].as_u32();
+                let a1 = row[term_cols::ARG1].as_u32();
+                let d0 = if is_comb {
+                    self.term_d(a0)
+                } else if is_abs {
+                    self.type_d(a0)
+                } else {
+                    Ext4::ZERO
+                };
+                let d1 = if is_comb || is_abs {
+                    self.term_d(a1)
+                } else {
+                    Ext4::ZERO
+                };
+                vec![self.term_d(tid), self.type_d(ty), d0, d1]
+            }
+            ChipKind::EqTable => Vec::new(),
+            ChipKind::HypSetTable => {
+                let is_node =
+                    !row[hyp_cols::IS_EMPTY].is_zero() || !row[hyp_cols::IS_CONS].is_zero();
+                if !is_node {
+                    vec![Ext4::ZERO; 3]
+                } else {
+                    let sid = row[hyp_cols::SET_ID].as_u32();
+                    let head = row[hyp_cols::HEAD_TERM].as_u32();
+                    let tail = row[hyp_cols::TAIL_SET].as_u32();
+                    vec![self.hyp_d(sid), self.term_d(head), self.hyp_d(tail)]
+                }
+            }
+            ChipKind::SortClassTable => {
+                let ty = row[sort_cols::TYPE_ID].as_u32();
+                vec![self.type_d(ty)]
+            }
+            ChipKind::SubstTable => {
+                let src = row[subst_cols::SRC_TERM].as_u32();
+                let dst = row[subst_cols::DST_TERM].as_u32();
+                vec![self.term_d(src), self.term_d(dst)]
+            }
+            ChipKind::ProofRuleTable => {
+                let hid = row[proof_cols::HYPS_ID].as_u32();
+                let cid = row[proof_cols::CONCL_ID].as_u32();
+                vec![self.hyp_d(hid), self.term_d(cid)]
+            }
+            ChipKind::ComputeTable => Vec::new(),
+        }
     }
 }

@@ -9,10 +9,11 @@ Formal proofs in Higher-Order Logic (HOL4, HOL Light, Isabelle/HOL) are **pure i
 - Proof checking has no mutable global heap; checking step $k$ depends only on immutable ancestor IDs $< k$.
 
 By compiling HOL+ directly into a **Typed Relational SSA Proof IR**:
-1. Every node class lives in its own narrow, specialized **SoA relational table (chip)** (`TypeTable`, `TermTable`, `HypSetTable`, `SortClassTable`, `SubstTable`, `ProofRuleTable`, `ComputeTable`).
+1. Every node class lives in its own narrow, specialized **SoA relational table (chip)** (`TypeTable`, `TermTable`, `EqTable`, `HypSetTable`, `SortClassTable`, `SubstTable`, `ProofRuleTable`, `ComputeTable`).
 2. Row validation inside every chip is **100% data-parallel** across rows.
-3. Cross-table references (e.g., `ProofRuleTable` referencing premise theorems, conclusion terms, or `ComputeTable` call results) are verified via **Haböck LogUp** logarithmic-derivative lookups over $\mathbb{F}_{p^4}$.
+3. Cross-table references across all **13 Lookup Buses** (`TypeDigest`, `FunType`, `TermDigest`, `TermStruct`, `EqTerm`, `HypDigest`, `HypOp`, `Theorem`, `SortCheck`, `SubstRel`, `ComputeBridge`, `PublicExport`, `PublicAxiom`) are **algebraically bound in-row** via Haböck LogUp quotient columns ($q_j(x) \cdot d_j(\text{main}, \text{digs}) = m_j(\text{main})$ and $(1 - \text{gate}_j) \cdot q_j(x) = 0$) over $\mathbb{F}_{p^4}$.
 4. Locally-nameless representation (de Bruijn indices for bound variables + hash-consing) reduces $\alpha$-equivalence to a single BabyBear equality constraint `id_1 == id_2`.
+5. **ID-Independent Canonical Public AST Commitment ($H_\zeta$)**: After committing all main trace roots, Fiat-Shamir samples $\zeta \in \mathbb{F}_{p^4}$. `TypeTable`, `TermTable`, and `HypSetTable` enforce bottom-up Schwartz-Zippel polynomial AST hashing ($H_\zeta$) inside AIR, while the client verifier independently evaluates $H_\zeta$ on `PublicStatement`'s full `PublicHypSetAst` / `PublicTermAst` (for both exported theorems and every `AXIOM` used). Prover cannot spoof theorem text or hide undeclared axioms!
 
 ## 2. HOL+ & arXiv:2002.10212 Consistency
 
@@ -33,13 +34,13 @@ Inspired by *"Fast, Verified Computation for HOL ITPs"* (`cv_compute`), ground e
 
 - **Field**: BabyBear $p = 2^{31} - 2^{27} + 1$ with AVX2 8-wide Montgomery SIMD (`_mm256_mul_epu32` + branchless `_mm256_min_epu32` reduction) and quartic extension $\mathbb{F}_{p^4} = \mathbb{F}_p[X]/(X^4 - 11)$.
 - **Commitments**: Poseidon2 ($t = 16$, $d = 7$) Merkle trees over coset LDEs ($g_{\text{coset}} = 31$, blowup $4\times$).
-- **DEEP-ALI + LogUp**:
-  - Global Fiat-Shamir commits all segment main trace roots *before* deriving shared LogUp challenges $(\alpha, \beta) \in \mathbb{F}_{p^4}^2$.
-  - Each chip proves both its main AIR constraints and its LogUp running-sum transition/boundary AIR (`phi(1) = 0`, `(phi(gx) - phi(x))*den(x) = num(x)`, last-row `claimed_sum`) via degree-$< 3N$ quotient chunking (`Q_0 + X^N Q_1 + X^{2N} Q_2`) + DEEP composition + full FRI commit & query rounds.
+- **DEEP-ALI + In-Row Bound LogUp + AST Hashing**:
+  - Global Fiat-Shamir commits `PublicStatement` canonical ASTs and all segment main trace roots *before* deriving shared challenges $(\zeta, \alpha, \beta) \in \mathbb{F}_{p^4}^3$.
+  - Every chip proves its main AIR constraints, bottom-up $H_\zeta$ AST hash recurrences, in-row LogUp slot quotient equations ($q_j \cdot d_j = m_j$, $(1 - \text{gate}_j) \cdot q_j = 0$), and LogUp running-sum transition/boundary AIR (`phi(1) = 0`, `phi(gx) - phi(x) = sum_j q_j(x)`, last-row `claimed_sum`) via degree-$< 3N$ quotient chunking (`Q_0 + X^N Q_1 + X^{2N} Q_2`) + DEEP composition + full FRI commit & query rounds.
 - **Recursive Binary-Tree Aggregation**:
   - Large DAGs are partitioned into topological segments bounded by `MemoryBudget`.
   - Segment proofs are folded pairwise in a binary tree summing `segment_logup_sum` and compressing `segment_digest` via Poseidon2.
-  - At the root, all internal cross-segment bus terms cancel, and the verifier asserts `root_logup_sum + public_export_logup_sum == 0`.
+  - At the root, all internal cross-segment bus terms cancel, and the verifier independently computes `public_logup_sum(zeta, alpha, beta)` over the visible exported theorem & axiom ASTs and asserts `root_logup_sum + public_logup_sum == 0`.
 
 ## 5. Adaptive 3-Tier Heterogeneous Execution
 

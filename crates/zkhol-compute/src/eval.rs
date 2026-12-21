@@ -339,6 +339,12 @@ pub fn eval_and_bridge_to_hol(
 
     trace.lhs_term_id = lhs.raw();
     trace.rhs_term_id = rhs.raw();
+    if let Some(last) = trace.rows.last_mut() {
+        if last.op == CvOp::CallRet {
+            last.aux0 = lhs.raw();
+            last.aux1 = rhs.raw();
+        }
+    }
 
     let thm_id = kernel.rule_compute_eval(lhs, rhs, trace_id, fn_id)?;
     Ok((thm_id, trace))

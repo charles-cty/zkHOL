@@ -527,11 +527,12 @@ impl TermDag {
         term: TermId,
         subst: &HashMap<(u32, TypeId), TermId>,
     ) -> TermId {
-        if subst.is_empty() {
-            return term;
-        }
         let subst_id = self.alloc_subst_id();
-        let res = self.subst_term_rec(term, subst);
+        let res = if subst.is_empty() {
+            term
+        } else {
+            self.subst_term_rec(term, subst)
+        };
         self.subst_witnesses.push(SubstWitness {
             subst_id,
             kind: SubstKind::TermSubst,
@@ -596,15 +597,16 @@ impl TermDag {
         types: &mut TypeDag,
         sorts: &mut SortAlgebra,
     ) -> Result<TermId, HolError> {
-        if subst.is_empty() {
-            return Ok(term);
-        }
         // Validate sort constraints
         for (&(_, req_sort), &target_ty) in subst {
             types.check_sort(target_ty, req_sort, sorts)?;
         }
         let subst_id = self.alloc_subst_id();
-        let res = self.inst_type_rec(term, subst, types);
+        let res = if subst.is_empty() {
+            term
+        } else {
+            self.inst_type_rec(term, subst, types)
+        };
         self.subst_witnesses.push(SubstWitness {
             subst_id,
             kind: SubstKind::TypeInst,
