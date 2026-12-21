@@ -1,0 +1,16 @@
+[package]
+name = "zkhol-backend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "3-tier heterogeneous compute backend (GPU/VRAM policy -> CPU+AVX2 SIMD -> SSD Streaming) for zkHOL"
+
+[features]
+cuda = []
+
+[dependencies]
+rayon.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+zkhol-field.workspace = true
+zkhol-store.workspace = true
