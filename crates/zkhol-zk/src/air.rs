@@ -1,6 +1,6 @@
 mod relations;
 
-use zkhol_field::{BabyBear, Ext4};
+use zkhol_field::{AirField, BabyBear, Ext4};
 use zkhol_ir::{
     ChipKind, EMPTY_HYPS_ID, TAG_ABS, TAG_BVAR, TAG_COMB, TAG_CONST, TAG_FVAR, TY_BOOL_ID,
     byte_cols, compute_cols, eq_cols, eval_chip_logup_slots, hash_abs_fields, hash_bvar_fields,
@@ -15,15 +15,15 @@ pub const NUM_QUOTIENT_CHUNKS: usize = 3;
 
 /// Evaluation context for algebraic constraints at a single point `x ∈ F_{p^4}`
 /// (either a coset LDE point during proving or the out-of-domain point `z` during verification).
-pub struct ConstraintFolder {
-    pub x: Ext4,
-    pub g_last: Ext4,
-    pub inv_zh: Ext4,
-    pub inv_first: Ext4,
-    pub inv_last: Ext4,
-    pub lambda: Ext4,
-    pub lambda_pow: Ext4,
-    pub acc: Ext4,
+pub struct ConstraintFolder<E = Ext4> {
+    pub x: E,
+    pub g_last: E,
+    pub inv_zh: E,
+    pub inv_first: E,
+    pub inv_last: E,
+    pub lambda: E,
+    pub lambda_pow: E,
+    pub acc: E,
 }
 
 impl ConstraintFolder {
@@ -41,50 +41,67 @@ impl ConstraintFolder {
             acc: Ext4::ZERO,
         }
     }
+}
 
+impl<E: AirField> ConstraintFolder<E> {
     #[inline]
-    fn push_term(&mut self, term: Ext4) {
+    fn push_term(&mut self, term: E) {
         self.acc += self.lambda_pow * term;
         self.lambda_pow *= self.lambda;
     }
 
     /// Constraint that must vanish on ALL rows `i ∈ 0..n` (degree <= 3).
     #[inline]
-    pub fn assert_zero_everywhere(&mut self, c: Ext4) {
+    pub fn assert_zero_everywhere(&mut self, c: E) {
         self.push_term(c * self.inv_zh);
     }
 
     /// Constraint that must vanish on all transition rows `i ∈ 0..n-1` (degree <= 2).
     #[inline]
-    pub fn assert_zero_transition(&mut self, c: Ext4) {
+    pub fn assert_zero_transition(&mut self, c: E) {
         let term = c * (self.x - self.g_last) * self.inv_zh;
         self.push_term(term);
     }
 
     /// Constraint that must vanish on the FIRST row `x = 1` (degree <= 2).
     #[inline]
-    pub fn assert_zero_first_row(&mut self, c: Ext4) {
+    pub fn assert_zero_first_row(&mut self, c: E) {
         self.push_term(c * self.inv_first);
     }
 
     /// Constraint that must vanish on the LAST row `x = g^{n-1}` (degree <= 2).
     #[inline]
-    pub fn assert_zero_last_row(&mut self, c: Ext4) {
+    pub fn assert_zero_last_row(&mut self, c: E) {
         self.push_term(c * self.inv_last);
     }
 
     #[inline]
-    pub fn assert_bool(&mut self, v: Ext4) {
-        self.assert_zero_everywhere(v * (v - Ext4::ONE));
+    pub fn assert_bool(&mut self, v: E) {
+        self.assert_zero_everywhere(v * (v - E::from_u32(1)));
     }
 }
 
 /// Pack 4 base-column openings at `x ∈ F_{p^4}` into a single `F_{p^4}` evaluation.
 #[inline]
 fn pack_ext4(s: &[Ext4], off: usize) -> Ext4 {
-    let x1 = Ext4::new(BabyBear::ZERO, BabyBear::ONE, BabyBear::ZERO, BabyBear::ZERO);
-    let x2 = Ext4::new(BabyBear::ZERO, BabyBear::ZERO, BabyBear::ONE, BabyBear::ZERO);
-    let x3 = Ext4::new(BabyBear::ZERO, BabyBear::ZERO, BabyBear::ZERO, BabyBear::ONE);
+    let x1 = Ext4::new(
+        BabyBear::ZERO,
+        BabyBear::ONE,
+        BabyBear::ZERO,
+        BabyBear::ZERO,
+    );
+    let x2 = Ext4::new(
+        BabyBear::ZERO,
+        BabyBear::ZERO,
+        BabyBear::ONE,
+        BabyBear::ZERO,
+    );
+    let x3 = Ext4::new(
+        BabyBear::ZERO,
+        BabyBear::ZERO,
+        BabyBear::ZERO,
+        BabyBear::ONE,
+    );
     s[off] + s[off + 1] * x1 + s[off + 2] * x2 + s[off + 3] * x3
 }
 
@@ -103,16 +120,44 @@ pub fn eval_chip_full_air(
     beta: Ext4,
     f: &mut ConstraintFolder,
 ) {
+    let aux: Vec<_> = (0..chip.num_aux_cols())
+        .step_by(4)
+        .map(|i| pack_ext4(cur_aux, i))
+        .collect();
+    let next_phi = pack_ext4(next_aux, chip.num_aux_cols() - 4);
+    eval_air(
+        chip,
+        cur_main,
+        next_main,
+        &aux,
+        next_phi,
+        claimed_sum,
+        zeta,
+        alpha,
+        beta,
+        f,
+    );
+}
+
+/// Shared by the scalar verifier and SIMD prover. The auxiliary columns have
+/// already been assembled into extension elements in digest/slot/phi order.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_air<E: AirField>(
+    chip: ChipKind,
+    cur_main: &[E],
+    next_main: &[E],
+    aux: &[E],
+    next_phi: E,
+    claimed_sum: E,
+    zeta: E,
+    alpha: E,
+    beta: E,
+    f: &mut ConstraintFolder<E>,
+) {
     let num_digs = chip.num_aux_digests();
     let num_slots = chip.num_logup_slots();
-
-    let mut cur_digs = Vec::with_capacity(num_digs);
-    for d in 0..num_digs {
-        cur_digs.push(pack_ext4(cur_aux, d * 4));
-    }
-
-    // 1. Chip main-trace + bottom-up AST hash H_zeta constraints
-    eval_chip_main_and_ast_air(chip, cur_main, next_main, &cur_digs, zeta, f);
+    let cur_digs = &aux[..num_digs];
+    eval_chip_main_and_ast_air(chip, cur_main, next_main, cur_digs, zeta, f);
 
     // 2. In-row LogUp slot binding & running-sum transition constraints:
     //    For every slot j:
@@ -122,36 +167,34 @@ pub fn eval_chip_full_air(
     //      - First row: phi(1) == 0
     //      - Transition rows: phi(g*x) - phi(x) - sum_j q_j(x) == 0
     //      - Last row: claimed_sum - phi(g^{n-1}) - sum_j q_j(g^{n-1}) == 0
-    let slots = eval_chip_logup_slots(chip, cur_main, &cur_digs, alpha, beta);
+    let slots = eval_chip_logup_slots(chip, cur_main, cur_digs, alpha, beta);
     debug_assert_eq!(slots.len(), num_slots);
 
-    let one = Ext4::ONE;
-    let mut row_q_sum = Ext4::ZERO;
+    let one = E::from_u32(1);
+    let mut row_q_sum = E::from_u32(0);
     for (s_idx, slot) in slots.iter().enumerate() {
-        let q = pack_ext4(cur_aux, (num_digs + s_idx) * 4);
+        let q = aux[num_digs + s_idx];
         f.assert_zero_everywhere(q * slot.denom - slot.mult);
         f.assert_zero_everywhere((one - slot.gate) * q);
         row_q_sum += q;
     }
 
-    let phi_off = (num_digs + num_slots) * 4;
-    let phi = pack_ext4(cur_aux, phi_off);
-    let next_phi = pack_ext4(next_aux, phi_off);
+    let phi = aux[num_digs + num_slots];
 
     f.assert_zero_first_row(phi);
     f.assert_zero_transition(next_phi - phi - row_q_sum);
     f.assert_zero_last_row(claimed_sum - phi - row_q_sum);
 }
 
-fn eval_chip_main_and_ast_air(
+fn eval_chip_main_and_ast_air<E: AirField>(
     chip: ChipKind,
-    cur: &[Ext4],
-    next: &[Ext4],
-    digs: &[Ext4],
-    zeta: Ext4,
-    f: &mut ConstraintFolder,
+    cur: &[E],
+    next: &[E],
+    digs: &[E],
+    zeta: E,
+    f: &mut ConstraintFolder<E>,
 ) {
-    let one = Ext4::ONE;
+    let one = E::from_u32(1);
     match chip {
         ChipKind::TypeTable => {
             let active = cur[type_cols::ACTIVE];
@@ -191,9 +234,9 @@ fn eval_chip_main_and_ast_air(
 
             // `is_fun == 1` MUST genuinely be the 2-ary "fun" type constructor!
             let (fun_lo, fun_hi) = symbol_fingerprint("fun");
-            f.assert_zero_everywhere(is_fun * (sym_lo - Ext4::from_base(fun_lo)));
-            f.assert_zero_everywhere(is_fun * (sym_hi - Ext4::from_base(fun_hi)));
-            f.assert_zero_everywhere(is_fun * (arity - Ext4::from_u32(2)));
+            f.assert_zero_everywhere(is_fun * (sym_lo - E::from_base(fun_lo)));
+            f.assert_zero_everywhere(is_fun * (sym_hi - E::from_base(fun_hi)));
+            f.assert_zero_everywhere(is_fun * (arity - E::from_u32(2)));
             f.assert_zero_everywhere(is_fun * (has0 - one));
             f.assert_zero_everywhere(is_fun * (has1 - one));
 
@@ -241,11 +284,11 @@ fn eval_chip_main_and_ast_air(
             f.assert_zero_transition((one - active) * next_active);
 
             // Bind `tag_num` to one-hot selectors so TermStruct bus tags cannot be spoofed!
-            let expected_tag = b * Ext4::from_u32(TAG_BVAR)
-                + fv * Ext4::from_u32(TAG_FVAR)
-                + c * Ext4::from_u32(TAG_CONST)
-                + cb * Ext4::from_u32(TAG_COMB)
-                + ab * Ext4::from_u32(TAG_ABS);
+            let expected_tag = b * E::from_u32(TAG_BVAR)
+                + fv * E::from_u32(TAG_FVAR)
+                + c * E::from_u32(TAG_CONST)
+                + cb * E::from_u32(TAG_COMB)
+                + ab * E::from_u32(TAG_ABS);
             f.assert_zero_everywhere(tag - expected_tag);
 
             // Bottom-up Schwartz-Zippel AST hash recurrence `H_zeta(term)` (degree 2!)
@@ -291,11 +334,13 @@ fn eval_chip_main_and_ast_air(
             f.assert_zero_transition((one - active) * next_active);
 
             // Empty set canonical ID check
-            f.assert_zero_everywhere(is_empty * (set_id - Ext4::from_u32(EMPTY_HYPS_ID)));
+            f.assert_zero_everywhere(is_empty * (set_id - E::from_u32(EMPTY_HYPS_ID)));
 
             // Bottom-up Schwartz-Zippel AST hash recurrence `H_zeta(hyps)` (degree 2!)
-            f.assert_zero_everywhere(is_empty * (d_self - hash_hyp_empty()));
-            f.assert_zero_everywhere(is_cons * (d_self - hash_hyp_cons_fields(d_head, d_tail, zeta)));
+            f.assert_zero_everywhere(is_empty * (d_self - E::from_ext(hash_hyp_empty())));
+            f.assert_zero_everywhere(
+                is_cons * (d_self - hash_hyp_cons_fields(d_head, d_tail, zeta)),
+            );
             f.assert_zero_everywhere((one - is_empty - is_cons) * d_self);
             relations::hypothesis(cur, next, f);
         }
@@ -377,14 +422,26 @@ fn eval_chip_main_and_ast_air(
             let has_ts2 = cur[proof_cols::HAS_TS2];
             let has_subst = cur[proof_cols::HAS_SUBST];
 
-            let empty_h = Ext4::from_u32(EMPTY_HYPS_ID);
-            let ty_bool = Ext4::from_u32(TY_BOOL_ID);
+            let empty_h = E::from_u32(EMPTY_HYPS_ID);
+            let ty_bool = E::from_u32(TY_BOOL_ID);
 
             f.assert_bool(active);
             f.assert_bool(is_exp);
             for r in [
-                r_refl, r_trans, r_mk_comb, r_abs, r_beta, r_assume, r_eqmp, r_deduct, r_inst_type,
-                r_inst, r_def_const, r_def_type, r_axiom, r_compute,
+                r_refl,
+                r_trans,
+                r_mk_comb,
+                r_abs,
+                r_beta,
+                r_assume,
+                r_eqmp,
+                r_deduct,
+                r_inst_type,
+                r_inst,
+                r_def_const,
+                r_def_type,
+                r_axiom,
+                r_compute,
             ] {
                 f.assert_bool(r);
             }
@@ -467,7 +524,7 @@ fn eval_chip_main_and_ast_air(
 
             // 4. ABS: `G |- s = t` (v not free in G) ==> `G |- (\v. s) = (\v. t)`
             f.assert_zero_everywhere(r_abs * (hyps_id - p1_h));
-            f.assert_zero_everywhere(r_abs * (hop_tag - Ext4::from_u32(4))); // NotFv
+            f.assert_zero_everywhere(r_abs * (hop_tag - E::from_u32(4))); // NotFv
             f.assert_zero_everywhere(r_abs * (hop_lhs - p1_h));
             f.assert_zero_everywhere(r_abs * (hop_rhs - aux1));
             f.assert_zero_everywhere(r_abs * (hop_res - empty_h));
@@ -477,7 +534,7 @@ fn eval_chip_main_and_ast_air(
             f.assert_zero_everywhere(r_beta * (hyps_id - empty_h));
 
             // 6. ASSUME: `{p} |- p`
-            f.assert_zero_everywhere(r_assume * (hop_tag - Ext4::from_u32(1))); // Singleton
+            f.assert_zero_everywhere(r_assume * (hop_tag - E::from_u32(1))); // Singleton
             f.assert_zero_everywhere(r_assume * (hop_lhs - empty_h));
             f.assert_zero_everywhere(r_assume * (hop_rhs - concl_id));
             f.assert_zero_everywhere(r_assume * (hop_res - hyps_id));
@@ -489,14 +546,14 @@ fn eval_chip_main_and_ast_air(
             // 8. DEDUCT_ANTISYM: `G1 |- p`, `G2 |- q` ==> `(G1 \ {q}) U (G2 \ {p}) |- p = q`
             f.assert_zero_everywhere(r_deduct * (eq_lhs - p1_c));
             f.assert_zero_everywhere(r_deduct * (eq_rhs - p2_c));
-            f.assert_zero_everywhere(r_deduct * (hop_tag - Ext4::from_u32(2))); // Union
+            f.assert_zero_everywhere(r_deduct * (hop_tag - E::from_u32(2))); // Union
             f.assert_zero_everywhere(r_deduct * (hop_lhs - aux1));
             f.assert_zero_everywhere(r_deduct * (hop_rhs - aux2));
             f.assert_zero_everywhere(r_deduct * (hop_res - hyps_id));
 
             // Common Union HypOp binding for TRANS / MK_COMB / EQ_MP
             let is_bin_union = r_trans + r_mk_comb + r_eqmp;
-            f.assert_zero_everywhere(is_bin_union * (hop_tag - Ext4::from_u32(2)));
+            f.assert_zero_everywhere(is_bin_union * (hop_tag - E::from_u32(2)));
             f.assert_zero_everywhere(is_bin_union * (hop_lhs - p1_h));
             f.assert_zero_everywhere(is_bin_union * (hop_rhs - p2_h));
             f.assert_zero_everywhere(is_bin_union * (hop_res - hyps_id));
@@ -519,7 +576,7 @@ fn eval_chip_main_and_ast_air(
             f.assert_zero_everywhere(cur[byte_cols::ACTIVE] - one);
             f.assert_zero_first_row(val);
             f.assert_zero_transition(next[byte_cols::VAL] - val - one);
-            f.assert_zero_last_row(val - Ext4::from_u32(255));
+            f.assert_zero_last_row(val - E::from_u32(255));
         }
     }
 }

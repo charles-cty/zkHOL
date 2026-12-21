@@ -2,7 +2,7 @@ use crate::probe::{ComputeTier, GpuEligibilityPolicy, HardwarePlan};
 use rayon::prelude::*;
 use std::sync::Arc;
 use zkhol_field::{
-    BabyBear, Digest, Ext4, NttPlan, coset_lde_fast, poseidon2_compress, poseidon2_hash, simd,
+    BabyBear, Digest, Ext4, NttPlan, coset_lde_fast, poseidon2, simd,
 };
 use zkhol_store::{MemoryBudget, SsdError, SsdStreamStore};
 
@@ -50,7 +50,9 @@ impl ComputeBackend for CpuSimdBackend {
     }
 
     fn name(&self) -> &'static str {
-        if simd::has_avx2() {
+        if simd::has_avx512() {
+            "CPU+AVX512F-SIMD+Rayon"
+        } else if simd::has_avx2() {
             "CPU+AVX2-SIMD+Rayon"
         } else {
             "CPU+Scalar+Rayon"
@@ -98,21 +100,7 @@ impl ComputeBackend for CpuSimdBackend {
     }
 
     fn hash_matrix_rows(&self, lde_cols: &[Vec<BabyBear>]) -> Vec<Digest> {
-        if lde_cols.is_empty() {
-            return Vec::new();
-        }
-        let n_rows = lde_cols[0].len();
-        let n_cols = lde_cols.len();
-        (0..n_rows)
-            .into_par_iter()
-            .map(|r| {
-                let mut row = Vec::with_capacity(n_cols);
-                for col in lde_cols {
-                    row.push(col[r]);
-                }
-                poseidon2_hash(&row)
-            })
-            .collect()
+        poseidon2::hash_matrix_rows(lde_cols)
     }
 
     fn build_merkle_tree(&self, leaves: &[Digest]) -> Vec<Digest> {
@@ -124,16 +112,8 @@ impl ComputeBackend for CpuSimdBackend {
         let mut layer_size = n >> 1;
         while layer_size > 0 {
             let child_start = layer_size << 1;
-            let parent_start = layer_size;
-            let parents: Vec<Digest> = (0..layer_size)
-                .into_par_iter()
-                .map(|i| {
-                    let l = &nodes[child_start + 2 * i];
-                    let r = &nodes[child_start + 2 * i + 1];
-                    poseidon2_compress(l, r)
-                })
-                .collect();
-            nodes[parent_start..parent_start + layer_size].copy_from_slice(&parents);
+            let (prefix, children) = nodes.split_at_mut(child_start);
+            poseidon2::compress_pairs(&children[..child_start], &mut prefix[layer_size..]);
             layer_size >>= 1;
         }
         nodes

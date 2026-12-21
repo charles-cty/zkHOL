@@ -1,5 +1,20 @@
 use crate::babybear::{BabyBear, MONTY_NEG_INV, MONTY_R, MONTY_R2, P};
 
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod wide;
+
+#[inline]
+pub fn has_avx512() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx512f")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
 /// Returns true if the current CPU supports AVX2 SIMD acceleration.
 #[inline]
 pub fn has_avx2() -> bool {
@@ -18,6 +33,11 @@ pub fn add_slice(dst: &mut [BabyBear], a: &[BabyBear], b: &[BabyBear]) {
     assert_eq!(dst.len(), a.len());
     assert_eq!(dst.len(), b.len());
     #[cfg(target_arch = "x86_64")]
+    if has_avx512() && dst.len() >= 16 {
+        unsafe { wide::binary::<0>(dst, a, b) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
     if has_avx2() && dst.len() >= 8 {
         // SAFETY: AVX2 support verified at runtime above.
         unsafe { add_slice_avx2(dst, a, b) };
@@ -32,6 +52,11 @@ pub fn add_slice(dst: &mut [BabyBear], a: &[BabyBear], b: &[BabyBear]) {
 pub fn sub_slice(dst: &mut [BabyBear], a: &[BabyBear], b: &[BabyBear]) {
     assert_eq!(dst.len(), a.len());
     assert_eq!(dst.len(), b.len());
+    #[cfg(target_arch = "x86_64")]
+    if has_avx512() && dst.len() >= 16 {
+        unsafe { wide::binary::<1>(dst, a, b) };
+        return;
+    }
     #[cfg(target_arch = "x86_64")]
     if has_avx2() && dst.len() >= 8 {
         // SAFETY: AVX2 support verified at runtime above.
@@ -48,6 +73,11 @@ pub fn mul_slice(dst: &mut [BabyBear], a: &[BabyBear], b: &[BabyBear]) {
     assert_eq!(dst.len(), a.len());
     assert_eq!(dst.len(), b.len());
     #[cfg(target_arch = "x86_64")]
+    if has_avx512() && dst.len() >= 16 {
+        unsafe { wide::binary::<2>(dst, a, b) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
     if has_avx2() && dst.len() >= 8 {
         // SAFETY: AVX2 support verified at runtime above.
         unsafe { mul_slice_avx2(dst, a, b) };
@@ -60,6 +90,11 @@ pub fn mul_slice(dst: &mut [BabyBear], a: &[BabyBear], b: &[BabyBear]) {
 
 /// In-place scalar multiply: buf[i] *= scalar (mod P).
 pub fn scale_slice_in_place(buf: &mut [BabyBear], scalar: BabyBear) {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx512() && buf.len() >= 16 {
+        unsafe { wide::scale(buf, scalar) };
+        return;
+    }
     #[cfg(target_arch = "x86_64")]
     if has_avx2() && buf.len() >= 8 {
         // SAFETY: AVX2 support verified at runtime above.
@@ -75,13 +110,14 @@ pub fn scale_slice_in_place(buf: &mut [BabyBear], scalar: BabyBear) {
 ///   u' = u + w * v
 ///   v' = u - w * v
 /// where `twiddles_monty[i] = (twiddles[i] * R) mod P`.
-pub fn butterfly_slice(
-    u: &mut [BabyBear],
-    v: &mut [BabyBear],
-    twiddles_monty: &[u32],
-) {
-    debug_assert_eq!(u.len(), v.len());
-    debug_assert_eq!(u.len(), twiddles_monty.len());
+pub fn butterfly_slice(u: &mut [BabyBear], v: &mut [BabyBear], twiddles_monty: &[u32]) {
+    assert_eq!(u.len(), v.len());
+    assert_eq!(u.len(), twiddles_monty.len());
+    #[cfg(target_arch = "x86_64")]
+    if has_avx512() && u.len() >= 16 {
+        unsafe { wide::butterfly(u, v, twiddles_monty) };
+        return;
+    }
     #[cfg(target_arch = "x86_64")]
     if has_avx2() && u.len() >= 8 {
         // SAFETY: AVX2 support verified at runtime above.
@@ -102,7 +138,7 @@ use std::arch::x86_64::*;
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
-unsafe fn add_avx2(a: __m256i, b: __m256i, v_p: __m256i) -> __m256i {
+pub(crate) unsafe fn add_avx2(a: __m256i, b: __m256i, v_p: __m256i) -> __m256i {
     let s = _mm256_add_epi32(a, b);
     let d = _mm256_sub_epi32(s, v_p);
     _mm256_min_epu32(s, d)
@@ -111,7 +147,7 @@ unsafe fn add_avx2(a: __m256i, b: __m256i, v_p: __m256i) -> __m256i {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
-unsafe fn sub_avx2(a: __m256i, b: __m256i, v_p: __m256i) -> __m256i {
+pub(crate) unsafe fn sub_avx2(a: __m256i, b: __m256i, v_p: __m256i) -> __m256i {
     let d = _mm256_sub_epi32(a, b);
     let dp = _mm256_add_epi32(d, v_p);
     _mm256_min_epu32(d, dp)
@@ -121,7 +157,12 @@ unsafe fn sub_avx2(a: __m256i, b: __m256i, v_p: __m256i) -> __m256i {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
-unsafe fn monty_mul_avx2(a: __m256i, b: __m256i, v_p: __m256i, v_mu: __m256i) -> __m256i {
+pub(crate) unsafe fn monty_mul_avx2(
+    a: __m256i,
+    b: __m256i,
+    v_p: __m256i,
+    v_mu: __m256i,
+) -> __m256i {
     // Even lanes: 0, 2, 4, 6
     let prod_even = _mm256_mul_epu32(a, b);
     let t_even = _mm256_mul_epu32(prod_even, v_mu);
@@ -242,11 +283,7 @@ unsafe fn scale_slice_in_place_avx2(buf: &mut [BabyBear], scalar: BabyBear) {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn butterfly_slice_avx2(
-    u: &mut [BabyBear],
-    v: &mut [BabyBear],
-    twiddles_monty: &[u32],
-) {
+unsafe fn butterfly_slice_avx2(u: &mut [BabyBear], v: &mut [BabyBear], twiddles_monty: &[u32]) {
     let v_p = _mm256_set1_epi32(P as i32);
     let v_mu = _mm256_set1_epi32(MONTY_NEG_INV as i32);
     let n = u.len();

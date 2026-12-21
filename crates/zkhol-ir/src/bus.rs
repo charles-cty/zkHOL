@@ -1,6 +1,6 @@
 use crate::ast_hash::{PublicHypSetAst, PublicTermAst};
 use serde::{Deserialize, Serialize};
-use zkhol_field::{BabyBear, Ext4};
+use zkhol_field::{AirField, BabyBear, Ext4};
 
 /// Typed cross-table Lookup Bus identifiers in the zero-trust hardened zkHOL zkVM (16 buses across 9 chips).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -60,8 +60,8 @@ impl BusId {
 ///
 ///   rlc(bus, [v0, v1, ...]) = alpha + beta*bus + beta^2*v0 + beta^3*v1 + ...
 #[inline]
-pub fn rlc_tuple(bus: BusId, vals: &[Ext4], alpha: Ext4, beta: Ext4) -> Ext4 {
-    let mut acc = alpha + beta * bus.as_ext4();
+pub fn rlc_tuple<E: AirField>(bus: BusId, vals: &[E], alpha: E, beta: E) -> E {
+    let mut acc = alpha + beta * E::from_base(bus.as_fe());
     let mut bp = beta * beta;
     for &v in vals {
         acc += bp * v;

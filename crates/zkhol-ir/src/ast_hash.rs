@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use zkhol_field::{BabyBear, Ext4, poseidon2_hash_bytes};
+use zkhol_field::{AirField, BabyBear, Ext4, poseidon2_hash_bytes};
 use zkhol_hol::{HolKernel, HypSetId, HypSetKey, SortId, TermId, TermKey, TypeId, TypeKey};
 
 /// Domain tags for canonical bottom-up Schwartz-Zippel AST polynomial hashing H_zeta(node) ∈ F_{p^4}.
@@ -81,84 +81,73 @@ pub struct PublicHypSetAst {
 /// Exact algebraic hash formula for TVar:
 ///   TAG_TVAR + zeta * sym_lo + zeta^2 * sym_hi + zeta^3 * sort_lo + zeta^4 * sort_hi
 #[inline]
-pub fn hash_tvar_fields(
-    sym_lo: Ext4,
-    sym_hi: Ext4,
-    sort_lo: Ext4,
-    sort_hi: Ext4,
-    zeta: Ext4,
-) -> Ext4 {
+pub fn hash_tvar_fields<E: AirField>(sym_lo: E, sym_hi: E, sort_lo: E, sort_hi: E, zeta: E) -> E {
     let z2 = zeta * zeta;
     let z3 = z2 * zeta;
     let z4 = z2 * z2;
-    Ext4::from_u32(TAG_TVAR) + zeta * sym_lo + z2 * sym_hi + z3 * sort_lo + z4 * sort_hi
+    E::from_u32(TAG_TVAR) + zeta * sym_lo + z2 * sym_hi + z3 * sort_lo + z4 * sort_hi
 }
 
 /// Exact algebraic hash formula for TCon (up to arity 2, covering all built-in HOL+ type constructors):
 ///   TAG_TCON + zeta * sym_lo + zeta^2 * sym_hi + zeta^3 * arity + zeta^4 * d_arg0 + zeta^5 * d_arg1
 #[inline]
-pub fn hash_tcon_fields(
-    sym_lo: Ext4,
-    sym_hi: Ext4,
-    arity: Ext4,
-    d_arg0: Ext4,
-    d_arg1: Ext4,
-    zeta: Ext4,
-) -> Ext4 {
+pub fn hash_tcon_fields<E: AirField>(
+    sym_lo: E,
+    sym_hi: E,
+    arity: E,
+    d_arg0: E,
+    d_arg1: E,
+    zeta: E,
+) -> E {
     let z2 = zeta * zeta;
     let z3 = z2 * zeta;
     let z4 = z2 * z2;
     let z5 = z4 * zeta;
-    Ext4::from_u32(TAG_TCON)
-        + zeta * sym_lo
-        + z2 * sym_hi
-        + z3 * arity
-        + z4 * d_arg0
-        + z5 * d_arg1
+    E::from_u32(TAG_TCON) + zeta * sym_lo + z2 * sym_hi + z3 * arity + z4 * d_arg0 + z5 * d_arg1
 }
 
 /// Exact algebraic hash formula for BVar:
 ///   TAG_BVAR + zeta * d_ty + zeta^2 * index
 #[inline]
-pub fn hash_bvar_fields(d_ty: Ext4, index: Ext4, zeta: Ext4) -> Ext4 {
+pub fn hash_bvar_fields<E: AirField>(d_ty: E, index: E, zeta: E) -> E {
     let z2 = zeta * zeta;
-    Ext4::from_u32(TAG_BVAR) + zeta * d_ty + z2 * index
+    E::from_u32(TAG_BVAR) + zeta * d_ty + z2 * index
 }
 
 /// Exact algebraic hash formula for FVar:
 ///   TAG_FVAR + zeta * d_ty + zeta^2 * sym_lo + zeta^3 * sym_hi
 #[inline]
-pub fn hash_fvar_fields(d_ty: Ext4, sym_lo: Ext4, sym_hi: Ext4, zeta: Ext4) -> Ext4 {
+pub fn hash_fvar_fields<E: AirField>(d_ty: E, sym_lo: E, sym_hi: E, zeta: E) -> E {
     let z2 = zeta * zeta;
     let z3 = z2 * zeta;
-    Ext4::from_u32(TAG_FVAR) + zeta * d_ty + z2 * sym_lo + z3 * sym_hi
+    E::from_u32(TAG_FVAR) + zeta * d_ty + z2 * sym_lo + z3 * sym_hi
 }
 
 /// Exact algebraic hash formula for Const:
 ///   TAG_CONST + zeta * d_ty + zeta^2 * sym_lo + zeta^3 * sym_hi
 #[inline]
-pub fn hash_const_fields(d_ty: Ext4, sym_lo: Ext4, sym_hi: Ext4, zeta: Ext4) -> Ext4 {
+pub fn hash_const_fields<E: AirField>(d_ty: E, sym_lo: E, sym_hi: E, zeta: E) -> E {
     let z2 = zeta * zeta;
     let z3 = z2 * zeta;
-    Ext4::from_u32(TAG_CONST) + zeta * d_ty + z2 * sym_lo + z3 * sym_hi
+    E::from_u32(TAG_CONST) + zeta * d_ty + z2 * sym_lo + z3 * sym_hi
 }
 
 /// Exact algebraic hash formula for Comb:
 ///   TAG_COMB + zeta * d_ty + zeta^2 * d_func + zeta^3 * d_arg
 #[inline]
-pub fn hash_comb_fields(d_ty: Ext4, d_func: Ext4, d_arg: Ext4, zeta: Ext4) -> Ext4 {
+pub fn hash_comb_fields<E: AirField>(d_ty: E, d_func: E, d_arg: E, zeta: E) -> E {
     let z2 = zeta * zeta;
     let z3 = z2 * zeta;
-    Ext4::from_u32(TAG_COMB) + zeta * d_ty + z2 * d_func + z3 * d_arg
+    E::from_u32(TAG_COMB) + zeta * d_ty + z2 * d_func + z3 * d_arg
 }
 
 /// Exact algebraic hash formula for Abs:
 ///   TAG_ABS + zeta * d_ty + zeta^2 * d_binder_ty + zeta^3 * d_body
 #[inline]
-pub fn hash_abs_fields(d_ty: Ext4, d_binder_ty: Ext4, d_body: Ext4, zeta: Ext4) -> Ext4 {
+pub fn hash_abs_fields<E: AirField>(d_ty: E, d_binder_ty: E, d_body: E, zeta: E) -> E {
     let z2 = zeta * zeta;
     let z3 = z2 * zeta;
-    Ext4::from_u32(TAG_ABS) + zeta * d_ty + z2 * d_binder_ty + z3 * d_body
+    E::from_u32(TAG_ABS) + zeta * d_ty + z2 * d_binder_ty + z3 * d_body
 }
 
 /// Exact algebraic hash formula for HypSet::Empty:
@@ -170,9 +159,9 @@ pub fn hash_hyp_empty() -> Ext4 {
 /// Exact algebraic hash formula for HypSet::Cons(head, tail):
 ///   TAG_HYP_CONS + zeta * d_head + zeta^2 * d_tail
 #[inline]
-pub fn hash_hyp_cons_fields(d_head: Ext4, d_tail: Ext4, zeta: Ext4) -> Ext4 {
+pub fn hash_hyp_cons_fields<E: AirField>(d_head: E, d_tail: E, zeta: E) -> E {
     let z2 = zeta * zeta;
-    Ext4::from_u32(TAG_HYP_CONS) + zeta * d_head + z2 * d_tail
+    E::from_u32(TAG_HYP_CONS) + zeta * d_head + z2 * d_tail
 }
 
 impl PublicTypeAst {

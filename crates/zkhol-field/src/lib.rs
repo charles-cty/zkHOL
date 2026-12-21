@@ -1,10 +1,12 @@
 pub mod babybear;
 pub mod ext4;
 pub mod ntt;
+pub mod packed;
 pub mod poseidon2;
 pub mod simd;
 
 pub use babybear::{BabyBear, GENERATOR, P, TWO_ADICITY};
+pub use packed::{AirField, PackedBabyBear, PackedExt4};
 pub use ext4::{Ext4, W};
 pub use ntt::{NttPlan, coset_lde, coset_lde_fast, eval_on_domain_at_ext4, eval_poly_ext4, ntt_forward, ntt_inverse};
 pub use poseidon2::{Digest, Transcript, ZERO_DIGEST, poseidon2_compress, poseidon2_hash, poseidon2_hash_bytes, poseidon2_permute};

@@ -1,7 +1,10 @@
+mod coset;
+
 use crate::air::{ConstraintFolder, NUM_QUOTIENT_CHUNKS, eval_chip_full_air};
 use crate::fri::{FriConfig, FriProof, fri_prove, fri_verify};
 use crate::logup::ChipAuxTrace;
 use crate::merkle::{MerkleProof, MerkleTree};
+use coset::{Challenges, Coset, Deep};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -15,7 +18,9 @@ const CHIP_DOMAIN: &[u8] = b"zkHOL::ChipStark::v3";
 
 #[derive(Error, Debug)]
 pub enum StarkError {
-    #[error("AIR constraint violation in chip {chip:?}: quotient polynomial has non-zero high-degree terms (max coeff idx {bad_idx})")]
+    #[error(
+        "AIR constraint violation in chip {chip:?}: quotient polynomial has non-zero high-degree terms (max coeff idx {bad_idx})"
+    )]
     ConstraintViolation { chip: ChipKind, bad_idx: usize },
     #[error("STARK verification failed: {0}")]
     VerificationFailed(String),
@@ -65,11 +70,7 @@ fn evals_to_coeffs(evals: &[BabyBear], plan_n: &NttPlan) -> Vec<BabyBear> {
     coeffs
 }
 
-fn coeffs_to_coset_lde(
-    coeffs: &[BabyBear],
-    shift: BabyBear,
-    plan_lde: &NttPlan,
-) -> Vec<BabyBear> {
+fn coeffs_to_coset_lde(coeffs: &[BabyBear], shift: BabyBear, plan_lde: &NttPlan) -> Vec<BabyBear> {
     let mut buf = vec![BabyBear::ZERO; plan_lde.n];
     let mut pow_s = BabyBear::ONE;
     for (i, &c) in coeffs.iter().enumerate() {
@@ -163,46 +164,27 @@ pub fn prove_chip_stark(
     let g_last = g.pow((domain_size - 1) as u64);
     let omega_lde = BabyBear::two_adic_generator(log_lde);
 
-    let quot_evals_ext4: Vec<Ext4> = (0..lde_size)
-        .into_par_iter()
-        .map(|i| {
-            let next_i = (i + blowup) % lde_size;
-            let x = Ext4::from_base(shift * omega_lde.pow(i as u64));
-
-            let mut cur_main = Vec::with_capacity(num_main_cols);
-            let mut next_main = Vec::with_capacity(num_main_cols);
-            for c in 0..num_main_cols {
-                cur_main.push(Ext4::from_base(main_lde[c][i]));
-                next_main.push(Ext4::from_base(main_lde[c][next_i]));
-            }
-            let mut cur_aux = Vec::with_capacity(num_aux_cols);
-            let mut next_aux = Vec::with_capacity(num_aux_cols);
-            for c in 0..num_aux_cols {
-                cur_aux.push(Ext4::from_base(aux_lde[c][i]));
-                next_aux.push(Ext4::from_base(aux_lde[c][next_i]));
-            }
-
-            let mut folder = ConstraintFolder::new(x, domain_size, g_last, lambda);
-            eval_chip_full_air(
-                chip,
-                &cur_main,
-                &next_main,
-                &cur_aux,
-                &next_aux,
-                aux.claimed_sum,
-                zeta,
-                alpha,
-                beta,
-                &mut folder,
-            );
-            folder.acc
-        })
-        .collect();
+    let coset = Coset {
+        chip,
+        main: &main_lde,
+        aux: &aux_lde,
+        blowup,
+        g_last,
+        points: std::iter::successors(Some(shift), |&x| Some(x * omega_lde))
+            .take(lde_size)
+            .collect(),
+    };
+    let quot_evals_ext4 = coset.quotient(&Challenges {
+        claimed_sum: aux.claimed_sum,
+        zeta,
+        alpha,
+        beta,
+        lambda,
+    });
 
     // 4. Interpolate quotient Q(X) on coset D -> verify degree < 3*N -> split into 3 degree-<N chunks
     let inv_shift = shift.inv();
-    let mut quot_chunk_coeffs: Vec<Vec<BabyBear>> =
-        Vec::with_capacity(NUM_QUOTIENT_CHUNKS * 4);
+    let mut quot_chunk_coeffs: Vec<Vec<BabyBear>> = Vec::with_capacity(NUM_QUOTIENT_CHUNKS * 4);
     let mut per_coord_coeffs = vec![Vec::new(); 4];
     for coord in 0..4 {
         let mut buf: Vec<BabyBear> = quot_evals_ext4.iter().map(|e| e.0[coord]).collect();
@@ -263,38 +245,14 @@ pub fn prove_chip_stark(
 
     // 6. DEEP composition polynomial D(X) over coset D
     let eta = transcript.challenge_ext4();
-    let deep_evals: Vec<Ext4> = (0..lde_size)
-        .into_par_iter()
-        .map(|i| {
-            let x = Ext4::from_base(shift * omega_lde.pow(i as u64));
-            let inv_xz = (x - z).inv();
-            let inv_xgz = (x - gz).inv();
-
-            let mut acc_z = Ext4::ZERO;
-            let mut acc_gz = Ext4::ZERO;
-            let mut eta_pow = Ext4::ONE;
-
-            for c in 0..num_main_cols {
-                let fx = Ext4::from_base(main_lde[c][i]);
-                acc_z += eta_pow * (fx - main_at_z[c]);
-                acc_gz += eta_pow * (fx - main_at_gz[c]);
-                eta_pow *= eta;
-            }
-            for c in 0..num_aux_cols {
-                let fx = Ext4::from_base(aux_lde[c][i]);
-                acc_z += eta_pow * (fx - aux_at_z[c]);
-                acc_gz += eta_pow * (fx - aux_at_gz[c]);
-                eta_pow *= eta;
-            }
-            for c in 0..(NUM_QUOTIENT_CHUNKS * 4) {
-                let fx = Ext4::from_base(quot_lde[c][i]);
-                acc_z += eta_pow * (fx - quot_at_z[c]);
-                eta_pow *= eta;
-            }
-
-            acc_z * inv_xz + acc_gz * inv_xgz
-        })
-        .collect();
+    let deep_evals = coset.deep(&Deep {
+        quotient: &quot_lde,
+        z,
+        gz,
+        eta,
+        at_z: &[main_at_z.as_slice(), &aux_at_z, &quot_at_z].concat(),
+        at_gz: &[main_at_gz.as_slice(), &aux_at_gz].concat(),
+    });
 
     // 7. Run FRI on DEEP composition polynomial D(X)
     let (fri, query_indices) = fri_prove(deep_evals, shift, fri_cfg, &mut transcript, backend);
@@ -427,9 +385,24 @@ pub fn verify_chip_stark(
     );
 
     // Reconstruct Q(z) = Q_0(z) + z^n Q_1(z) + z^{2n} Q_2(z)
-    let x1 = Ext4::new(BabyBear::ZERO, BabyBear::ONE, BabyBear::ZERO, BabyBear::ZERO);
-    let x2 = Ext4::new(BabyBear::ZERO, BabyBear::ZERO, BabyBear::ONE, BabyBear::ZERO);
-    let x3 = Ext4::new(BabyBear::ZERO, BabyBear::ZERO, BabyBear::ZERO, BabyBear::ONE);
+    let x1 = Ext4::new(
+        BabyBear::ZERO,
+        BabyBear::ONE,
+        BabyBear::ZERO,
+        BabyBear::ZERO,
+    );
+    let x2 = Ext4::new(
+        BabyBear::ZERO,
+        BabyBear::ZERO,
+        BabyBear::ONE,
+        BabyBear::ZERO,
+    );
+    let x3 = Ext4::new(
+        BabyBear::ZERO,
+        BabyBear::ZERO,
+        BabyBear::ZERO,
+        BabyBear::ONE,
+    );
     let z_n = z.pow(n as u64);
     let mut q_reconstructed = Ext4::ZERO;
     let mut z_pow = Ext4::ONE;

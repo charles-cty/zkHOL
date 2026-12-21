@@ -35,7 +35,7 @@ Instead of mimicking a von Neumann stack or register CPU, zkHOL compiles **HOL+*
    - **Core Storage**: Content-addressed `HashConsDag` (AoS construction) transposed into 64-byte cache-line aligned `SoaTable` columnar matrices.
    - **Adaptive `MemoryBudget` & 3-Tier Hierarchy**:
      - **Tier 0 (GPU + VRAM)**: CUDA C++ kernels in `crates/zkhol-cuda` (`babybear.cuh`, NTT butterfly, Poseidon2 Merkle layer), strictly gated by `GpuEligibilityPolicy` ($\text{cc} \ge 7.5$ & $\text{VRAM} \ge 6\text{ GiB}$; entry-level GPUs like **GT 1030** are automatically skipped).
-     - **Tier 1 (CPU + RAM + SIMD)**: Runtime-dispatched **x86_64 AVX2 8-wide Montgomery BabyBear SIMD** + Rayon parallel NTT/LDE/Merkle/LogUp.
+     - **Tier 1 (CPU + RAM + SIMD)**: Runtime dispatch to AVX-512F (16 lanes), AVX2 (8 lanes), or portable scalar kernels. Rayon distributes independent NTT/LDE, Poseidon2/Merkle, AIR, and DEEP batches.
      - **Tier 2 (SSD Streaming, Non-Compute)**: CRC32-verified disk-backed `SsdStreamStore` that transparently spills cold `SoaTable` columns & segments under RAM pressure and streams them back in bounded tiles.
 
 ## Quick Start
@@ -59,7 +59,10 @@ cargo run --release -p zkhol-cli -- verify monoid.zkhol
 cargo run --release -p zkhol-cli -- prove examples/holtrace_sample.trace -o trace.zkhol
 cargo run --release -p zkhol-cli -- verify trace.zkhol
 
-# Run throughput & memory benchmark on CPU+AVX2 + SSD Streaming
+# Compare scalar and dispatched Poseidon2 leaves and Merkle parent pairs
+RAYON_NUM_THREADS=1 cargo run -p zkhol-field --release --example bench_packed
+
+# Run the end-to-end throughput and memory benchmark
 cargo run --release -p zkhol-cli -- bench --steps 128 --fib-n 25 --ram-budget-mb 64 --segment-rows 32
 ```
 
@@ -67,7 +70,7 @@ cargo run --release -p zkhol-cli -- bench --steps 128 --fib-n 25 --ram-budget-mb
 
 | Crate | Role |
 |---|---|
-| `crates/zkhol-field` | BabyBear $\mathbb{F}_p$, $\mathbb{F}_{p^4}$, x86_64 AVX2 SIMD Montgomery kernels, Radix-2 NTT/LDE, Poseidon2 |
+| `crates/zkhol-field` | BabyBear $\mathbb{F}_p$, $\mathbb{F}_{p^4}$, x86_64 AVX2/AVX-512F Montgomery kernels, Radix-2 NTT/LDE, Poseidon2 |
 | `crates/zkhol-store` | `HashConsDag`, 64-byte aligned `SoaTable`, adaptive `MemoryBudget`, `SsdStreamStore` |
 | `crates/zkhol-hol` | HOL+ kernel, Isabelle/HOL sorts/typeclasses/arities, arXiv:2002.10212 overloading checker, `.holp` & HOLTrace importers |
 | `crates/zkhol-compute` | Verified `cv_compute` coprocessor (`CvVal`, CBV evaluator, arithmetic witnesses, HOL+ bridge) |

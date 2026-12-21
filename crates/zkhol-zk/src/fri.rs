@@ -73,7 +73,7 @@ pub fn fri_prove(
     let mut cur_shift = shift;
 
     for _ in 0..num_rounds {
-        let leaves: Vec<Digest> = cur.iter().map(|&v| hash_ext4(v)).collect();
+        let leaves = zkhol_field::poseidon2::hash_ext4_rows(&cur);
         let tree = MerkleTree::build(&leaves, backend);
         let root = tree.root();
         transcript.absorb_digest(&root);

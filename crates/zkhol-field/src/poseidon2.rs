@@ -1,7 +1,11 @@
 use crate::babybear::{BabyBear, P};
 use crate::ext4::Ext4;
 use serde::{Deserialize, Serialize};
+use std::ops::{Add, Mul};
 use std::sync::OnceLock;
+
+mod batch;
+pub use batch::{compress_pairs, hash_ext4_rows, hash_matrix_rows};
 
 /// Poseidon2 width t = 16 (rate = 8, capacity = 8).
 pub const WIDTH: usize = 16;
@@ -52,11 +56,7 @@ fn constants() -> &'static Poseidon2Constants {
         // Ensure distinct non-zero entries for full-rank diffusion.
         let mut int_diag_m1 = [BabyBear::ZERO; WIDTH];
         for (i, d) in int_diag_m1.iter_mut().enumerate() {
-            *d = BabyBear::new_checked(if i == 0 {
-                P - 2
-            } else {
-                1u32 << (i.min(26))
-            });
+            *d = BabyBear::new_checked(if i == 0 { P - 2 } else { 1u32 << (i.min(26)) });
         }
 
         Poseidon2Constants {
@@ -69,23 +69,24 @@ fn constants() -> &'static Poseidon2Constants {
 
 /// S-box x -> x^7 over BabyBear (4 multiplications).
 #[inline(always)]
-fn sbox(x: BabyBear) -> BabyBear {
-    let x2 = x.square();
+fn sbox<F: Copy + Mul<Output = F>>(x: F) -> F {
+    let x2 = x * x;
     let x3 = x2 * x;
-    let x4 = x2.square();
+    let x4 = x2 * x2;
     x3 * x4
 }
 
 /// Apply 4x4 MDS block matrix M_4 = [[2,3,1,1],[1,2,3,1],[1,1,2,3],[3,1,1,2]]
 /// using the Poseidon2 minimal-addition linear layer.
 #[inline(always)]
-fn apply_m4(x: &mut [BabyBear; 4]) {
+fn apply_m4<F: Copy + Add<Output = F>>(x: &mut [F; 4]) {
+    let double = |x: F| x + x;
     let t0 = x[0] + x[1];
     let t1 = x[2] + x[3];
-    let t2 = x[1].double() + t1;
-    let t3 = x[3].double() + t0;
-    let t4 = t1.double().double() + t3;
-    let t5 = t0.double().double() + t2;
+    let t2 = double(x[1]) + t1;
+    let t3 = double(x[3]) + t0;
+    let t4 = double(double(t1)) + t3;
+    let t5 = double(double(t0)) + t2;
     let t6 = t3 + t5;
     let t7 = t2 + t4;
     x[0] = t6;
@@ -95,61 +96,61 @@ fn apply_m4(x: &mut [BabyBear; 4]) {
 }
 
 /// Poseidon2 external linear layer for width t = 16.
-#[inline]
-fn external_linear_layer(state: &mut [BabyBear; WIDTH]) {
+#[inline(always)]
+fn external_linear_layer<F: Copy + Add<Output = F>>(state: &mut [F; WIDTH]) {
     for chunk in state.chunks_exact_mut(4) {
         let mut block = [chunk[0], chunk[1], chunk[2], chunk[3]];
         apply_m4(&mut block);
         chunk.copy_from_slice(&block);
     }
     // Outer sum diffusion across the four 4-element blocks
-    let mut sums = [BabyBear::ZERO; 4];
+    let mut sums = [state[0]; 4];
     for j in 0..4 {
         sums[j] = state[j] + state[4 + j] + state[8 + j] + state[12 + j];
     }
     for i in 0..WIDTH {
-        state[i] += sums[i & 3];
+        state[i] = state[i] + sums[i & 3];
     }
 }
 
 /// Poseidon2 internal linear layer: state[i] = sum(state) + diag[i] * state[i].
-#[inline]
-fn internal_linear_layer(state: &mut [BabyBear; WIDTH], diag_m1: &[BabyBear; WIDTH]) {
-    let mut sum = BabyBear::ZERO;
-    for &x in state.iter() {
-        sum += x;
+#[inline(always)]
+fn internal_linear_layer<F: Copy + Add<Output = F> + Mul<Output = F>>(
+    state: &mut [F; WIDTH],
+    diag_m1: &[BabyBear; WIDTH],
+    broadcast: impl Fn(BabyBear) -> F,
+) {
+    let mut sum = state[0];
+    for &x in &state[1..] {
+        sum = sum + x;
     }
     for i in 0..WIDTH {
-        state[i] = sum + state[i] * diag_m1[i];
+        state[i] = sum + state[i] * broadcast(diag_m1[i]);
     }
 }
 
 /// Full Poseidon2 permutation over [BabyBear; 16].
 pub fn poseidon2_permute(state: &mut [BabyBear; WIDTH]) {
+    permute(state, |x| x);
+}
+
+#[inline(always)]
+fn permute<F: Copy + Add<Output = F> + Mul<Output = F>>(
+    state: &mut [F; WIDTH],
+    broadcast: impl Copy + Fn(BabyBear) -> F,
+) {
     let c = constants();
     let half_f = ROUNDS_F / 2;
-
-    // Initial external linear layer (Poseidon2 spec)
     external_linear_layer(state);
-
-    // First half of external rounds
-    for r in 0..half_f {
-        for i in 0..WIDTH {
-            state[i] = sbox(state[i] + c.ext_rc[r][i]);
+    for (r, round) in c.ext_rc.iter().enumerate() {
+        if r == half_f {
+            for &rc in &c.int_rc {
+                state[0] = sbox(state[0] + broadcast(rc));
+                internal_linear_layer(state, &c.int_diag_m1, broadcast);
+            }
         }
-        external_linear_layer(state);
-    }
-
-    // Internal rounds (single S-box on lane 0)
-    for r in 0..ROUNDS_P {
-        state[0] = sbox(state[0] + c.int_rc[r]);
-        internal_linear_layer(state, &c.int_diag_m1);
-    }
-
-    // Second half of external rounds
-    for r in half_f..ROUNDS_F {
-        for i in 0..WIDTH {
-            state[i] = sbox(state[i] + c.ext_rc[r][i]);
+        for (word, &rc) in state.iter_mut().zip(round) {
+            *word = sbox(*word + broadcast(rc));
         }
         external_linear_layer(state);
     }

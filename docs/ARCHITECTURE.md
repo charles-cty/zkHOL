@@ -35,7 +35,7 @@ Inspired by *"Fast, Verified Computation for HOL ITPs"* (`cv_compute`), ground e
 
 ## 4. Lookup-Centric Multi-Table STARK & Recursive Aggregation (`crates/zkhol-zk`)
 
-- **Field**: BabyBear $p = 2^{31} - 2^{27} + 1$ with AVX2 8-wide Montgomery SIMD (`_mm256_mul_epu32` + branchless `_mm256_min_epu32` reduction) and quartic extension $\mathbb{F}_{p^4} = \mathbb{F}_p[X]/(X^4 - 11)$.
+- **Field**: BabyBear $p = 2^{31} - 2^{27} + 1$ with 8-lane AVX2 and 16-lane AVX-512F Montgomery arithmetic and quartic extension $\mathbb{F}_{p^4} = \mathbb{F}_p[X]/(X^4 - 11)$.
 - **Commitments**: Poseidon2 ($t = 16$, $d = 7$) Merkle trees over coset LDEs ($g_{\text{coset}} = 31$, blowup $4\times$).
 - **DEEP-ALI + In-Row Bound LogUp + AST Hashing**:
   - Global Fiat-Shamir commits `PublicStatement` canonical ASTs and all segment main trace roots *before* deriving shared challenges $(\zeta, \alpha, \beta) \in \mathbb{F}_{p^4}^3$.
@@ -45,6 +45,13 @@ Inspired by *"Fast, Verified Computation for HOL ITPs"* (`cv_compute`), ground e
   - Segment proofs are folded pairwise in a binary tree summing `segment_logup_sum` and compressing `segment_digest` via Poseidon2.
   - At the root, all internal cross-segment bus terms cancel, and the verifier independently computes `public_logup_sum(zeta, alpha, beta)` over the visible exported theorem & axiom ASTs and asserts `root_logup_sum + public_logup_sum == 0`.
 
+### CPU kernel dispatch
+
+- On x86-64 the runtime checks `avx512f` and `avx2` before entering ISA-specific functions. Small batches and other architectures use scalar code. No global target feature flags are needed. The in-register `PackedBabyBear` representation is Montgomery encoded; the column and proof formats remain canonical.
+- Poseidon2 assigns one independent row, FRI value or pair of Merkle children to each lane. Scalar and packed paths share the round constants, S-box, and diffusion code. Parent levels write directly into the disjoint prefix of the tree.
+- After bit reversal, NTT stages with half-width 1, 2 and 4 run in registers using shuffles and blends. Subsequent stages use slice butterflies. Inverse transforms use the same kernels with inverse twiddles and final scaling.
+- The prover evaluates adjacent coset points together. `PackedExt4` uses four registers per batch. `g*x` advances by `blowup` rows, wrapping at the end of the domain. The prover and scalar verifier share generic AIR, AST and LogUp formulas. DEEP precomputes eta weights and opening sums, shares the main/aux dot product between numerators, and batch-inverts denominators in bounded tiles.
+
 ## 5. Adaptive 3-Tier Heterogeneous Execution
 
 ```
@@ -53,7 +60,7 @@ Inspired by *"Fast, Verified Computation for HOL ITPs"* (`cv_compute`), ground e
              (GT 1030 sm_61 / 2 GiB is automatically skipped)
                   │
                   ▼ (fallback / default on consumer CPU machines)
-  Tier 1: CPU + RAM (AVX2 8-wide SIMD + Rayon multi-threading + 64B-aligned SoA)
+  Tier 1: CPU + RAM (AVX-512F / AVX2 / scalar + Rayon + 64B-aligned SoA)
                   │
                   ▼ (MemoryBudget SoftSpill >= 75% / HardSpill >= 100%)
   Tier 2: SSD Streaming (Non-Compute: CRC32-verified chunked column spill & tiled streaming)

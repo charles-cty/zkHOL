@@ -4,7 +4,7 @@ use crate::tables::{
     ChipKind, byte_cols, compute_cols, eq_cols, hyp_cols, proof_cols, sort_cols, subst_cols,
     term_cols, type_cols,
 };
-use zkhol_field::Ext4;
+use zkhol_field::{AirField, Ext4};
 
 /// Built-in canonical node IDs guaranteed by `TypeDag::new()`, `HypSetDag::new()`, and `TermDag::new()`.
 pub const TY_BOOL_ID: u32 = 1;
@@ -15,28 +15,28 @@ pub const CONST_EQ_ID: u32 = 0;
 ///   1. `zkhol-zk/src/logup.rs` (when building the auxiliary trace)
 ///   2. `zkhol-zk/src/air.rs` (when checking AIR constraints on coset LDE and at OOD point `z`)
 #[derive(Clone, Debug)]
-pub struct SlotEval {
+pub struct SlotEval<E = Ext4> {
     pub bus: BusId,
     /// Compressed denominator `rlc(bus, values, alpha, beta) ∈ F_{p^4}`.
-    pub denom: Ext4,
+    pub denom: E,
     /// Signed multiplicity `m ∈ F_{p^4}` (provide: `+mult`, consume: `-flag`).
-    pub mult: Ext4,
+    pub mult: E,
     /// Boolean activation gate (`1` if slot may be non-zero, `0` forces `q == 0` unconditionally!).
-    pub gate: Ext4,
+    pub gate: E,
 }
 
 /// Evaluate ALL in-row LogUp slots for `chip` from a single row's `main` and `aux_digests` values.
 /// Guaranteed length == `chip.num_logup_slots()`.
-pub fn eval_chip_logup_slots(
+pub fn eval_chip_logup_slots<E: AirField>(
     chip: ChipKind,
-    main: &[Ext4],
-    digs: &[Ext4],
-    alpha: Ext4,
-    beta: Ext4,
-) -> Vec<SlotEval> {
-    let z = Ext4::ZERO;
-    let one = Ext4::ONE;
-    let byte = |value, gate: Ext4| SlotEval {
+    main: &[E],
+    digs: &[E],
+    alpha: E,
+    beta: E,
+) -> Vec<SlotEval<E>> {
+    let z = E::from_u32(0);
+    let one = E::from_u32(1);
+    let byte = |value, gate: E| SlotEval {
         bus: BusId::Range8,
         denom: rlc_tuple(BusId::Range8, &[value], alpha, beta),
         mult: -gate,
@@ -163,7 +163,7 @@ pub fn eval_chip_logup_slots(
                     bus: BusId::TermStruct,
                     denom: rlc_tuple(
                         BusId::TermStruct,
-                        &[eq_id, Ext4::from_u32(TAG_COMB), app_id, rhs],
+                        &[eq_id, E::from_u32(TAG_COMB), app_id, rhs],
                         alpha,
                         beta,
                     ),
@@ -174,7 +174,7 @@ pub fn eval_chip_logup_slots(
                     bus: BusId::TermStruct,
                     denom: rlc_tuple(
                         BusId::TermStruct,
-                        &[app_id, Ext4::from_u32(TAG_COMB), eqc_id, lhs],
+                        &[app_id, E::from_u32(TAG_COMB), eqc_id, lhs],
                         alpha,
                         beta,
                     ),
@@ -185,12 +185,7 @@ pub fn eval_chip_logup_slots(
                     bus: BusId::TermStruct,
                     denom: rlc_tuple(
                         BusId::TermStruct,
-                        &[
-                            eqc_id,
-                            Ext4::from_u32(TAG_CONST),
-                            Ext4::from_u32(CONST_EQ_ID),
-                            z,
-                        ],
+                        &[eqc_id, E::from_u32(TAG_CONST), E::from_u32(CONST_EQ_ID), z],
                         alpha,
                         beta,
                     ),
@@ -239,7 +234,7 @@ pub fn eval_chip_logup_slots(
             let has_diff = main[hyp_cols::HAS_DIFF_RANGE];
 
             let is_node = is_empty + is_cons;
-            let empty_e = Ext4::from_u32(EMPTY_HYPS_ID);
+            let empty_e = E::from_u32(EMPTY_HYPS_ID);
 
             let res_head = c_sing * rhs + (c_u_eq + c_u_lt + c_r_rec) * ha + c_u_gt * hb;
             let res_tail = c_sing * empty_e + (c_u_eq + c_u_lt + c_u_gt + c_r_rec) * sub_res;
@@ -268,7 +263,7 @@ pub fn eval_chip_logup_slots(
                     bus: BusId::TermDigest,
                     denom: rlc_tuple(
                         BusId::TermDigest,
-                        &[head, digs[1], Ext4::from_u32(TY_BOOL_ID)],
+                        &[head, digs[1], E::from_u32(TY_BOOL_ID)],
                         alpha,
                         beta,
                     ),
@@ -326,13 +321,13 @@ pub fn eval_chip_logup_slots(
                 byte(db1, has_diff),
                 byte(db2, has_diff),
                 byte(db3, has_diff),
-                byte(db3 * Ext4::from_u32(4), has_diff),
+                byte(db3 * E::from_u32(4), has_diff),
                 // The typed variable is absent iff closing the head leaves it unchanged.
                 SlotEval {
                     bus: BusId::SubstRel,
                     denom: rlc_tuple(
                         BusId::SubstRel,
-                        &[var_ty, Ext4::from_u32(2), ha, ha, rhs, z],
+                        &[var_ty, E::from_u32(2), ha, ha, rhs, z],
                         alpha,
                         beta,
                     ),
@@ -519,7 +514,7 @@ pub fn eval_chip_logup_slots(
                 byte(rb1, has_rng),
                 byte(rb2, has_rng),
                 byte(rb3, has_rng),
-                byte(rb3 * Ext4::from_u32(4), has_rng),
+                byte(rb3 * E::from_u32(4), has_rng),
             ]
         }
         ChipKind::ByteTable => {
@@ -588,19 +583,18 @@ pub fn eval_chip_logup_slots(
 
             let ts1_term = eq_lhs;
             let ts1_tag =
-                (r_mk_comb + r_beta) * Ext4::from_u32(TAG_COMB) + r_abs * Ext4::from_u32(TAG_ABS);
+                (r_mk_comb + r_beta) * E::from_u32(TAG_COMB) + r_abs * E::from_u32(TAG_ABS);
             let ts1_a0 = r_mk_comb * p1_lhs + r_abs * aux2 + r_beta * aux3;
             let ts1_a1 = r_mk_comb * p2_lhs + r_abs * aux3 + r_beta * aux4;
 
             let ts2_term = (r_mk_comb + r_abs) * eq_rhs + r_beta * aux3;
             let ts2_tag =
-                r_mk_comb * Ext4::from_u32(TAG_COMB) + (r_abs + r_beta) * Ext4::from_u32(TAG_ABS);
+                r_mk_comb * E::from_u32(TAG_COMB) + (r_abs + r_beta) * E::from_u32(TAG_ABS);
             let ts2_a0 = r_mk_comb * p1_rhs + r_abs * aux2 + r_beta * aux1;
             let ts2_a1 = r_mk_comb * p2_rhs + r_abs * aux4 + r_beta * p1_lhs;
 
             let sub_id = r_beta * aux2 + (r_inst_type + r_inst) * aux1;
-            let sub_kind =
-                r_beta * one + r_inst * Ext4::from_u32(3) + r_inst_type * Ext4::from_u32(4);
+            let sub_kind = r_beta * one + r_inst * E::from_u32(3) + r_inst_type * E::from_u32(4);
             let sub_src = r_beta * p1_lhs + (r_inst_type + r_inst) * p1_c;
             let sub_dst = r_beta * eq_rhs + (r_inst_type + r_inst) * concl_id;
             let sub_aux = r_beta * aux4 + (r_inst_type + r_inst) * aux3;
@@ -674,7 +668,7 @@ pub fn eval_chip_logup_slots(
                     bus: BusId::HypOp,
                     denom: rlc_tuple(
                         BusId::HypOp,
-                        &[Ext4::from_u32(3), p1_h, p2_c, aux1, z],
+                        &[E::from_u32(3), p1_h, p2_c, aux1, z],
                         alpha,
                         beta,
                     ),
@@ -685,7 +679,7 @@ pub fn eval_chip_logup_slots(
                     bus: BusId::HypOp,
                     denom: rlc_tuple(
                         BusId::HypOp,
-                        &[Ext4::from_u32(3), p2_h, p1_c, aux2, z],
+                        &[E::from_u32(3), p2_h, p1_c, aux2, z],
                         alpha,
                         beta,
                     ),
@@ -754,7 +748,7 @@ pub fn eval_chip_logup_slots(
                     bus: BusId::SubstRel,
                     denom: rlc_tuple(
                         BusId::SubstRel,
-                        &[aux2, Ext4::from_u32(2), p1_lhs, aux3, aux1, z],
+                        &[aux2, E::from_u32(2), p1_lhs, aux3, aux1, z],
                         alpha,
                         beta,
                     ),
@@ -765,7 +759,7 @@ pub fn eval_chip_logup_slots(
                     bus: BusId::SubstRel,
                     denom: rlc_tuple(
                         BusId::SubstRel,
-                        &[aux2, Ext4::from_u32(2), p1_rhs, aux4, aux1, z],
+                        &[aux2, E::from_u32(2), p1_rhs, aux4, aux1, z],
                         alpha,
                         beta,
                     ),

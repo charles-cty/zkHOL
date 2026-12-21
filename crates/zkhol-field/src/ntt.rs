@@ -1,3 +1,5 @@
+mod early;
+
 use crate::babybear::{BabyBear, MONTY_R};
 use crate::ext4::Ext4;
 use crate::simd::{butterfly_slice, scale_slice_in_place};
@@ -78,11 +80,15 @@ impl NttPlan {
         if self.n <= 1 {
             return;
         }
+        self.transform(buf, &self.fwd_twiddles);
+    }
+
+    fn transform(&self, buf: &mut [BabyBear], twiddles: &[Vec<u32>]) {
         bit_reverse_in_place(buf);
-        for s in 0..self.log_n {
+        let skip = early::fused_stages(buf, twiddles);
+        for (s, tw) in twiddles.iter().enumerate().skip(skip) {
             let half = 1usize << s;
             let block = half << 1;
-            let tw = &self.fwd_twiddles[s];
             if self.n >= 4096 && (self.n / block) >= 4 {
                 buf.par_chunks_exact_mut(block).for_each(|chunk| {
                     let (u, v) = chunk.split_at_mut(half);
@@ -103,23 +109,7 @@ impl NttPlan {
         if self.n <= 1 {
             return;
         }
-        bit_reverse_in_place(buf);
-        for s in 0..self.log_n {
-            let half = 1usize << s;
-            let block = half << 1;
-            let tw = &self.inv_twiddles[s];
-            if self.n >= 4096 && (self.n / block) >= 4 {
-                buf.par_chunks_exact_mut(block).for_each(|chunk| {
-                    let (u, v) = chunk.split_at_mut(half);
-                    butterfly_slice(u, v, tw);
-                });
-            } else {
-                for chunk in buf.chunks_exact_mut(block) {
-                    let (u, v) = chunk.split_at_mut(half);
-                    butterfly_slice(u, v, tw);
-                }
-            }
-        }
+        self.transform(buf, &self.inv_twiddles);
         scale_slice_in_place(buf, self.inv_n);
     }
 }

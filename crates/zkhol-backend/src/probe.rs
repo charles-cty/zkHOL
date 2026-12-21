@@ -62,7 +62,7 @@ impl HardwarePlan {
             .map(|n| n.get())
             .unwrap_or(1);
         let has_avx2 = zkhol_field::simd::has_avx2();
-        let has_avx512 = detect_avx512();
+        let has_avx512 = zkhol_field::simd::has_avx512();
         let (total_ram_mib, available_ram_mib) = detect_system_ram_mib();
         let detected_gpus = probe_nvidia_gpus(policy);
 
@@ -93,7 +93,7 @@ impl HardwarePlan {
 
     pub fn summary(&self) -> String {
         let simd = if self.has_avx512 {
-            "AVX-512 + AVX2"
+            "AVX-512F (16-wide BabyBear)"
         } else if self.has_avx2 {
             "AVX2 (8-wide BabyBear)"
         } else {
@@ -135,17 +135,6 @@ impl HardwarePlan {
             if self.ssd_streaming_enabled { "ON" } else { "OFF" },
             gpu_desc
         )
-    }
-}
-
-fn detect_avx512() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        std::arch::is_x86_feature_detected!("avx512f")
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        false
     }
 }
 

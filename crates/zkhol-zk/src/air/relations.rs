@@ -1,25 +1,25 @@
 //! Row constraints for inductive relations and arithmetic. All lookup gates
 //! are derived here from the same case selectors that choose the recurrence.
 use super::ConstraintFolder;
-use zkhol_field::Ext4 as E;
+use zkhol_field::AirField;
 use zkhol_ir::{
     EMPTY_HYPS_ID, TAG_ABS, TAG_BVAR, TAG_COMB, TAG_CONST, TAG_FVAR, compute_cols as c,
     hyp_cols as h, sort_cols as k, subst_cols as s,
 };
 
-fn one_hot(f: &mut ConstraintFolder, selectors: &[E], active: E) {
+fn one_hot<E: AirField>(f: &mut ConstraintFolder<E>, selectors: &[E], active: E) {
     for &flag in selectors {
         f.assert_bool(flag);
     }
-    f.assert_zero_everywhere(selectors.iter().sum::<E>() - active);
+    f.assert_zero_everywhere(selectors.iter().copied().sum::<E>() - active);
 }
 
-fn from_bytes(b0: E, b1: E, b2: E, b3: E) -> E {
+fn from_bytes<E: AirField>(b0: E, b1: E, b2: E, b3: E) -> E {
     b0 + E::from_u32(256) * b1 + E::from_u32(65536) * b2 + E::from_u32(1 << 24) * b3
 }
 
-pub(super) fn hypothesis(r: &[E], next: &[E], f: &mut ConstraintFolder) {
-    let one = E::ONE;
+pub(super) fn hypothesis<E: AirField>(r: &[E], next: &[E], f: &mut ConstraintFolder<E>) {
+    let one = E::from_u32(1);
     let empty = E::from_u32(EMPTY_HYPS_ID);
     // Node rows are the numbered prefix Empty, Cons(2), Cons(3), ... .
     let node = r[h::IS_EMPTY] + r[h::IS_CONS];
@@ -67,7 +67,7 @@ pub(super) fn hypothesis(r: &[E], next: &[E], f: &mut ConstraintFolder) {
     f.assert_zero_everywhere(rec * (b - ha - gap));
 }
 
-pub(super) fn sort(r: &[E], f: &mut ConstraintFolder) {
+pub(super) fn sort<E: AirField>(r: &[E], f: &mut ConstraintFolder<E>) {
     let kinds = &r[k::K_TOP..=k::K_CONJ];
     one_hot(f, kinds, r[k::ACTIVE]);
     let tag = kinds
@@ -76,13 +76,13 @@ pub(super) fn sort(r: &[E], f: &mut ConstraintFolder) {
         .map(|(i, &flag)| E::from_u32(i as u32 + 1) * flag)
         .sum::<E>();
     f.assert_zero_everywhere(r[k::KIND_TAG] - tag);
-    f.assert_zero_everywhere(r[k::K_TOP] * (r[k::SORT_ID] - E::ONE));
+    f.assert_zero_everywhere(r[k::K_TOP] * (r[k::SORT_ID] - E::from_u32(1)));
     f.assert_zero_everywhere(r[k::K_TOP] * r[k::ARG0]);
     f.assert_zero_everywhere((r[k::ACTIVE] - r[k::K_ARITY]) * r[k::ARG1]);
 }
 
-pub(super) fn substitution(r: &[E], f: &mut ConstraintFolder) {
-    let one = E::ONE;
+pub(super) fn substitution<E: AirField>(r: &[E], f: &mut ConstraintFolder<E>) {
+    let one = E::from_u32(1);
     let active = r[s::ACTIVE];
     let (leaf, comb, abs) = (r[s::S_LEAF], r[s::S_COMB], r[s::S_ABS]);
     let (open, close, term, ty) = (r[s::K_OPEN], r[s::K_CLOSE], r[s::K_TSUB], r[s::K_TINST]);
@@ -147,8 +147,8 @@ pub(super) fn substitution(r: &[E], f: &mut ConstraintFolder) {
     );
 }
 
-pub(super) fn compute(r: &[E], f: &mut ConstraintFolder) {
-    let one = E::ONE;
+pub(super) fn compute<E: AirField>(r: &[E], f: &mut ConstraintFolder<E>) {
+    let one = E::from_u32(1);
     let (x, y, out, a, b) = (r[c::ARG0], r[c::ARG1], r[c::OUT], r[c::AUX0], r[c::AUX1]);
     let (add, sub, mul) = (r[c::IS_ADD], r[c::IS_SUB], r[c::IS_MUL]);
     let (divmod, nz, modulo) = (r[c::IS_DIVMOD], r[c::IS_DIV_NZ], r[c::IS_MOD]);
