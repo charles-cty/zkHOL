@@ -5,7 +5,7 @@ use std::ops::{Add, Mul};
 use std::sync::OnceLock;
 
 mod batch;
-pub use batch::{compress_pairs, hash_ext4_rows, hash_matrix_rows};
+pub use batch::{compress_pairs, hash_matrix_into, hash_ext4_into, hash_ext4_rows, hash_matrix_rows};
 
 /// Poseidon2 width t = 16 (rate = 8, capacity = 8).
 pub const WIDTH: usize = 16;

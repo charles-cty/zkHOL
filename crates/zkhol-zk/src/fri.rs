@@ -82,8 +82,10 @@ pub fn fri_prove(
     let mut cur_shift = shift;
 
     for _ in 0..num_rounds {
-        let leaves = zkhol_field::poseidon2::hash_ext4_rows(&cur);
-        let tree = MerkleTree::build(&leaves, backend);
+        let tree = MerkleTree {
+            num_leaves: cur.len(),
+            nodes: backend.commit_ext4(&cur),
+        };
         let root = tree.root();
         transcript.absorb_digest(&root);
         let gamma = transcript.challenge_ext4();
@@ -96,22 +98,15 @@ pub fn fri_prove(
         let log_m = m.trailing_zeros() as usize;
         let omega = BabyBear::two_adic_generator(log_m);
 
-        // Precompute inverse coset points (shift * omega^i)^{-1} via batch inverse
-        let mut xs = Vec::with_capacity(half);
-        let mut w = cur_shift;
-        for _ in 0..half {
-            xs.push(w);
-            w *= omega;
-        }
-        let inv_xs = BabyBear::batch_inverse(&xs);
-
+        // Consecutive inverse points form a geometric progression.
+        let mut inv_x = cur_shift.inv() * inv_two;
+        let step = omega.inv();
         let mut next = Vec::with_capacity(half);
-        for i in 0..half {
-            let f_pos = cur[i];
-            let f_neg = cur[i + half];
-            let even = (f_pos + f_neg).mul_base(inv_two);
-            let odd = (f_pos - f_neg).mul_base(inv_two * inv_xs[i]);
+        for (&pos, &neg) in cur[..half].iter().zip(&cur[half..]) {
+            let even = (pos + neg).mul_base(inv_two);
+            let odd = (pos - neg).mul_base(inv_x);
             next.push(even + gamma * odd);
+            inv_x *= step;
         }
 
         layers.push(cur);

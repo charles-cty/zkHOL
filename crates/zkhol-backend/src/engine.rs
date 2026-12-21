@@ -28,6 +28,14 @@ pub trait ComputeBackend: Send + Sync {
     /// Returns flat array of length `2 * num_leaves` where index 1 is the root.
     fn build_merkle_tree(&self, leaves: &[Digest]) -> Vec<Digest>;
 
+    fn commit_matrix(&self, cols: &[Vec<BabyBear>]) -> Vec<Digest> {
+        self.build_merkle_tree(&self.hash_matrix_rows(cols))
+    }
+
+    fn commit_ext4(&self, rows: &[Ext4]) -> Vec<Digest> {
+        self.build_merkle_tree(&poseidon2::hash_ext4_rows(rows))
+    }
+
     /// Batch inverse over F_{p^4} (parallelized across chunks using Montgomery's trick).
     fn batch_inverse_ext4(&self, vals: &[Ext4]) -> Vec<Ext4>;
 }
@@ -104,17 +112,15 @@ impl ComputeBackend for CpuSimdBackend {
     fn build_merkle_tree(&self, leaves: &[Digest]) -> Vec<Digest> {
         let n = leaves.len();
         assert!(n.is_power_of_two() && n >= 1);
-        let mut nodes = vec![zkhol_field::ZERO_DIGEST; 2 * n];
-        nodes[n..2 * n].copy_from_slice(leaves);
+        build_tree(n, |dst| dst.copy_from_slice(leaves))
+    }
 
-        let mut layer_size = n >> 1;
-        while layer_size > 0 {
-            let child_start = layer_size << 1;
-            let (prefix, children) = nodes.split_at_mut(child_start);
-            poseidon2::compress_pairs(&children[..child_start], &mut prefix[layer_size..]);
-            layer_size >>= 1;
-        }
-        nodes
+    fn commit_matrix(&self, cols: &[Vec<BabyBear>]) -> Vec<Digest> {
+        build_tree(cols[0].len(), |dst| poseidon2::hash_matrix_into(cols, dst))
+    }
+
+    fn commit_ext4(&self, rows: &[Ext4]) -> Vec<Digest> {
+        build_tree(rows.len(), |dst| poseidon2::hash_ext4_into(rows, dst))
     }
 
     fn batch_inverse_ext4(&self, vals: &[Ext4]) -> Vec<Ext4> {
@@ -123,7 +129,7 @@ impl ComputeBackend for CpuSimdBackend {
         }
         let chunk_size = 512;
         vals.par_chunks(chunk_size)
-            .flat_map(Ext4::batch_inverse)
+            .flat_map_iter(Ext4::batch_inverse)
             .collect()
     }
 }
@@ -177,4 +183,19 @@ impl HeterogeneousRuntime {
             ssd,
         })
     }
+}
+
+fn build_tree(n: usize, fill: impl FnOnce(&mut [Digest])) -> Vec<Digest> {
+    assert!(n.is_power_of_two());
+    let mut nodes = vec![zkhol_field::ZERO_DIGEST; 2 * n];
+    fill(&mut nodes[n..]);
+
+    let mut layer_size = n >> 1;
+    while layer_size > 0 {
+        let child_start = layer_size << 1;
+        let (prefix, children) = nodes.split_at_mut(child_start);
+        poseidon2::compress_pairs(&children[..child_start], &mut prefix[layer_size..]);
+        layer_size >>= 1;
+    }
+    nodes
 }

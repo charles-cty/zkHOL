@@ -1,4 +1,6 @@
 mod early;
+mod ood;
+pub use ood::evaluate_columns;
 
 use crate::babybear::{BabyBear, MONTY_R};
 use crate::ext4::Ext4;
@@ -80,16 +82,27 @@ impl NttPlan {
         if self.n <= 1 {
             return;
         }
-        self.transform(buf, &self.fwd_twiddles);
+        self.transform(buf, &self.fwd_twiddles, true);
     }
 
-    fn transform(&self, buf: &mut [BabyBear], twiddles: &[Vec<u32>]) {
+    /// Column batches already distribute work across the thread pool.
+    pub fn forward_column(&self, buf: &mut [BabyBear]) {
+        assert_eq!(self.n, buf.len());
+        self.transform(buf, &self.fwd_twiddles, false);
+    }
+    pub fn inverse_column(&self, buf: &mut [BabyBear]) {
+        assert_eq!(self.n, buf.len());
+        self.transform(buf, &self.inv_twiddles, false);
+        scale_slice_in_place(buf, self.inv_n);
+    }
+
+    fn transform(&self, buf: &mut [BabyBear], twiddles: &[Vec<u32>], parallel: bool) {
         bit_reverse_in_place(buf);
         let skip = early::fused_stages(buf, twiddles);
         for (s, tw) in twiddles.iter().enumerate().skip(skip) {
             let half = 1usize << s;
             let block = half << 1;
-            if self.n >= 4096 && (self.n / block) >= 4 {
+            if parallel && self.n >= 4096 && (self.n / block) >= 4 {
                 buf.par_chunks_exact_mut(block).for_each(|chunk| {
                     let (u, v) = chunk.split_at_mut(half);
                     butterfly_slice(u, v, tw);
@@ -109,7 +122,7 @@ impl NttPlan {
         if self.n <= 1 {
             return;
         }
-        self.transform(buf, &self.inv_twiddles);
+        self.transform(buf, &self.inv_twiddles, true);
         scale_slice_in_place(buf, self.inv_n);
     }
 }
