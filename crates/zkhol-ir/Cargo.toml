@@ -1,0 +1,15 @@
+[package]
+name = "zkhol-ir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Typed Relational SSA Proof IR lowering, Lookup Bus planner, and DAG segment partitioner for zkHOL"
+
+[dependencies]
+hashbrown.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+zkhol-compute.workspace = true
+zkhol-field.workspace = true
+zkhol-hol.workspace = true
+zkhol-store.workspace = true
