@@ -1,0 +1,11 @@
+[package]
+name = "zkhol-field"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "BabyBear small finite field, F_{p^4} extension, AVX2 SIMD kernels, NTT, and Poseidon2 for zkHOL"
+
+[dependencies]
+blake3.workspace = true
+rayon.workspace = true
+serde.workspace = true
