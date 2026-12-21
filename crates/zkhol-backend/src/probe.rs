@@ -63,7 +63,9 @@ impl HardwarePlan {
             .unwrap_or(1);
         let has_avx2 = zkhol_field::simd::has_avx2();
         let has_avx512 = zkhol_field::simd::has_avx512();
-        let (total_ram_mib, available_ram_mib) = detect_system_ram_mib();
+        let os = zkhol_store::MemorySnapshot::read();
+        let total_ram_mib = os.total >> 20;
+        let available_ram_mib = os.headroom() >> 20;
         let detected_gpus = probe_nvidia_gpus(policy);
 
         // Even if a GPU were eligible, local binary runs CPU backend unless CUDA feature is linked
@@ -75,8 +77,7 @@ impl HardwarePlan {
             ComputeTier::Tier1CpuSimd
         };
 
-        // Adaptive default RAM budget: 25% of available RAM clamped to [64 MiB, 4096 MiB]
-        let recommended_ram_budget_mib = (available_ram_mib / 4).clamp(64, 4096);
+        let recommended_ram_budget_mib = os.safe_headroom().saturating_add(os.rss) >> 20;
 
         Self {
             cpu_logical_cores,
@@ -125,43 +126,21 @@ impl HardwarePlan {
                 .join("; ")
         };
         format!(
-            "Compute Tier: {:?} | CPU: {} threads ({}) | RAM: {} / {} MiB (budget {} MiB) | SSD Streaming: {} | GPU: {}",
+            "Compute Tier: {:?} | CPU: {} threads ({}) | RAM: {} / {} MiB (recommended {} MiB) | SSD Streaming: {} | GPU: {}",
             self.selected_compute_tier,
             self.cpu_logical_cores,
             simd,
             self.available_ram_mib,
             self.total_ram_mib,
             self.recommended_ram_budget_mib,
-            if self.ssd_streaming_enabled { "ON" } else { "OFF" },
+            if self.ssd_streaming_enabled {
+                "ON"
+            } else {
+                "OFF"
+            },
             gpu_desc
         )
     }
-}
-
-fn detect_system_ram_mib() -> (u64, u64) {
-    if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
-        let mut total_kib = 0u64;
-        let mut avail_kib = 0u64;
-        for line in text.lines() {
-            if let Some(rest) = line.strip_prefix("MemTotal:") {
-                total_kib = rest
-                    .split_whitespace()
-                    .next()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0);
-            } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
-                avail_kib = rest
-                    .split_whitespace()
-                    .next()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0);
-            }
-        }
-        if total_kib > 0 {
-            return (total_kib / 1024, (avail_kib.max(total_kib / 4)) / 1024);
-        }
-    }
-    (4096, 2048)
 }
 
 /// Evaluate a GPU against the eligibility policy (pure function, easy to unit-test).

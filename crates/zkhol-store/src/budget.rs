@@ -1,23 +1,46 @@
+use crate::MemorySnapshot;
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Current RAM/VRAM utilization tier reported by the adaptive memory governor.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MemoryPressure {
-    /// Below soft watermark: keep hot SoA tables in RAM.
     Normal,
-    /// Between soft watermark (75%) and hard limit: spill cold tables/segments to SSD.
+    LimitCache,
     SoftSpill,
-    /// At or above hard limit: aggressive streaming & tile eviction required.
     HardSpill,
+    Critical,
+}
+
+#[derive(thiserror::Error, Debug)]
+#[error("insufficient memory for {phase}: need {required} bytes, available {available} bytes")]
+pub struct BudgetError {
+    pub phase: String,
+    pub required: u64,
+    pub available: u64,
+}
+
+/// A phase owns the reservation until its last buffer is released.
+#[derive(Debug)]
+pub struct Reservation {
+    budget: Arc<MemoryBudget>,
+    bytes: u64,
+}
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.budget.reserved.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
 }
 
 /// Adaptive memory/VRAM controller governing Tier-0 (VRAM), Tier-1 (CPU RAM), and Tier-2 (SSD Streaming).
 #[derive(Debug)]
 pub struct MemoryBudget {
     max_ram_bytes: u64,
-    soft_ram_bytes: u64,
+    process_target: bool,
+    reserved: AtomicU64,
+    peak_committed: AtomicU64,
+    gate: Mutex<()>,
     max_vram_bytes: u64,
     live_ram_bytes: AtomicU64,
     peak_ram_bytes: AtomicU64,
@@ -38,16 +61,28 @@ pub struct MemoryStats {
     pub total_ssd_writes: u64,
     pub total_ssd_reads: u64,
     pub pressure: MemoryPressure,
+    pub reserved_bytes: u64,
+    pub peak_committed_bytes: u64,
+    pub peak_rss_bytes: u64,
 }
 
 impl MemoryBudget {
     /// Create a new memory budget. `max_vram_bytes` should be 0 when no eligible GPU is used.
     pub fn new(max_ram_bytes: u64, max_vram_bytes: u64) -> Arc<Self> {
-        let clamped = max_ram_bytes.max(4 * 1024 * 1024); // minimum 4 MiB working floor
-        let soft = (clamped * 3) / 4;
+        Self::create(max_ram_bytes, max_vram_bytes, false)
+    }
+
+    pub fn process_target(max_ram_bytes: u64) -> Arc<Self> {
+        Self::create(max_ram_bytes, 0, true)
+    }
+
+    fn create(max_ram_bytes: u64, max_vram_bytes: u64, process_target: bool) -> Arc<Self> {
         Arc::new(Self {
-            max_ram_bytes: clamped,
-            soft_ram_bytes: soft,
+            max_ram_bytes,
+            process_target,
+            reserved: AtomicU64::default(),
+            peak_committed: AtomicU64::default(),
+            gate: Mutex::new(()),
             max_vram_bytes,
             live_ram_bytes: AtomicU64::new(0),
             peak_ram_bytes: AtomicU64::new(0),
@@ -79,12 +114,57 @@ impl MemoryBudget {
         self.peak_ram_bytes.load(Ordering::Relaxed)
     }
 
-    pub fn pressure(&self) -> MemoryPressure {
+    fn remaining(&self, os: MemorySnapshot) -> u64 {
         let live = self.live_ram_bytes();
-        if live >= self.max_ram_bytes {
+        let rss = if self.process_target { os.rss } else { 0 };
+        // RSS includes resident tables. A reservation may still be entirely
+        // pending, so charge it in full until the owning phase completes.
+        self.max_ram_bytes
+            .saturating_sub(live.max(rss))
+            .min(os.safe_headroom())
+            .saturating_sub(self.reserved.load(Ordering::Acquire))
+    }
+
+    pub fn available(&self) -> u64 {
+        self.remaining(MemorySnapshot::read())
+    }
+
+    pub fn try_reserve(
+        self: &Arc<Self>,
+        bytes: u64,
+        phase: &str,
+    ) -> Result<Reservation, BudgetError> {
+        let _guard = self.gate.lock();
+        let available = self.available();
+        if bytes > available {
+            return Err(BudgetError {
+                phase: phase.to_owned(),
+                required: bytes,
+                available,
+            });
+        }
+        let used = self.reserved.fetch_add(bytes, Ordering::AcqRel) + bytes;
+        self.peak_committed.fetch_max(
+            used.saturating_add(self.live_ram_bytes()),
+            Ordering::Relaxed,
+        );
+        Ok(Reservation {
+            budget: self.clone(),
+            bytes,
+        })
+    }
+
+    pub fn pressure(&self) -> MemoryPressure {
+        let free = self.available() as u128 * 100;
+        let budget = self.max_ram_bytes as u128;
+        if free <= budget * 5 {
+            MemoryPressure::Critical
+        } else if free <= budget * 15 {
             MemoryPressure::HardSpill
-        } else if live >= self.soft_ram_bytes {
+        } else if free <= budget * 25 {
             MemoryPressure::SoftSpill
+        } else if free <= budget * 40 {
+            MemoryPressure::LimitCache
         } else {
             MemoryPressure::Normal
         }
@@ -92,6 +172,10 @@ impl MemoryBudget {
 
     pub fn record_ram_alloc(&self, bytes: u64) {
         let new_live = self.live_ram_bytes.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        self.peak_committed.fetch_max(
+            new_live.saturating_add(self.reserved.load(Ordering::Acquire)),
+            Ordering::Relaxed,
+        );
         let mut cur_peak = self.peak_ram_bytes.load(Ordering::Relaxed);
         while new_live > cur_peak {
             match self.peak_ram_bytes.compare_exchange_weak(
@@ -131,22 +215,6 @@ impl MemoryBudget {
             .ok();
     }
 
-    /// Compute the maximum power-of-two segment row count that fits safely inside the active
-    /// RAM budget considering `num_cols` base columns, `blowup` LDE factor, and ~3x working headroom
-    /// (trace + LDE + Merkle + quotient + LogUp aux).
-    pub fn recommended_segment_rows(&self, num_cols: usize, blowup: usize) -> usize {
-        let cols = num_cols.max(1) as u64;
-        let blow = blowup.max(2) as u64;
-        // Per row cost in bytes: 4 bytes * cols * (1 trace + blow LDE + 2 working)
-        let bytes_per_row = 4 * cols * (blow + 3);
-        // Reserve half of max_ram for active prover segment, leaving headroom for DAG & OS
-        let usable = (self.max_ram_bytes / 2).max(1024 * 1024);
-        let raw_rows = (usable / bytes_per_row).clamp(64, 1 << 20);
-        // Floor to power of two
-        let pow2 = (1usize << (63 - raw_rows.leading_zeros())).clamp(64, 1 << 20);
-        pow2
-    }
-
     pub fn stats(&self) -> MemoryStats {
         MemoryStats {
             max_ram_bytes: self.max_ram_bytes,
@@ -158,6 +226,29 @@ impl MemoryBudget {
             total_ssd_writes: self.total_ssd_writes.load(Ordering::Relaxed),
             total_ssd_reads: self.total_ssd_reads.load(Ordering::Relaxed),
             pressure: self.pressure(),
+            peak_rss_bytes: MemorySnapshot::read().peak_rss,
+            reserved_bytes: self.reserved.load(Ordering::Acquire),
+            peak_committed_bytes: self.peak_committed.load(Ordering::Relaxed),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reservations_share_the_cap_and_release_on_drop() {
+        let budget = MemoryBudget::new(1000, 0);
+        budget.record_ram_alloc(100);
+        let held = budget.try_reserve(800, "first").unwrap();
+        assert_eq!(budget.pressure(), MemoryPressure::HardSpill);
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| assert_eq!(budget.try_reserve(101, "other").unwrap_err().available, 100));
+        });
+        drop(held);
+        assert_eq!(budget.available(), 900);
+        assert!(budget.try_reserve(u64::MAX, "overflow").is_err());
+        assert!(MemoryBudget::new(0, 0).try_reserve(1, "zero").is_err());
     }
 }

@@ -1,9 +1,7 @@
 use crate::probe::{ComputeTier, GpuEligibilityPolicy, HardwarePlan};
 use rayon::prelude::*;
 use std::sync::Arc;
-use zkhol_field::{
-    BabyBear, Digest, Ext4, NttPlan, coset_lde_fast, poseidon2, simd,
-};
+use zkhol_field::{BabyBear, Digest, Ext4, NttPlan, coset_lde_fast, poseidon2, simd};
 use zkhol_store::{MemoryBudget, SsdError, SsdStreamStore};
 
 /// Unified compute backend interface supporting Tier-0 (CUDA GPU) and Tier-1 (CPU + AVX2 SIMD).
@@ -144,8 +142,14 @@ impl HeterogeneousRuntime {
     pub fn auto(ram_budget_mib: Option<u64>) -> Result<Self, SsdError> {
         let policy = GpuEligibilityPolicy::default();
         let plan = HardwarePlan::detect(&policy);
-        let budget_mib = ram_budget_mib.unwrap_or(plan.recommended_ram_budget_mib);
-        let budget = MemoryBudget::new(budget_mib * 1024 * 1024, 0);
+        let requested = ram_budget_mib.unwrap_or(plan.recommended_ram_budget_mib);
+        let bytes = requested.checked_mul(1 << 20).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "RAM budget overflows byte count",
+            )
+        })?;
+        let budget = MemoryBudget::process_target(bytes.min(plan.recommended_ram_budget_mib << 20));
         let ssd = Arc::new(SsdStreamStore::new_temp(budget.clone())?);
         let backend: Arc<dyn ComputeBackend> = Arc::new(CpuSimdBackend::new());
         Ok(Self {

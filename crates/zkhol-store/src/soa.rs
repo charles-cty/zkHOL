@@ -307,8 +307,8 @@ impl SoaTable {
     /// Spill only if the adaptive MemoryBudget reports SoftSpill or HardSpill pressure.
     pub fn spill_if_under_pressure(&mut self, ssd: &SsdStreamStore) -> Result<bool, SsdError> {
         match self.budget.pressure() {
-            MemoryPressure::Normal => Ok(false),
-            MemoryPressure::SoftSpill | MemoryPressure::HardSpill => {
+            MemoryPressure::Normal | MemoryPressure::LimitCache => Ok(false),
+            MemoryPressure::SoftSpill | MemoryPressure::HardSpill | MemoryPressure::Critical => {
                 self.spill_to_ssd(ssd)?;
                 Ok(true)
             }

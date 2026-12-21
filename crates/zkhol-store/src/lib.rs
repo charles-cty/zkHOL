@@ -1,5 +1,9 @@
 #[cfg(feature = "storage")]
 pub mod budget;
+#[cfg(feature = "storage")]
+mod memory;
+#[cfg(feature = "storage")]
+pub use memory::MemorySnapshot;
 pub mod dag;
 #[cfg(feature = "storage")]
 pub mod soa;
@@ -7,7 +11,7 @@ pub mod soa;
 pub mod ssd;
 
 #[cfg(feature = "storage")]
-pub use budget::{MemoryBudget, MemoryPressure, MemoryStats};
+pub use budget::{BudgetError, MemoryBudget, MemoryPressure, MemoryStats, Reservation};
 pub use dag::{DagStats, HashConsDag, NodeId};
 #[cfg(feature = "storage")]
 pub use soa::{AlignedColumn, ColumnResidency, SoaTable};
