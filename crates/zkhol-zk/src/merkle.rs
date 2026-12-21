@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "prover")]
 use zkhol_backend::ComputeBackend;
 use zkhol_field::{Digest, poseidon2_compress};
 
@@ -15,6 +16,7 @@ pub struct MerkleTree {
 }
 
 impl MerkleTree {
+    #[cfg(feature = "prover")]
     pub fn build(leaves: &[Digest], backend: &dyn ComputeBackend) -> Self {
         let num_leaves = leaves.len();
         assert!(num_leaves.is_power_of_two() && num_leaves >= 1);

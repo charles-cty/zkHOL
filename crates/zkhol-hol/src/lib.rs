@@ -1,4 +1,5 @@
 pub mod error;
+#[cfg(feature = "frontend")]
 pub mod frontend;
 pub mod hyps;
 pub mod kernel;
@@ -8,6 +9,7 @@ pub mod terms;
 pub mod types;
 
 pub use error::HolError;
+#[cfg(feature = "frontend")]
 pub use frontend::{ScriptResult, execute_holp_script, import_holtrace};
 pub use hyps::{HypOpKind, HypOpWitness, HypSetDag, HypSetId, HypSetKey};
 pub use kernel::{HolKernel, ProofStep, RuleTag, ThmId};
@@ -18,7 +20,7 @@ pub use types::{
     TCON_BOOL, TCON_FUN, TCON_IND, TCON_LIST, TCON_NUM, TCON_PAIR, TypeDag, TypeId, TypeKey,
 };
 
-#[cfg(test)]
+#[cfg(all(test, feature = "frontend"))]
 mod tests {
     use super::*;
     use hashbrown::HashMap;

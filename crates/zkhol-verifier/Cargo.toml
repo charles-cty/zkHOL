@@ -1,0 +1,19 @@
+[package]
+name = "zkhol-verifier"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Standalone policy verifier for transparent zkHOL artifacts"
+
+[[bin]]
+name = "zkhol-verify"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+bincode.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+zkhol-ir = { path = "../zkhol-ir", default-features = false }
+zkhol-field.workspace = true
+zkhol-zk = { path = "../zkhol-zk", default-features = false }

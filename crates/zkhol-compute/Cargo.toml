@@ -5,10 +5,14 @@ edition.workspace = true
 license.workspace = true
 description = "Verified CV computation coprocessor for zkHOL (inspired by Fast, Verified Computation for HOL ITPs)"
 
+[features]
+default = ["evaluator"]
+evaluator = ["dep:zkhol-hol"]
+
 [dependencies]
 hashbrown.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 zkhol-field.workspace = true
-zkhol-hol.workspace = true
-zkhol-store.workspace = true
+zkhol-hol = { path = "../zkhol-hol", optional = true, default-features = false }
+zkhol-store = { path = "../zkhol-store", default-features = false }

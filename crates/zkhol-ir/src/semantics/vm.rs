@@ -4,6 +4,7 @@
 use super::{B, Check, Emit, F, Flow::*, K, exec as e, nat as n, public::Call};
 use crate::compute_cols as c;
 use std::rc::Rc;
+#[cfg(feature = "lowering")]
 use zkhol_compute::ComputeTrace;
 use zkhol_compute::{CvExpr as X, CvOp as Op};
 use zkhol_field::AirField;
@@ -216,6 +217,7 @@ pub(super) fn compile(call: &Call) -> Option<Vec<Gate>> {
     Some(gates)
 }
 
+#[cfg(feature = "lowering")]
 pub(super) fn fill(call: &Call, trace: &ComputeTrace) -> Vec<Gate> {
     let mut gates = compile(call).unwrap_or_default();
     for i in 0..gates.len() {
@@ -255,6 +257,7 @@ fn equations<E: AirField>(r: &[E], mut push: impl FnMut(E, [E; 4])) {
         );
     }
 }
+#[cfg(feature = "lowering")]
 pub(super) fn naturals(r: &[F]) -> Vec<[F; n::WIDTH]> {
     let mut rows = Vec::new();
     // Use scalar extension arithmetic to share the exact lookup expressions.

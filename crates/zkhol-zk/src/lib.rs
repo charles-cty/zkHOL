@@ -1,5 +1,6 @@
 pub mod air;
 pub mod fri;
+#[cfg(feature = "prover")]
 pub mod logup;
 pub mod merkle;
 pub mod recursion;
@@ -8,12 +9,13 @@ pub mod stark;
 pub use fri::{FriConfig, FriProof};
 pub use merkle::{MerkleProof, MerkleTree};
 pub use recursion::{
-    AggregationTree, SegmentProof, ZkHolProof, prove_zkhol_program, verify_zkhol_proof,
-    verify_zkhol_proof_against,
+    AggregationTree, SegmentProof, ZkHolProof, verify_zkhol_proof, verify_zkhol_proof_against,
 };
-pub use stark::{ChipStarkProof, StarkError, prove_chip_stark, verify_chip_stark};
+pub use stark::{ChipStarkProof, StarkError, verify_chip_stark};
+#[cfg(feature = "prover")]
+pub use {recursion::prove_zkhol_program, stark::prove_chip_stark};
 
-#[cfg(test)]
+#[cfg(all(test, feature = "prover"))]
 mod tests {
     use super::*;
     use zkhol_backend::HeterogeneousRuntime;

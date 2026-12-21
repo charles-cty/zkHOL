@@ -1,14 +1,20 @@
+#[cfg(feature = "storage")]
 pub mod budget;
 pub mod dag;
+#[cfg(feature = "storage")]
 pub mod soa;
+#[cfg(feature = "storage")]
 pub mod ssd;
 
+#[cfg(feature = "storage")]
 pub use budget::{MemoryBudget, MemoryPressure, MemoryStats};
 pub use dag::{DagStats, HashConsDag, NodeId};
+#[cfg(feature = "storage")]
 pub use soa::{AlignedColumn, ColumnResidency, SoaTable};
+#[cfg(feature = "storage")]
 pub use ssd::{DiskHandle, SsdError, SsdStreamStore};
 
-#[cfg(test)]
+#[cfg(all(test, feature = "storage"))]
 mod tests {
     use super::*;
     use zkhol_field::BabyBear;

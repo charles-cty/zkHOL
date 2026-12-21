@@ -1,17 +1,25 @@
+#[cfg(feature = "prover")]
 mod coset;
 
 use crate::air::{ConstraintFolder, NUM_QUOTIENT_CHUNKS, eval_chip_full_air};
+#[cfg(feature = "prover")]
 use crate::fri::fri_prove;
 use crate::fri::{FriConfig, FriProof, fri_verify};
+#[cfg(feature = "prover")]
 use crate::logup::ChipAuxTrace;
 use crate::merkle::{MerkleProof, MerkleTree};
+#[cfg(feature = "prover")]
 use coset::{Challenges, Coset, Deep};
+#[cfg(feature = "prover")]
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+#[cfg(feature = "prover")]
 use zkhol_backend::ComputeBackend;
 use zkhol_field::{BabyBear, Digest, Ext4, GENERATOR, Transcript, poseidon2_hash};
+#[cfg(feature = "prover")]
 use zkhol_field::{NttPlan, eval_poly_ext4};
+#[cfg(feature = "prover")]
 use zkhol_ir::AstDigestLookup;
 use zkhol_ir::ChipKind;
 
@@ -65,12 +73,14 @@ pub struct ChipStarkProof {
     pub fri: FriProof,
 }
 
+#[cfg(feature = "prover")]
 fn evals_to_coeffs(evals: &[BabyBear], plan_n: &NttPlan) -> Vec<BabyBear> {
     let mut coeffs = evals.to_vec();
     plan_n.inverse(&mut coeffs);
     coeffs
 }
 
+#[cfg(feature = "prover")]
 fn coeffs_to_coset_lde(coeffs: &[BabyBear], shift: BabyBear, plan_lde: &NttPlan) -> Vec<BabyBear> {
     let mut buf = vec![BabyBear::ZERO; plan_lde.n];
     let mut pow_s = BabyBear::ONE;
@@ -85,6 +95,7 @@ fn coeffs_to_coset_lde(coeffs: &[BabyBear], shift: BabyBear, plan_lde: &NttPlan)
 /// Prove one chip's main SoA columns + in-row algebraically bound AST digests & LogUp slots
 /// under global Fiat-Shamir challenges `(zeta, alpha, beta)`.
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "prover")]
 pub fn prove_chip_stark(
     chip: ChipKind,
     raw_main_cols: &[Vec<BabyBear>],

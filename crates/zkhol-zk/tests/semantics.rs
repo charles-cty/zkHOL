@@ -1,3 +1,4 @@
+#![cfg(feature = "prover")]
 use zkhol_backend::HeterogeneousRuntime;
 use zkhol_compute::{CvExpr::*, CvProgram, eval_and_bridge_to_hol};
 use zkhol_field::BabyBear as F;

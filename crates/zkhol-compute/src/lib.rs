@@ -1,13 +1,15 @@
 pub mod cv;
+#[cfg(feature = "evaluator")]
 pub mod eval;
 
 pub use cv::{CvArena, CvExpr, CvFn, CvId, CvOp, CvProgram, CvVal};
+#[cfg(feature = "evaluator")]
 pub use eval::{
     ComputeError, ComputeStepRow, ComputeTrace, CvEvaluator, encode_num_term,
     eval_and_bridge_to_hol,
 };
 
-#[cfg(test)]
+#[cfg(all(test, feature = "evaluator"))]
 mod tests {
     use super::*;
     use zkhol_hol::HolKernel;

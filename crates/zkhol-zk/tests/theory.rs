@@ -1,3 +1,4 @@
+#![cfg(feature = "prover")]
 use zkhol_backend::HeterogeneousRuntime;
 use zkhol_hol::{HolKernel, execute_holp_script};
 use zkhol_ir::{ChipKind, PublicStatement, RelationalIrProgram, proof_cols};

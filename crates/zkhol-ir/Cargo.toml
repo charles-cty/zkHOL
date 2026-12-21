@@ -5,11 +5,18 @@ edition.workspace = true
 license.workspace = true
 description = "Typed Relational SSA Proof IR lowering, Lookup Bus planner, and DAG segment partitioner for zkHOL"
 
+[features]
+default = ["lowering"]
+lowering = ["dep:zkhol-store", "zkhol-compute/evaluator"]
+
+[dev-dependencies]
+zkhol-hol.workspace = true
+
 [dependencies]
 hashbrown.workspace = true
 serde.workspace = true
 thiserror.workspace = true
-zkhol-compute.workspace = true
+zkhol-compute = { path = "../zkhol-compute", default-features = false }
 zkhol-field.workspace = true
-zkhol-hol.workspace = true
-zkhol-store.workspace = true
+zkhol-hol = { path = "../zkhol-hol", default-features = false }
+zkhol-store = { workspace = true, optional = true }

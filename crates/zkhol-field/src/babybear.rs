@@ -26,9 +26,19 @@ pub const MONTY_NEG_INV: u32 = 0x77ff_ffff;
 pub const MONTY_INV: u32 = 0x8800_0001;
 
 /// Canonical BabyBear field element in [0, P).
-#[derive(Copy, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Copy, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[repr(transparent)]
 pub struct BabyBear(pub u32);
+
+impl<'de> Deserialize<'de> for BabyBear {
+    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+        let raw = u32::deserialize(decoder)?;
+        if raw >= P {
+            return Err(serde::de::Error::custom("noncanonical BabyBear element"));
+        }
+        Ok(Self(raw))
+    }
+}
 
 impl BabyBear {
     pub const ZERO: Self = Self(0);

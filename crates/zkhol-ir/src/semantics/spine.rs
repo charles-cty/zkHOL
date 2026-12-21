@@ -3,9 +3,12 @@
 //! suffix has a fresh sort (outside the declared sort namespace) whose only
 //! introduction rule is the next pair in the declaration.
 use super::PublicSemantics;
+#[cfg(feature = "lowering")]
 use crate::PublicTypeAst;
 use zkhol_hol::TCON_PAIR;
+#[cfg(feature = "lowering")]
 use zkhol_hol::{ClassId, HolKernel, SortId, SortWitnessKind, TypeKey};
+#[cfg(feature = "lowering")]
 use zkhol_store::HashConsDag;
 
 pub(crate) fn symbol(name: &str, arity: usize) -> String {
@@ -60,6 +63,7 @@ impl PublicSemantics {
         heads
     }
 
+    #[cfg(feature = "lowering")]
     pub(crate) fn binary_kernel(
         &self,
         k: &HolKernel,

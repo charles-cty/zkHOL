@@ -6,13 +6,13 @@ use zkhol_backend::{GpuEligibilityPolicy, HardwarePlan, HeterogeneousRuntime};
 use zkhol_compute::{CvProgram, eval_and_bridge_to_hol};
 use zkhol_hol::{HolKernel, execute_holp_script, import_holtrace};
 use zkhol_ir::RelationalIrProgram;
-use zkhol_zk::{FriConfig, ZkHolProof, prove_zkhol_program, verify_zkhol_proof};
+use zkhol_zk::{FriConfig, prove_zkhol_program, verify_zkhol_proof};
 
 #[derive(Parser)]
 #[command(
     name = "zkhol",
     version,
-    about = "zkHOL — Zero-Knowledge Formal Verification zkVM for HOL+ (HOL4 / HOL Light / Isabelle/HOL)"
+    about = "zkHOL — transparent STARK proofs for HOL+"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -35,9 +35,9 @@ enum Command {
     Prove {
         /// Path to input `.holp` or `.trace` file.
         input: PathBuf,
-        /// Output path for serialized binary proof (`.zkhol`).
-        #[arg(short, long, default_value = "proof.zkhol")]
-        output: PathBuf,
+        /// Output path (defaults to proof.zkhol or statement.json).
+        #[arg(short, long)]
+        output: Option<PathBuf>,
         /// Input format override.
         #[arg(long, value_enum, default_value_t = InputFormat::Auto)]
         format: InputFormat,
@@ -50,18 +50,21 @@ enum Command {
         /// Number of FRI queries.
         #[arg(long, default_value_t = 24)]
         queries: usize,
+        /// Abort before reading the source if the protocol cannot protect witnesses.
+        #[arg(long)]
+        require_zk: bool,
+        /// Write a reviewable JSON statement to -o instead of generating a proof.
+        #[arg(long)]
+        statement_only: bool,
         /// Optional verified CV coprocessor computation to attach (e.g. `fib:15`, `fact:10`, `gcd:1071,462`).
         #[arg(long)]
         compute: Option<String>,
     },
 
-    /// Cryptographically verify a serialized `.zkhol` proof artifact.
-    Verify {
-        /// Path to `.zkhol` proof file.
-        proof: PathBuf,
-    },
+    /// Verify with a pinned statement, or explicitly check embedded consistency.
+    Verify(zkhol_verifier::VerifyArgs),
 
-    /// Run an end-to-end showcase (Isabelle/HOL typeclasses + overloading + CV compute coprocessor + recursive STARK).
+    /// Run an end-to-end showcase (Isabelle/HOL typeclasses + overloading + CV compute coprocessor + segmented STARK).
     Demo {
         #[arg(long, default_value_t = 20)]
         fib_n: u32,
@@ -102,8 +105,29 @@ fn main() -> Result<()> {
             ram_budget_mb,
             max_segment_rows,
             queries,
+            require_zk,
+            statement_only,
             compute,
         } => {
+            anyhow::ensure!(
+                !require_zk,
+                "No zero-knowledge backend available; refusing to emit a transparent proof"
+            );
+            anyhow::ensure!(
+                (1..=256).contains(&queries),
+                "queries must be between 1 and 256"
+            );
+            eprintln!(
+                "[zkHOL] Transparent v5: theory, constant instances, CV programs, inputs, results and paths are PUBLIC."
+            );
+            let output = output.unwrap_or_else(|| {
+                PathBuf::from(if statement_only {
+                    "statement.json"
+                } else {
+                    "proof.zkhol"
+                })
+            });
+            anyhow::ensure!(output != input, "input and output paths must differ");
             let src = std::fs::read_to_string(&input)
                 .with_context(|| format!("failed to read {}", input.display()))?;
             let effective_fmt = match format {
@@ -131,6 +155,20 @@ fn main() -> Result<()> {
                 compute_traces.push(trace);
             }
 
+            if statement_only {
+                let statement = zkhol_ir::PublicStatement::from_kernel(
+                    &kernel,
+                    &compute_traces,
+                    &script_res.exported_theorems,
+                );
+                anyhow::ensure!(statement.validate(), "invalid public theory or CV program");
+                std::fs::write(&output, serde_json::to_vec_pretty(&statement)?)?;
+                println!(
+                    "[zkHOL] Review and pin {} independently of proof files",
+                    output.display()
+                );
+                return Ok(());
+            }
             let rt = HeterogeneousRuntime::auto(Some(ram_budget_mb))?;
             println!("[zkHOL] {}", rt.plan.summary());
 
@@ -154,7 +192,7 @@ fn main() -> Result<()> {
             let proof = prove_zkhol_program(&mut ir, fri_cfg, &rt)?;
             let prove_ms = t_prove.elapsed().as_secs_f64() * 1000.0;
 
-            let bytes = bincode::serialize(&proof)?;
+            let bytes = zkhol_verifier::encode(&proof)?;
             std::fs::write(&output, &bytes)
                 .with_context(|| format!("failed to write {}", output.display()))?;
 
@@ -178,30 +216,7 @@ fn main() -> Result<()> {
                 println!("  Exported theorem [{}]: {}", thm.name, thm.pretty);
             }
         }
-        Command::Verify { proof: path } => {
-            let bytes = std::fs::read(&path)
-                .with_context(|| format!("failed to read {}", path.display()))?;
-            let proof: ZkHolProof = bincode::deserialize(&bytes)?;
-            let t0 = Instant::now();
-            verify_zkhol_proof(&proof)?;
-            let ms = t0.elapsed().as_secs_f64() * 1000.0;
-            let ax_labels: Vec<&str> = proof
-                .statement
-                .axioms_used
-                .iter()
-                .map(|a| a.label.as_str())
-                .collect();
-            println!(
-                "[zkHOL] VERIFIED OK in {:.2} ms | {} steps | {} segments | axioms: {:?}",
-                ms,
-                proof.statement.total_proof_steps,
-                proof.tree.num_leaves(),
-                ax_labels
-            );
-            for thm in &proof.statement.exported_theorems {
-                println!("  Theorem [{}]: {}", thm.name, thm.pretty);
-            }
-        }
+        Command::Verify(args) => args.run()?,
         Command::Demo {
             fib_n,
             ram_budget_mb,
@@ -280,8 +295,7 @@ fn run_demo(fib_n: u32, ram_budget_mb: u64) -> Result<()> {
 
     // Verified CV coprocessor evaluation: fib(fib_n)
     let (fib_prog, fib_id) = CvProgram::with_fib();
-    let (fib_thm, fib_trace) =
-        eval_and_bridge_to_hol(&mut kernel, &fib_prog, fib_id, &[fib_n], 1)?;
+    let (fib_thm, fib_trace) = eval_and_bridge_to_hol(&mut kernel, &fib_prog, fib_id, &[fib_n], 1)?;
     println!(
         "[Coprocessor] Verified CV computation: fib({fib_n}) = {} ({} trace steps)",
         fib_trace.output,
@@ -303,7 +317,7 @@ fn run_demo(fib_n: u32, ram_budget_mb: u64) -> Result<()> {
     let proof = prove_zkhol_program(&mut ir, FriConfig::default(), &rt)?;
     let prove_ms = t_p.elapsed().as_secs_f64() * 1000.0;
 
-    let proof_bytes = bincode::serialize(&proof)?;
+    let proof_bytes = zkhol_verifier::encode(&proof)?;
     let t_v = Instant::now();
     verify_zkhol_proof(&proof)?;
     let verify_ms = t_v.elapsed().as_secs_f64() * 1000.0;
@@ -343,8 +357,7 @@ fn run_bench(steps: usize, fib_n: u32, ram_budget_mb: u64, segment_rows: usize) 
     }
 
     let (fib_prog, fib_id) = CvProgram::with_fib();
-    let (fib_thm, fib_trace) =
-        eval_and_bridge_to_hol(&mut kernel, &fib_prog, fib_id, &[fib_n], 1)?;
+    let (fib_thm, fib_trace) = eval_and_bridge_to_hol(&mut kernel, &fib_prog, fib_id, &[fib_n], 1)?;
 
     let exports = vec![
         ("chain_thm".to_string(), cur),
@@ -369,7 +382,7 @@ fn run_bench(steps: usize, fib_n: u32, ram_budget_mb: u64, segment_rows: usize) 
     verify_zkhol_proof(&proof)?;
     let verify_ms = t_verify.elapsed().as_secs_f64() * 1000.0;
 
-    let bytes = bincode::serialize(&proof)?;
+    let bytes = zkhol_verifier::encode(&proof)?;
     let stats = rt.budget.stats();
 
     println!(

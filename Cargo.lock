@@ -711,15 +711,16 @@ name = "zkhol-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "bincode",
  "clap",
  "serde_json",
+ "tempfile",
  "zkhol-backend",
  "zkhol-compute",
  "zkhol-field",
  "zkhol-hol",
  "zkhol-ir",
  "zkhol-store",
+ "zkhol-verifier",
  "zkhol-zk",
 ]
 
@@ -782,6 +783,19 @@ dependencies = [
  "tempfile",
  "thiserror",
  "zkhol-field",
+]
+
+[[package]]
+name = "zkhol-verifier"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bincode",
+ "clap",
+ "serde_json",
+ "zkhol-field",
+ "zkhol-ir",
+ "zkhol-zk",
 ]
 
 [[package]]

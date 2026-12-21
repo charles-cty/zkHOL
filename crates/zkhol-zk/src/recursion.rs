@@ -1,13 +1,18 @@
 use crate::fri::FriConfig;
+#[cfg(feature = "prover")]
 use crate::merkle::MerkleTree;
+#[cfg(feature = "prover")]
 use crate::stark::prove_chip_stark;
 use crate::stark::{ChipStarkProof, StarkError, verify_chip_stark};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "prover")]
 use zkhol_backend::HeterogeneousRuntime;
+#[cfg(feature = "prover")]
 use zkhol_field::GENERATOR;
 use zkhol_field::{
     BabyBear, Digest, Ext4, Transcript, poseidon2_compress, poseidon2_hash, poseidon2_hash_bytes,
 };
+#[cfg(feature = "prover")]
 use zkhol_ir::RelationalIrProgram;
 use zkhol_ir::{ChipKind, PublicStatement};
 
@@ -143,6 +148,7 @@ fn compute_segment_digest(seg_id: usize, chips: &[ChipStarkProof], logup_sum: Ex
 
 /// Prove an entire `RelationalIrProgram` across all segments with adaptive RAM<->SSD spilling,
 /// AST-hash Schwartz-Zippel commitment `H_zeta`, in-row algebraically bound LogUp, and binary aggregation!
+#[cfg(feature = "prover")]
 pub fn prove_zkhol_program(
     ir: &mut RelationalIrProgram,
     fri_cfg: FriConfig,

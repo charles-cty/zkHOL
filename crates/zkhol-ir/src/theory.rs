@@ -8,6 +8,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use zkhol_field::Ext4;
+#[cfg(feature = "lowering")]
 use zkhol_hol::RuleTag;
 use zkhol_hol::{ClassId, ConstId, HolKernel, SortId, TConId, TermId, TermKey, TypeId, TypeKey};
 
@@ -41,6 +42,7 @@ pub struct Theory {
 }
 
 impl Theory {
+    #[cfg(feature = "lowering")]
     pub(crate) fn from_kernel(k: &HolKernel) -> Self {
         Self {
             types: k

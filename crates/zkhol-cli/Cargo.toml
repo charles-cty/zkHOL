@@ -11,7 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
-bincode.workspace = true
+zkhol-verifier = { path = "../zkhol-verifier" }
 clap.workspace = true
 serde_json.workspace = true
 zkhol-backend.workspace = true
@@ -21,3 +21,6 @@ zkhol-hol.workspace = true
 zkhol-ir.workspace = true
 zkhol-store.workspace = true
 zkhol-zk.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

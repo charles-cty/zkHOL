@@ -3,12 +3,17 @@ mod logic;
 mod public;
 pub(crate) mod spine;
 mod vm;
+#[cfg(feature = "lowering")]
 mod witness;
+#[cfg(feature = "lowering")]
 use crate::IrSegment;
+#[cfg(feature = "lowering")]
 use crate::tables::{byte_cols as byte, hyp_cols as h, sort_cols as s};
 use crate::{BusId as B, ChipKind as K, SlotEval, rlc_tuple};
+#[cfg(feature = "lowering")]
 use hashbrown::HashMap;
 pub use public::PublicSemantics;
+#[cfg(feature = "lowering")]
 pub(crate) use witness::Lowering;
 use zkhol_field::{AirField, BabyBear as F, Ext4};
 
@@ -135,6 +140,7 @@ pub(crate) fn append<E: AirField>(
 }
 
 // Count exact tuples, not compressed field denominators. ROM keys are zero-padded.
+#[cfg(feature = "lowering")]
 fn key(bus: B, values: &[Ext4]) -> (B, Vec<u32>) {
     let mut v: Vec<_> = values.iter().map(|x| x.0[0].as_u32()).collect();
     while v.last() == Some(&0) {
@@ -143,6 +149,7 @@ fn key(bus: B, values: &[Ext4]) -> (B, Vec<u32>) {
     (bus, v)
 }
 
+#[cfg(feature = "lowering")]
 pub(crate) fn plan(seg: &mut [IrSegment]) {
     let mut reads = HashMap::<_, u32>::new();
     for segment in seg.iter() {

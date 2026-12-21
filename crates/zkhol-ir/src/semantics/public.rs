@@ -1,8 +1,10 @@
 use super::{B, Ext4, F, rlc_tuple, rom, vm};
 use crate::{PublicTermAst as T, PublicTypeAst as Ty, symbol_fingerprint};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "lowering")]
 use zkhol_compute::ComputeTrace;
 use zkhol_compute::CvProgram;
+#[cfg(feature = "lowering")]
 use zkhol_hol::{ClassId, HolKernel, SortId};
 
 /// The theory (including inherited arities) and programs are public assumptions.
@@ -74,6 +76,7 @@ impl Call {
 }
 
 impl PublicSemantics {
+    #[cfg(feature = "lowering")]
     pub(crate) fn new(k: &HolKernel, traces: &[ComputeTrace]) -> Self {
         let alg = &k.sorts;
         let classes = alg.class_names().to_vec();

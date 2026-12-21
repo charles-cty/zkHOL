@@ -5,15 +5,19 @@ edition.workspace = true
 license.workspace = true
 description = "Lookup-centric multi-table BabyBear STARK prover/verifier (LogUp + FRI + recursive binary-tree aggregation) for zkHOL"
 
+[features]
+default = ["prover"]
+prover = ["dep:zkhol-backend", "dep:rayon", "dep:zkhol-store", "zkhol-ir/lowering"]
+
 [dependencies]
-rayon.workspace = true
+rayon = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-zkhol-backend.workspace = true
+zkhol-backend = { workspace = true, optional = true }
 zkhol-field.workspace = true
-zkhol-ir.workspace = true
-zkhol-store.workspace = true
+zkhol-ir = { path = "../zkhol-ir", default-features = false }
+zkhol-store = { workspace = true, optional = true }
 
 [dev-dependencies]
 zkhol-compute.workspace = true

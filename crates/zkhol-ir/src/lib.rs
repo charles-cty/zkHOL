@@ -1,10 +1,12 @@
 pub mod ast_hash;
 pub mod bus;
+#[cfg(feature = "lowering")]
 pub mod lower;
 pub mod semantics;
 pub mod slot_specs;
 pub mod tables;
 pub mod theory;
+#[cfg(feature = "lowering")]
 mod witness;
 
 pub use ast_hash::{
@@ -14,6 +16,7 @@ pub use ast_hash::{
     hash_tcon_fields, hash_tvar_fields, symbol_fingerprint,
 };
 pub use bus::{BusId, ExportedTheorem, PublicAxiom, PublicStatement, rlc_tuple};
+#[cfg(feature = "lowering")]
 pub use lower::{AstDigestLookup, IrSegment, RelationalIrProgram};
 pub use slot_specs::{CONST_EQ_ID, EMPTY_HYPS_ID, SlotEval, TY_BOOL_ID, eval_chip_logup_slots};
 pub use tables::{
@@ -21,7 +24,7 @@ pub use tables::{
     term_cols, type_cols,
 };
 
-#[cfg(test)]
+#[cfg(all(test, feature = "lowering"))]
 mod tests {
     use super::*;
     use zkhol_compute::{CvProgram, eval_and_bridge_to_hol};

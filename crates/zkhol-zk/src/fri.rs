@@ -1,5 +1,6 @@
 use crate::merkle::{MerkleProof, MerkleTree};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "prover")]
 use zkhol_backend::ComputeBackend;
 use zkhol_field::{BabyBear, Digest, Ext4, Transcript, poseidon2_hash};
 
@@ -56,6 +57,7 @@ fn hash_ext4(v: Ext4) -> Digest {
 
 /// FRI prover: proves `evals` (on coset `shift * <omega_{n*blowup}>`) is the evaluation of a
 /// polynomial over `F_{p^4}` of degree `< n` (where `n = evals.len() / blowup`).
+#[cfg(feature = "prover")]
 pub fn fri_prove(
     evals: Vec<Ext4>,
     shift: BabyBear,

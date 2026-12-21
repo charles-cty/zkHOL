@@ -9,6 +9,7 @@ members = [
     "crates/zkhol-backend",
     "crates/zkhol-zk",
     "crates/zkhol-cli",
+    "crates/zkhol-verifier",
 ]
 
 [workspace.package]
