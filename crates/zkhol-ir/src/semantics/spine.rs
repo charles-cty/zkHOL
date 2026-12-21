@@ -3,8 +3,6 @@
 //! suffix has a fresh sort (outside the declared sort namespace) whose only
 //! introduction rule is the next pair in the declaration.
 use super::PublicSemantics;
-#[cfg(feature = "lowering")]
-use crate::PublicTypeAst;
 use zkhol_hol::TCON_PAIR;
 #[cfg(feature = "lowering")]
 use zkhol_hol::{ClassId, HolKernel, SortId, SortWitnessKind, TypeKey};
@@ -64,11 +62,7 @@ impl PublicSemantics {
     }
 
     #[cfg(feature = "lowering")]
-    pub(crate) fn binary_kernel(
-        &self,
-        k: &HolKernel,
-        asts: &mut Vec<PublicTypeAst>,
-    ) -> Option<HolKernel> {
+    pub(crate) fn binary_kernel(&self, k: &HolKernel) -> Option<HolKernel> {
         if !k
             .types
             .dag
@@ -92,7 +86,6 @@ impl PublicSemantics {
         }
         for (id, key, _) in out.types.dag.iter().skip(k.types.dag.len()) {
             assert_eq!(dag.intern(key.clone()), id);
-            asts.push(PublicTypeAst::from_kernel(&out, id));
         }
         out.types.dag = dag;
         let rules = self.rules();

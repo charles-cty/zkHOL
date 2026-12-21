@@ -1,6 +1,7 @@
+mod dag;
 use crate::ast_hash::{
-    PublicHypSetAst, PublicTermAst, PublicTypeAst, TAG_ABS, TAG_BVAR, TAG_COMB, TAG_CONST,
-    TAG_FVAR, canonical_sort_key, symbol_fingerprint,
+    PublicHypSetAst, PublicTermAst, TAG_ABS, TAG_BVAR, TAG_COMB, TAG_CONST, TAG_FVAR,
+    canonical_sort_key, symbol_fingerprint,
 };
 use crate::bus::{ExportedTheorem, PublicAxiom, PublicStatement};
 use crate::slot_specs::{CONST_EQ_ID, EMPTY_HYPS_ID, eval_chip_logup_slots};
@@ -31,11 +32,7 @@ pub struct IrSegment {
 pub struct RelationalIrProgram {
     pub segments: Vec<IrSegment>,
     pub statement: PublicStatement,
-    /// Precomputed canonical ASTs indexed by internal ID (used by Prover to build aux digest columns
-    /// after sampling Fiat-Shamir `zeta`!). NOT included in the `.zkhol` proof artifact.
-    pub type_asts: Vec<PublicTypeAst>,
-    pub term_asts: Vec<PublicTermAst>,
-    pub hyp_asts: Vec<PublicHypSetAst>,
+    dag: dag::Dag,
 }
 
 /// Extracted `EqTable` row for a term `eq_term_id == ((= lhs_id) rhs_id)`.
@@ -128,19 +125,9 @@ impl RelationalIrProgram {
     ) -> Self {
         let exported_set: HashSet<u32> = exported.iter().map(|(_, tid)| tid.raw()).collect();
 
-        // Build full canonical ASTs for every interned TypeId, TermId, HypSetId (1-indexed -> vec[id-1])
-        let mut type_asts: Vec<PublicTypeAst> = (1..=kernel.types.dag.len() as u32)
-            .map(|id| PublicTypeAst::from_kernel(kernel, zkhol_store::NodeId::new(id)))
-            .collect();
-        let term_asts: Vec<PublicTermAst> = (1..=kernel.terms.dag.len() as u32)
-            .map(|id| PublicTermAst::from_kernel(kernel, zkhol_store::NodeId::new(id)))
-            .collect();
-        let hyp_asts: Vec<PublicHypSetAst> = (1..=kernel.hyps.dag.len() as u32)
-            .map(|id| PublicHypSetAst::from_kernel(kernel, zkhol_store::NodeId::new(id)))
-            .collect();
-
+        let mut dag = dag::Dag::default();
         let statement = PublicStatement::from_kernel(kernel, compute_traces, exported);
-        let normalized = statement.semantics.binary_kernel(kernel, &mut type_asts);
+        let normalized = statement.semantics.binary_kernel(kernel);
         let kernel = normalized.as_ref().unwrap_or(kernel);
         let mut extra =
             crate::semantics::Lowering::new(kernel, &statement, compute_traces, budget.clone());
@@ -497,6 +484,7 @@ impl RelationalIrProgram {
                             row[type_cols::HAS_ARG1] = BabyBear::from_bool(args.len() >= 2);
                         }
                     }
+                    dag.push_type(&row);
                     type_tbl.push_row(&row);
                 }
             }
@@ -567,6 +555,7 @@ impl RelationalIrProgram {
                             row[term_cols::ARG_TY] = BabyBear::from_u64(bty.raw() as u64);
                         }
                     }
+                    dag.push_term(&row);
                     term_tbl.push_row(&row);
                 }
             }
@@ -623,6 +612,7 @@ impl RelationalIrProgram {
                             row[hyp_cols::TAIL_SET] = BabyBear::from_u64(tail.raw() as u64);
                         }
                     }
+                    dag.push_hyp(&row);
                     hyp_tbl.push_row(&row);
                 }
                 for (_, row) in &unique_hyp_ops {
@@ -1023,22 +1013,17 @@ impl RelationalIrProgram {
         Self {
             segments,
             statement,
-            type_asts,
-            term_asts,
-            hyp_asts,
+            dag,
         }
     }
 
     /// Compute the canonical AST digests `H_zeta(node)` for all interned types, terms, and hyp sets.
     pub fn compute_ast_digests(&self, zeta: Ext4) -> AstDigestLookup {
-        let type_digests: Vec<Ext4> = self.type_asts.iter().map(|t| t.hash(zeta)).collect();
-        let term_digests: Vec<Ext4> = self.term_asts.iter().map(|t| t.hash(zeta)).collect();
-        let hyp_digests: Vec<Ext4> = self.hyp_asts.iter().map(|h| h.hash(zeta)).collect();
-        AstDigestLookup {
-            type_digests,
-            term_digests,
-            hyp_digests,
-        }
+        self.dag.evaluate(zeta)
+    }
+
+    pub fn digest_bytes(&self) -> u64 {
+        self.dag.digest_bytes()
     }
 
     /// Sanity-check exact global LogUp bus conservation across all tables and segments +
