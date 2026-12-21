@@ -1,8 +1,8 @@
 # zkHOL
 
-**zkHOL** is a lookup-centric, small-field, recursively aggregated **Zero-Knowledge Virtual Machine (zkVM)** for **Zero-Knowledge Formal Verification** of Higher-Order Logic proofs.
+**zkHOL** is an experimental transparent STARK prover and verifier for Higher-Order Logic proofs. **The current protocol is not zero-knowledge.** Do not supply secrets. See the [trust model](docs/TRUST_MODEL.md), [HOL profile](docs/HOL_SEMANTICS.md), [AIR contracts](docs/AIR_SPECIFICATION.md) and [CPU baseline](docs/BASELINE.md).
 
-Instead of mimicking a von Neumann stack or register CPU, zkHOL compiles **HOL+** proofs directly into a **Typed Relational SSA Proof IR**—a content-addressed, DAG-structured, embarrassingly parallel multi-table relational machine verified via **BabyBear STARKs + Haböck LogUp + FRI + recursive binary-tree aggregation**.
+Instead of mimicking a von Neumann stack or register CPU, zkHOL compiles **HOL+** proofs directly into a **Typed Relational SSA Proof IR**—a content-addressed, DAG-structured, embarrassingly parallel multi-table relational machine verified via **BabyBear STARKs + Haböck LogUp + FRI + binary-tree commitments**.
 
 ## Core Pillars
 
@@ -12,7 +12,7 @@ Instead of mimicking a von Neumann stack or register CPU, zkHOL compiles **HOL+*
    - **Isabelle/HOL Typeclasses & Ad-hoc Overloading** following Kunčar & Popescu (*arXiv:2002.10212*):
      - Minimized canonical sorts, class hierarchy DAG, type-constructor arities, and explicit `SortWitness` recording on every `INST_TYPE`.
      - **Orthogonality** check (Robinson unification across definitions of the same overloaded constant) + **Substitutive Dependency Acyclicity** check (rejecting direct, mutual, and cross-type Kunčar–Popescu paradoxes while allowing structurally descending type recursion).
-   - **Locally-Nameless Hash-Consing**: bound variables use de Bruijn indices so $\alpha$-equivalence reduces to $O(1)$ `TermId` integer equality in ZK.
+   - **Locally-Nameless Hash-Consing**: bound variables use de Bruijn indices so $\alpha$-equivalence reduces to $O(1)$ `TermId` integer equality in the IR.
    - Frontends: native `.holp` S-expression proof scripts and **HOLTrace / HOL Light** SSA trace importer.
 
 2. **Verified Computation Coprocessor (`crates/zkhol-compute`)**
@@ -21,15 +21,15 @@ Instead of mimicking a von Neumann stack or register CPU, zkHOL compiles **HOL+*
    - Emits low-degree ($\le 3$) arithmetic witness rows directly to `ComputeTable` in the zkVM.
 
 3. **Typed Relational SSA Proof IR (`crates/zkhol-ir`)**
-   - Lowers verified HOL+ proof DAGs and coprocessor traces into 9 relational SSA tables (`TypeTable`, `TermTable`, `EqTable`, `HypSetTable`, `SortClassTable`, `SubstTable`, `ProofRuleTable`, `ComputeTable`, `ByteTable`).
-   - Uses [16 typed lookup buses](docs/ARCHITECTURE.md) for cross-table references, including recursive hypothesis operations, structural substitutions, byte ranges, and call/return matching.
+   - Lowers proof DAGs and coprocessor traces into 17 relational SSA chips. The semantic chips check shared instantiation maps, typeclass derivations, CV dataflow and bounded natural arithmetic.
+   - Uses [35 typed lookup buses](docs/ARCHITECTURE.md) for cross-table references and public boundaries.
    - Topological **DAG Segment Partitioner** slices large proofs into memory-bounded segments with conserved boundary buses.
 
 4. **Lookup-Centric Multi-Table Small-Field zkVM (`crates/zkhol-field`, `crates/zkhol-zk`)**
-   - **BabyBear** prime field ($p = 2^{31} - 2^{27} + 1$) + quartic extension $\mathbb{F}_{p^4} = \mathbb{F}_p[X]/(X^4 - 11)$ (~124-bit soundness).
+   - **BabyBear** prime field ($p = 2^{31} - 2^{27} + 1$) + quartic extension $\mathbb{F}_{p^4} = \mathbb{F}_p[X]/(X^4 - 11)$.
    - **Poseidon2** width-16 ($d=7$) sponge & 2-to-1 Merkle compression.
-   - **DEEP-ALI STARK + Haböck LogUp + FRI** prover & verifier across all 9 chips, with exact out-of-domain polynomial openings, Merkle authentication paths, and global LogUp conservation $\sum_{\text{segments, chips}} S + S_{\text{public}} = 0$.
-   - **Binary-Tree Recursive Aggregation** folds segment proofs and cross-segment LogUp accumulators into a single root commitment.
+   - **DEEP-ALI STARK + Haböck LogUp + FRI** prover & verifier across all 17 chips, with exact out-of-domain polynomial openings, Merkle authentication paths, and global LogUp conservation $\sum_{\text{segments, chips}} S + S_{\text{public}} = 0$.
+   - **Binary-tree aggregation** commits segment proofs and cross-segment LogUp accumulators to one root. Verification still visits all leaves.
 
 5. **Hash-Consed DAG + Hybrid AoS/SoA + 3-Tier Heterogeneous Compute (`crates/zkhol-store`, `crates/zkhol-backend`, `crates/zkhol-cuda`)**
    - **Core Storage**: Content-addressed `HashConsDag` (AoS construction) transposed into 64-byte cache-line aligned `SoaTable` columnar matrices.
@@ -40,7 +40,7 @@ Instead of mimicking a von Neumann stack or register CPU, zkHOL compiles **HOL+*
 
 ## Quick Start
 
-The nine-table AIR uses v3 Fiat–Shamir domains. Regenerate `.zkhol` proofs produced with v2 before verifying them with this version.
+The **transparent v5** statement publishes the theory, definition equations, constant specializations and CV programs, inputs, outputs and branch decisions. Regenerate earlier artifacts. `--require-zk` refuses transparent proving and verification. Use an independently reviewed statement, not one shipped by an untrusted prover. `--embedded` checks internal consistency only. The default CLI policy rejects axioms unless `--allow-axioms` is explicit and requires at least 24 FRI queries.
 
 ```bash
 # Run full workspace test suite (field, store, HOL+, overloading paradoxes, compute, IR, STARK + tamper tests)
@@ -49,15 +49,17 @@ cargo test --workspace
 # Inspect detected 3-tier hardware profile & GPU eligibility policy
 cargo run --release -p zkhol-cli -- hardware-info
 
-# Run end-to-end showcase (Isabelle/HOL typeclasses + overloading + fib(20) coprocessor + recursive STARK)
+# Run end-to-end showcase (Isabelle/HOL typeclasses + overloading + fib(20) coprocessor + segmented STARK)
 cargo run --release -p zkhol-cli -- demo
 
-# Prove and verify an example HOL+ or HOLTrace file
+# From trusted local source, derive and review the exact statement first.
+cargo run --release -p zkhol-cli -- prove examples/typeclass_monoid.holp --statement-only -o expected.json --compute fib:15
 cargo run --release -p zkhol-cli -- prove examples/typeclass_monoid.holp -o monoid.zkhol --compute fib:15
-cargo run --release -p zkhol-cli -- verify monoid.zkhol
+cargo run --release -p zkhol-verifier -- monoid.zkhol --statement expected.json
 
+# Explicitly check consistency only (does not approve the theory)
 cargo run --release -p zkhol-cli -- prove examples/holtrace_sample.trace -o trace.zkhol
-cargo run --release -p zkhol-cli -- verify trace.zkhol
+cargo run --release -p zkhol-cli -- verify trace.zkhol --embedded
 
 # Compare scalar and dispatched Poseidon2 leaves and Merkle parent pairs
 RAYON_NUM_THREADS=1 cargo run -p zkhol-field --release --example bench_packed
@@ -78,4 +80,5 @@ cargo run --release -p zkhol-cli -- bench --steps 128 --fib-n 25 --ram-budget-mb
 | `crates/zkhol-backend` | 3-tier hardware prober, GT1030 rejection policy, `CpuSimdBackend`, `HeterogeneousRuntime` |
 | `crates/zkhol-cuda` | Optional CUDA C++ BabyBear / NTT / Poseidon2 Merkle kernels + C ABI header |
 | `crates/zkhol-zk` | Multi-chip AIR, LogUp auxiliary traces, FRI PCS, DEEP-ALI STARK prover/verifier, binary aggregation tree |
+| `crates/zkhol-verifier` | Standalone v5 wire codec and policy verifier (`zkhol-verify`) |
 | `crates/zkhol-cli` | `zkhol` CLI (`hardware-info`, `prove`, `verify`, `demo`, `bench`) |
