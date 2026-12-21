@@ -146,7 +146,10 @@ pub struct HeterogeneousRuntime {
 impl HeterogeneousRuntime {
     /// Auto-detect hardware and initialize the optimal 3-tier runtime.
     pub fn auto(ram_budget_mib: Option<u64>) -> Result<Self, SsdError> {
-        let policy = GpuEligibilityPolicy::default();
+        let policy = GpuEligibilityPolicy {
+            allow_gpu: cfg!(feature = "cuda"),
+            ..Default::default()
+        };
         let plan = HardwarePlan::detect(&policy);
         let requested = ram_budget_mib.unwrap_or(plan.recommended_ram_budget_mib);
         let bytes = requested.checked_mul(1 << 20).ok_or_else(|| {

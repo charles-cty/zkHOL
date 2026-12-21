@@ -66,7 +66,11 @@ impl HardwarePlan {
         let os = zkhol_store::MemorySnapshot::read();
         let total_ram_mib = os.total >> 20;
         let available_ram_mib = os.headroom() >> 20;
-        let detected_gpus = probe_nvidia_gpus(policy);
+        let detected_gpus = if policy.allow_gpu && os.safe_headroom() >= 32 << 20 {
+            probe_nvidia_gpus(policy)
+        } else {
+            Vec::new()
+        };
 
         // Even if a GPU were eligible, local binary runs CPU backend unless CUDA feature is linked
         // AND an eligible high-performance GPU exists.
@@ -101,7 +105,7 @@ impl HardwarePlan {
             "Scalar"
         };
         let gpu_desc = if self.detected_gpus.is_empty() {
-            "None detected".to_string()
+            "None selected".to_string()
         } else {
             self.detected_gpus
                 .iter()

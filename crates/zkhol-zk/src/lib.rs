@@ -1,3 +1,5 @@
+#[cfg(feature="prover")]
+pub mod schedule;
 pub mod air;
 pub mod fri;
 #[cfg(feature = "prover")]

@@ -26,10 +26,28 @@ pub struct BudgetError {
 pub struct Reservation {
     budget: Arc<MemoryBudget>,
     bytes: u64,
+    resident: bool,
+}
+impl Reservation {
+    /// The bytes now exist and are visible in the next RSS sample.
+    pub fn mark_resident(&mut self) {
+        if !self.resident {
+            let _lock = self.budget.gate.lock();
+            self.budget.resident.fetch_add(self.bytes, Ordering::AcqRel);
+            self.budget.reserved.fetch_sub(self.bytes, Ordering::AcqRel);
+            self.resident = true;
+            *self.budget.sample.lock() = None;
+        }
+    }
 }
 impl Drop for Reservation {
     fn drop(&mut self) {
-        self.budget.reserved.fetch_sub(self.bytes, Ordering::AcqRel);
+        let counter = if self.resident {
+            &self.budget.resident
+        } else {
+            &self.budget.reserved
+        };
+        counter.fetch_sub(self.bytes, Ordering::AcqRel);
     }
 }
 
@@ -39,6 +57,7 @@ pub struct MemoryBudget {
     max_ram_bytes: u64,
     process_target: bool,
     reserved: AtomicU64,
+    resident: AtomicU64,
     peak_committed: AtomicU64,
     gate: Mutex<()>,
     sample: Mutex<Option<(std::time::Instant, MemorySnapshot)>>,
@@ -82,6 +101,7 @@ impl MemoryBudget {
             max_ram_bytes,
             process_target,
             reserved: AtomicU64::default(),
+            resident: AtomicU64::default(),
             peak_committed: AtomicU64::default(),
             gate: Mutex::new(()),
             sample: Mutex::new(None),
@@ -117,7 +137,9 @@ impl MemoryBudget {
     }
 
     fn remaining(&self, os: MemorySnapshot) -> u64 {
-        let live = self.live_ram_bytes();
+        let live = self
+            .live_ram_bytes()
+            .saturating_add(self.resident.load(Ordering::Acquire));
         let rss = if self.process_target { os.rss } else { 0 };
         // RSS includes resident tables. A reservation may still be entirely
         // pending, so charge it in full until the owning phase completes.
@@ -144,7 +166,24 @@ impl MemoryBudget {
         phase: &str,
     ) -> Result<Reservation, BudgetError> {
         let _guard = self.gate.lock();
-        let available = self.available();
+        let mut available = self.available();
+        if bytes > available && self.process_target {
+            // Freed Rayon buffers may still occupy pages in glibc arenas.
+            // Reclaim only on failed admission, outside worker loops.
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            {
+                unsafe extern "C" {
+                    fn malloc_trim(pad: usize) -> std::ffi::c_int;
+                }
+                // SAFETY: glibc documents malloc_trim as MT-safe. No heap
+                // pointers cross this boundary and the pad argument is zero.
+                unsafe {
+                    malloc_trim(0);
+                }
+            }
+            *self.sample.lock() = None;
+            available = self.available();
+        }
         if bytes > available {
             return Err(BudgetError {
                 phase: phase.to_owned(),
@@ -154,12 +193,14 @@ impl MemoryBudget {
         }
         let used = self.reserved.fetch_add(bytes, Ordering::AcqRel) + bytes;
         self.peak_committed.fetch_max(
-            used.saturating_add(self.live_ram_bytes()),
+            used.saturating_add(self.live_ram_bytes())
+                .saturating_add(self.resident.load(Ordering::Acquire)),
             Ordering::Relaxed,
         );
         Ok(Reservation {
             budget: self.clone(),
             bytes,
+            resident: false,
         })
     }
 
@@ -236,7 +277,10 @@ impl MemoryBudget {
             total_ssd_reads: self.total_ssd_reads.load(Ordering::Relaxed),
             pressure: self.pressure(),
             peak_rss_bytes: MemorySnapshot::read().peak_rss,
-            reserved_bytes: self.reserved.load(Ordering::Acquire),
+            reserved_bytes: self
+                .reserved
+                .load(Ordering::Acquire)
+                .saturating_add(self.resident.load(Ordering::Acquire)),
             peak_committed_bytes: self.peak_committed.load(Ordering::Relaxed),
         }
     }

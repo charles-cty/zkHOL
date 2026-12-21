@@ -1,14 +1,10 @@
 use crate::fri::FriConfig;
 #[cfg(feature = "prover")]
-use crate::merkle::MerkleTree;
-#[cfg(feature = "prover")]
-use crate::stark::prove_chip_stark;
+mod cpu;
 use crate::stark::{ChipStarkProof, StarkError, verify_chip_stark};
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "prover")]
 use zkhol_backend::HeterogeneousRuntime;
-#[cfg(feature = "prover")]
-use zkhol_field::GENERATOR;
 use zkhol_field::{
     BabyBear, Digest, Ext4, Transcript, poseidon2_compress, poseidon2_hash, poseidon2_hash_bytes,
 };
@@ -159,105 +155,10 @@ pub fn prove_zkhol_program(
             "invalid public theory or CV program".into(),
         ));
     }
-    let shift = BabyBear::new(GENERATOR);
-
-    // Phase 1: Commit to ALL main trace Merkle roots across ALL non-empty chips BEFORE sampling
-    // global Fiat-Shamir challenges `(zeta, alpha, beta)`.
-    let mut global_transcript = Transcript::new(PROGRAM_DOMAIN);
-    absorb_statement(&mut global_transcript, &ir.statement, &fri_cfg);
-
-    for seg in ir.segments.iter_mut() {
-        for (chip, tbl) in seg.tables.iter() {
-            let raw_slices = tbl
-                .all_col_slices()
-                .expect("freshly lowered table must reside in RAM");
-            let has_active = raw_slices[0].iter().any(|&v| !v.is_zero());
-            if !has_active {
-                continue;
-            }
-            let lde = rt
-                .backend
-                .coset_lde_columns(&raw_slices, fri_cfg.blowup, shift);
-            let leaves = rt.backend.hash_matrix_rows(&lde);
-            let tree = MerkleTree::build(&leaves, rt.backend.as_ref());
-            let main_root = tree.root();
-
-            global_transcript.absorb_u64(seg.segment_id as u64);
-            global_transcript.absorb_u64(*chip as u64);
-            global_transcript.absorb_digest(&main_root);
-        }
-
-        // Adaptive memory governor: spill cold segments to Tier-2 SSD when under pressure
-        for (_, tbl) in seg.tables.iter_mut() {
-            let _ = tbl.spill_if_under_pressure(&rt.ssd);
-        }
-    }
-
-    // Derive global challenges AFTER all main traces & public AST statements are committed!
-    let zeta = global_transcript.challenge_ext4();
-    let alpha = global_transcript.challenge_ext4();
-    let beta = global_transcript.challenge_ext4();
-
-    // Precompute canonical bottom-up AST hashes H_zeta for all interned types/terms/hyps
-    let ast_digests = ir.compute_ast_digests(zeta);
-
-    // Phase 2: Prove each segment (reloading from SSD if spilled, spilling after done)
-    let mut leaves: Vec<AggregationTree> = Vec::with_capacity(ir.segments.len());
-
-    for seg in ir.segments.iter_mut() {
-        let mut chip_proofs = Vec::with_capacity(seg.tables.len());
-        let mut seg_logup_sum = Ext4::ZERO;
-
-        for (chip, tbl) in seg.tables.iter_mut() {
-            if tbl.is_spilled() {
-                tbl.reload_from_ssd(&rt.ssd).map_err(|e| {
-                    StarkError::VerificationFailed(format!("SSD reload error: {e}"))
-                })?;
-            }
-            let raw_cols: Vec<Vec<BabyBear>> = tbl
-                .all_col_slices()
-                .expect("reloaded table must be in RAM")
-                .into_iter()
-                .map(|s| s.to_vec())
-                .collect();
-            let has_active = raw_cols[0].iter().any(|&v| !v.is_zero());
-            if !has_active {
-                continue;
-            }
-
-            let cp = prove_chip_stark(
-                *chip,
-                &raw_cols,
-                &ast_digests,
-                zeta,
-                alpha,
-                beta,
-                &fri_cfg,
-                rt.backend.as_ref(),
-            )?;
-            seg_logup_sum += cp.claimed_logup_sum;
-            chip_proofs.push(cp);
-
-            let _ = tbl.spill_if_under_pressure(&rt.ssd);
-        }
-
-        let segment_digest = compute_segment_digest(seg.segment_id, &chip_proofs, seg_logup_sum);
-        leaves.push(AggregationTree::Leaf(Box::new(SegmentProof {
-            segment_id: seg.segment_id,
-            proof_step_range: seg.proof_step_range,
-            chip_proofs,
-            segment_logup_sum: seg_logup_sum,
-            segment_digest,
-        })));
-    }
-
-    // Phase 3: Binary-tree recursive aggregation folding pairs into a single root
+    let mut transcript = Transcript::new(PROGRAM_DOMAIN);
+    absorb_statement(&mut transcript, &ir.statement, &fri_cfg);
+    let leaves = cpu::prove(ir, &fri_cfg, rt, &mut transcript)?;
     let tree = fold_aggregation_tree(leaves)?;
-    if !(tree.logup_sum() + ir.statement.public_logup_sum(zeta, alpha, beta)).is_zero() {
-        return Err(StarkError::VerificationFailed(
-            "unbalanced program lookups".into(),
-        ));
-    }
     let root_digest = tree.digest();
 
     Ok(ZkHolProof {
