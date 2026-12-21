@@ -234,7 +234,7 @@ pub(crate) fn prove_prepared(
     // 4. Interpolate quotient Q(X) on coset D -> verify degree < 3*N -> split into 3 degree-<N chunks
     let inv_shift = shift.inv();
     let mut quot_chunk_coeffs: Vec<Vec<BabyBear>> = Vec::with_capacity(NUM_QUOTIENT_CHUNKS * 4);
-    let mut per_coord_coeffs = vec![Vec::new(); 4];
+    let mut per_coord_coeffs = Vec::with_capacity(4);
     for coord in 0..4 {
         let mut buf: Vec<BabyBear> = quot_evals_ext4.iter().map(|e| e.0[coord]).collect();
         plan_lde.inverse(&mut buf);
@@ -243,19 +243,23 @@ pub(crate) fn prove_prepared(
             *c *= inv_s_pow;
             inv_s_pow *= inv_shift;
         }
-        for j in (NUM_QUOTIENT_CHUNKS * domain_size)..lde_size {
-            if !buf[j].is_zero() {
+        for (j, value) in buf
+            .iter()
+            .enumerate()
+            .skip(NUM_QUOTIENT_CHUNKS * domain_size)
+        {
+            if !value.is_zero() {
                 return Err(StarkError::ConstraintViolation { chip, bad_idx: j });
             }
         }
-        per_coord_coeffs[coord] = buf;
+        per_coord_coeffs.push(buf);
     }
 
     for chunk in 0..NUM_QUOTIENT_CHUNKS {
         let start = chunk * domain_size;
         let end = start + domain_size;
-        for coord in 0..4 {
-            quot_chunk_coeffs.push(per_coord_coeffs[coord][start..end].to_vec());
+        for coeffs in &per_coord_coeffs {
+            quot_chunk_coeffs.push(coeffs[start..end].to_vec());
         }
     }
 

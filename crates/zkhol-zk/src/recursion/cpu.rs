@@ -7,6 +7,8 @@ use rayon::prelude::*;
 use std::{collections::BTreeMap, sync::Arc};
 use zkhol_store::{MemoryPressure, Reservation, SoaTable};
 
+type Task<'a> = (usize, ChipKind, &'a mut SoaTable, &'a mut Entry);
+type Admission = (Arc<Plans>, Reservation, bool);
 type PlanCache = BTreeMap<usize, (Arc<Plans>, Reservation)>;
 
 fn plan(
@@ -40,6 +42,8 @@ pub(super) fn prove(
     rt: &HeterogeneousRuntime,
     transcript: &mut Transcript,
 ) -> Result<Vec<AggregationTree>, StarkError> {
+    let profile = std::env::var_os("ZKHOL_PROFILE").is_some();
+    let start = std::time::Instant::now();
     let mut entries = Vec::new();
     let mut plans = PlanCache::new();
     let digest_bytes = ir.digest_bytes();
@@ -112,6 +116,18 @@ pub(super) fn prove(
         }
     }
 
+    if profile {
+        eprintln!(
+            "CPU main commitments {:.2} ms, {} cached, {} NTT plans",
+            start.elapsed().as_secs_f64() * 1000.,
+            entries
+                .iter()
+                .flatten()
+                .filter(|e| e.cached.is_some())
+                .count(),
+            plans.len()
+        );
+    }
     let zeta = transcript.challenge_ext4();
     let alpha = transcript.challenge_ext4();
     let beta = transcript.challenge_ext4();
@@ -151,12 +167,11 @@ pub(super) fn prove(
         } else {
             1
         };
-        if let Some((_, _, table, e)) = tasks.first() {
-            if rt.budget.available() < e.cost.workspace + e.cost.plan + table.reload_bytes() {
-                plans.clear();
-                for (_, _, _, e) in tasks.iter_mut() {
-                    e.cached = None;
-                }
+        let (_, _, table, e) = &tasks[0];
+        if rt.budget.available() < e.cost.workspace + e.cost.plan + table.reload_bytes() {
+            plans.clear();
+            for (_, _, _, e) in tasks.iter_mut() {
+                e.cached = None;
             }
         }
         for (_, kind, table, entry) in tasks.iter_mut().take(limit) {
@@ -188,10 +203,8 @@ pub(super) fn prove(
             }
         }
         let count = batch.len();
-        let work = |((_, kind, table, entry), (p, _permit, stream)): (
-            &mut (usize, ChipKind, &mut SoaTable, &mut Entry),
-            (Arc<Plans>, Reservation, bool),
-        )| {
+        let work = |((_, kind, table, entry), (p, _permit, stream)): (&mut Task<'_>, Admission)| {
+            let began = std::time::Instant::now();
             let (main, _cached_permit) = entry.cached.take().unzip();
             let cols = table.all_col_slices().unwrap();
             let proof = prove_prepared(
@@ -212,6 +225,16 @@ pub(super) fn prove(
                 return Err(StarkError::VerificationFailed(
                     "main commitment changed during proving".into(),
                 ));
+            }
+            if profile {
+                eprintln!(
+                    "CPU {} rows={} cached={} streamed={} {:.2} ms",
+                    kind.name(),
+                    table.num_rows(),
+                    _cached_permit.is_some(),
+                    stream,
+                    began.elapsed().as_secs_f64() * 1000.
+                );
             }
             Ok(proof)
         };
@@ -249,7 +272,7 @@ pub(super) fn prove(
             }))
         })
         .collect();
-    // The caller needs the same sampled challenges for public lookups.
+    // Close the global lookup balance with the original challenges.
     let sum = ir.statement.public_logup_sum(zeta, alpha, beta);
     if !(leaves.iter().map(AggregationTree::logup_sum).sum::<Ext4>() + sum).is_zero() {
         return Err(StarkError::VerificationFailed(

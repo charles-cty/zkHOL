@@ -165,7 +165,7 @@ fn main() -> Result<()> {
                     rt.budget.try_reserve(
                         std::fs::metadata(&input)
                             .map_or(0, |m| m.len())
-                            .saturating_mul(4)
+                            .saturating_mul(24)
                             .saturating_add(256 << 10),
                         "source parsing",
                     )
@@ -415,6 +415,10 @@ fn run_bench(
     let rt = runtime(ram_budget_mb)?;
     println!("=== zkHOL Performance & Memory Benchmark ===");
 
+    anyhow::ensure!(
+        (1..(1 << 26) - 1).contains(&steps),
+        "invalid HOL benchmark step count"
+    );
     let _input = rt
         .budget
         .try_reserve((steps as u64).saturating_mul(256), "synthetic HOL input")?;

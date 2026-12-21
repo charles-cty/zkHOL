@@ -165,7 +165,7 @@ impl SoaTable {
             .checked_mul(64)
             .and_then(|v| v.checked_mul(self.columns.len() as u64))
             .ok_or(SsdError::InvalidColumn)?;
-        let _permit = self
+        let mut permit = self
             .budget
             .try_reserve(total.saturating_sub(self.tracked_ram_bytes), &self.name)?;
         for col in &mut self.columns {
@@ -178,7 +178,7 @@ impl SoaTable {
                 .map_err(std::io::Error::other)?;
             let added = c.byte_len() - before;
             self.tracked_ram_bytes += added;
-            self.budget.record_ram_alloc(added);
+            permit.charge_table(added);
         }
         Ok(())
     }
@@ -380,16 +380,21 @@ impl SoaTable {
 
     /// Reload all spilled columns back into aligned RAM buffers.
     pub fn reload_from_ssd(&mut self, ssd: &SsdStreamStore) -> Result<(), SsdError> {
-        let permit = self.budget.try_reserve(self.reload_bytes(), &self.name)?;
+        let mut permit = self.budget.try_reserve(self.reload_bytes(), &self.name)?;
         for col in &mut self.columns {
             if let ColumnResidency::Spilled(handle) = col {
-                let mut aligned = AlignedColumn::zeros(handle.num_elems);
+                let mut aligned = AlignedColumn::new();
+                aligned
+                    .blocks
+                    .try_reserve_exact(handle.num_elems.div_ceil(16))
+                    .map_err(std::io::Error::other)?;
+                aligned.resize(handle.num_elems, BabyBear::ZERO);
                 ssd.read_into(handle, 0, aligned.as_mut_slice())?;
                 ssd.delete_column(handle)?;
                 let bytes = aligned.byte_len();
                 *col = ColumnResidency::InRam(aligned);
                 self.tracked_ram_bytes += bytes;
-                self.budget.record_ram_alloc(bytes);
+                permit.charge_table(bytes);
             }
         }
         drop(permit);

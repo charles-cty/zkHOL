@@ -34,8 +34,9 @@ fn group_remaining(root: &Path, relative: &Path) -> Option<u64> {
     let mut remaining = None;
     let path = root.join(relative.strip_prefix("/").unwrap_or(relative));
     for dir in path.ancestors().take_while(|p| p.starts_with(root)) {
-        if let Some(used) = number(dir, "memory.current") {
-            for file in ["memory.high", "memory.max"] {
+        let usage = number(dir, "memory.current").or_else(|| number(dir, "memory.usage_in_bytes"));
+        if let Some(used) = usage {
+            for file in ["memory.high", "memory.max", "memory.limit_in_bytes"] {
                 if let Some(limit) = number(dir, file) {
                     remaining = Some(
                         remaining
@@ -64,10 +65,23 @@ impl MemorySnapshot {
             Some(cap.saturating_sub(field(&status, "VmSize:")?))
         });
         let groups = fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
-        let group_remaining = groups.lines().find_map(|line| {
-            let name = line.strip_prefix("0::")?;
-            group_remaining(Path::new("/sys/fs/cgroup"), Path::new(name))
-        });
+        let group_remaining = groups
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.splitn(3, ':');
+                fields.next()?;
+                let controllers = fields.next()?;
+                let relative = Path::new(fields.next()?);
+                let root = if controllers.is_empty() {
+                    Path::new("/sys/fs/cgroup")
+                } else if controllers.split(',').any(|x| x == "memory") {
+                    Path::new("/sys/fs/cgroup/memory")
+                } else {
+                    return None;
+                };
+                group_remaining(root, relative)
+            })
+            .min();
         Self {
             total: field(&info, "MemTotal:").unwrap_or_default(),
             available: field(&info, "MemAvailable:").or_else(|| field(&info, "MemFree:")),

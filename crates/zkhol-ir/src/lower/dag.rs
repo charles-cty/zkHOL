@@ -105,3 +105,74 @@ impl Dag {
         }
     }
 }
+
+/// Estimate expanded public trees before converting shared nodes into boxes.
+/// Saturation makes an exponentially shared term fail admission cheaply.
+pub(super) fn public_bytes(
+    k: &zkhol_hol::HolKernel,
+    exports: &[(String, zkhol_hol::ThmId)],
+) -> u64 {
+    use zkhol_hol::{HypSetKey, RuleTag, TermKey, TypeKey};
+    let mut types = Vec::<u64>::with_capacity(k.types.dag.len());
+    for (_, key, _) in k.types.dag.iter() {
+        let bytes = match key {
+            TypeKey::TVar { name_id, .. } => 128 + k.types.tvar_name(*name_id).len() as u64,
+            TypeKey::TCon { con_id, args } => args
+                .iter()
+                .fold(96 + k.types.tcon_info(*con_id).name.len() as u64, |s, a| {
+                    s.saturating_add(types[a.index()])
+                }),
+        };
+        types.push(bytes);
+    }
+    let mut total = 0u64;
+    for d in k.terms.declarations() {
+        total = total.saturating_add(types[d.poly_ty.index()]);
+    }
+    let mut terms = Vec::<u64>::with_capacity(k.terms.dag.len());
+    for (_, key, _) in k.terms.dag.iter() {
+        let ty = types[key.ty().index()];
+        let children = match *key {
+            TermKey::BVar { .. } => 0,
+            TermKey::Const { const_id, .. } => {
+                total = total.saturating_add(ty);
+                k.terms.const_info(const_id).name.len() as u64
+            }
+            TermKey::FVar { name_id, .. } => k.terms.var_name(name_id).len() as u64,
+            TermKey::Comb { func, arg, .. } => {
+                terms[func.index()].saturating_add(terms[arg.index()])
+            }
+            TermKey::Abs {
+                binder_ty, body, ..
+            } => types[binder_ty.index()].saturating_add(terms[body.index()]),
+        };
+        terms.push(ty.saturating_add(children).saturating_add(160));
+    }
+    let mut hyps = Vec::<u64>::with_capacity(k.hyps.dag.len());
+    for (_, key, _) in k.hyps.dag.iter() {
+        hyps.push(match *key {
+            HypSetKey::Empty => 0,
+            HypSetKey::Cons { head, tail } => {
+                terms[head.index()].saturating_add(hyps[tail.index()])
+            }
+        });
+    }
+    for (_, id) in exports {
+        let thm = k.get_thm(*id);
+        total = total
+            .saturating_add(terms[thm.concl.index()])
+            .saturating_add(hyps[thm.hyps.index()]);
+    }
+    for (_, id) in k.axioms_used() {
+        total = total.saturating_add(terms[k.get_thm(*id).concl.index()]);
+    }
+    for step in k.steps() {
+        if matches!(step.rule, RuleTag::DefineType | RuleTag::DefineConst) {
+            total = total.saturating_add(terms[step.concl.index()]);
+            if step.rule == RuleTag::DefineType {
+                total = total.saturating_add(terms[k.get_thm(step.prem1).concl.index()]);
+            }
+        }
+    }
+    total.saturating_mul(3)
+}

@@ -154,6 +154,10 @@ impl RelationalIrProgram {
                 .saturating_mul(512),
             );
         let _scratch = budget.try_reserve(scratch, "IR lookup planning")?;
+        let _public = budget.try_reserve(
+            dag::public_bytes(kernel, exported),
+            "expanded public statement",
+        )?;
         let exported_set: HashSet<u32> = exported.iter().map(|(_, tid)| tid.raw()).collect();
 
         let mut dag = dag::Dag::default();

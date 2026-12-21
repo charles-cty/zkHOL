@@ -29,6 +29,15 @@ pub struct Reservation {
     resident: bool,
 }
 impl Reservation {
+    /// Transfer part of a pending reservation to the resident table account.
+    pub(crate) fn charge_table(&mut self, bytes: u64) {
+        assert!(!self.resident && self.bytes >= bytes);
+        let _lock = self.budget.gate.lock();
+        self.bytes -= bytes;
+        self.budget.reserved.fetch_sub(bytes, Ordering::AcqRel);
+        self.budget.record_ram_alloc(bytes);
+    }
+
     /// The bytes now exist and are visible in the next RSS sample.
     pub fn mark_resident(&mut self) {
         if !self.resident {
@@ -223,7 +232,9 @@ impl MemoryBudget {
     pub fn record_ram_alloc(&self, bytes: u64) {
         let new_live = self.live_ram_bytes.fetch_add(bytes, Ordering::Relaxed) + bytes;
         self.peak_committed.fetch_max(
-            new_live.saturating_add(self.reserved.load(Ordering::Acquire)),
+            new_live
+                .saturating_add(self.reserved.load(Ordering::Acquire))
+                .saturating_add(self.resident.load(Ordering::Acquire)),
             Ordering::Relaxed,
         );
         let mut cur_peak = self.peak_ram_bytes.load(Ordering::Relaxed);

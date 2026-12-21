@@ -1,5 +1,4 @@
 use crate::budget::MemoryBudget;
-const BLOCK: usize = 4096;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -8,6 +7,25 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tempfile::TempDir;
 use thiserror::Error;
 use zkhol_field::BabyBear;
+
+const BLOCK: usize = 4096;
+
+fn memory_backed(path: &Path) -> bool {
+    let Ok(mounts) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return false;
+    };
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+    mounts
+        .lines()
+        .filter_map(|line| {
+            let (left, right) = line.split_once(" - ")?;
+            let mount = left.split_whitespace().nth(4)?.replace(r"\040", " ");
+            path.starts_with(&mount)
+                .then_some((mount.len(), right.split_whitespace().next()?))
+        })
+        .max_by_key(|(len, _)| *len)
+        .is_some_and(|(_, fs)| matches!(fs, "tmpfs" | "ramfs"))
+}
 
 #[derive(Error, Debug)]
 pub enum SsdError {
@@ -45,15 +63,29 @@ pub struct SsdStreamStore {
     root_dir: PathBuf,
     _temp_guard: Option<TempDir>,
     next_id: AtomicU64,
+    memory_backed: bool,
     budget: Arc<MemoryBudget>,
 }
 
 impl SsdStreamStore {
     /// Create an SSD spill store backed by an OS-managed temporary directory (cleaned up on drop).
     pub fn new_temp(budget: Arc<MemoryBudget>) -> Result<Self, SsdError> {
-        let dir = tempfile::Builder::new().prefix("zkhol_ssd_").tempdir()?;
+        let mut base = std::env::var_os("ZKHOL_SPILL_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        if std::env::var_os("ZKHOL_SPILL_DIR").is_none()
+            && memory_backed(&base)
+            && Path::new("/var/tmp").is_dir()
+            && !memory_backed(Path::new("/var/tmp"))
+        {
+            base = PathBuf::from("/var/tmp");
+        }
+        let dir = tempfile::Builder::new()
+            .prefix("zkhol_ssd_")
+            .tempdir_in(base)?;
         let root_dir = dir.path().to_path_buf();
         Ok(Self {
+            memory_backed: memory_backed(&root_dir),
             root_dir,
             _temp_guard: Some(dir),
             next_id: AtomicU64::new(1),
@@ -65,6 +97,7 @@ impl SsdStreamStore {
     pub fn new_at_dir(dir: impl AsRef<Path>, budget: Arc<MemoryBudget>) -> Result<Self, SsdError> {
         std::fs::create_dir_all(dir.as_ref())?;
         Ok(Self {
+            memory_backed: memory_backed(dir.as_ref()),
             root_dir: dir.as_ref().to_path_buf(),
             _temp_guard: None,
             next_id: AtomicU64::new(1),
@@ -78,6 +111,12 @@ impl SsdStreamStore {
 
     /// Spill a slice of BabyBear field elements to SSD with CRC32 checksum.
     pub fn write_column(&self, tag: &str, data: &[BabyBear]) -> Result<DiskHandle, SsdError> {
+        if self.memory_backed {
+            return Err(std::io::Error::other(
+                "RAM-backed spill directory. Set ZKHOL_SPILL_DIR to a disk-backed directory",
+            )
+            .into());
+        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let safe_tag: String = tag
             .chars()
