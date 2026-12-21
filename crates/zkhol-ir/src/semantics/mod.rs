@@ -150,44 +150,49 @@ fn key(bus: B, values: &[Ext4]) -> (B, Vec<u32>) {
 }
 
 #[cfg(feature = "lowering")]
-pub(crate) fn plan(seg: &mut [IrSegment]) {
-    let mut reads = HashMap::<_, u32>::new();
-    for segment in seg.iter() {
-        for (k, t) in &segment.tables {
-            if slot_count(*k) == 0 {
-                continue;
+pub(crate) type Reads = HashMap<(B, Vec<u32>), u32>;
+
+#[cfg(feature = "lowering")]
+pub(crate) fn count(segment: &IrSegment, reads: &mut Reads) {
+    for (k, t) in &segment.tables {
+        if slot_count(*k) == 0 {
+            continue;
+        }
+        for i in 0..t.num_rows() {
+            if t.col_slice(0).unwrap()[i].is_zero() {
+                break;
             }
-            for i in 0..t.num_rows() {
-                if t.col_slice(0).unwrap()[i].is_zero() {
-                    break;
+            let r: Vec<_> = t.get_row(i).into_iter().map(Ext4::from_base).collect();
+            links(*k, &r, &mut |bus, g, v, flow| {
+                if matches!(flow, Flow::Read)
+                    && !g.is_zero()
+                    && matches!(
+                        bus,
+                        B::Rom
+                            | B::MapStart
+                            | B::TermSymbol
+                            | B::Binding
+                            | B::Resolve
+                            | B::TypeImage
+                            | B::TypeShape
+                            | B::Variable
+                            | B::HypOp
+                            | B::HypStruct
+                            | B::SortCheck
+                            | B::Range8
+                    )
+                {
+                    *reads.entry(key(bus, v)).or_default() += 1;
                 }
-                let r: Vec<_> = t.get_row(i).into_iter().map(Ext4::from_base).collect();
-                links(*k, &r, &mut |bus, g, v, flow| {
-                    if matches!(flow, Flow::Read)
-                        && !g.is_zero()
-                        && matches!(
-                            bus,
-                            B::Rom
-                                | B::MapStart
-                                | B::TermSymbol
-                                | B::Binding
-                                | B::Resolve
-                                | B::TypeImage
-                                | B::TypeShape
-                                | B::Variable
-                                | B::HypOp
-                                | B::HypStruct
-                                | B::SortCheck
-                                | B::Range8
-                        )
-                    {
-                        *reads.entry(key(bus, v)).or_default() += 1;
-                    }
-                });
-            }
+            });
         }
     }
-    for (k, t) in &mut seg[0].tables {
+}
+
+#[cfg(feature = "lowering")]
+pub(crate) fn plan(first: &mut IrSegment, mut reads: Reads) {
+    count(first, &mut reads);
+    for (k, t) in &mut first.tables {
         if !matches!(
             k,
             K::TypeTable

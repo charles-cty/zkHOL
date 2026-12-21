@@ -41,6 +41,7 @@ pub struct MemoryBudget {
     reserved: AtomicU64,
     peak_committed: AtomicU64,
     gate: Mutex<()>,
+    sample: Mutex<Option<(std::time::Instant, MemorySnapshot)>>,
     max_vram_bytes: u64,
     live_ram_bytes: AtomicU64,
     peak_ram_bytes: AtomicU64,
@@ -83,6 +84,7 @@ impl MemoryBudget {
             reserved: AtomicU64::default(),
             peak_committed: AtomicU64::default(),
             gate: Mutex::new(()),
+            sample: Mutex::new(None),
             max_vram_bytes,
             live_ram_bytes: AtomicU64::new(0),
             peak_ram_bytes: AtomicU64::new(0),
@@ -126,7 +128,14 @@ impl MemoryBudget {
     }
 
     pub fn available(&self) -> u64 {
-        self.remaining(MemorySnapshot::read())
+        let mut sample = self.sample.lock();
+        let (when, os) =
+            sample.get_or_insert_with(|| (std::time::Instant::now(), MemorySnapshot::read()));
+        if when.elapsed() >= std::time::Duration::from_millis(2) {
+            *os = MemorySnapshot::read();
+            *when = std::time::Instant::now();
+        }
+        self.remaining(*os)
     }
 
     pub fn try_reserve(

@@ -139,6 +139,67 @@ pub struct SoaTable {
 }
 
 impl SoaTable {
+    pub fn try_new(
+        name: impl Into<String>,
+        col_names: Vec<String>,
+        capacity: usize,
+        budget: Arc<MemoryBudget>,
+    ) -> Result<Self, SsdError> {
+        let mut table = Self::new(name, col_names, 0, budget);
+        table.ensure_capacity(capacity)?;
+        Ok(table)
+    }
+
+    fn ensure_capacity(&mut self, rows: usize) -> Result<(), SsdError> {
+        let Some(ColumnResidency::InRam(first)) = self.columns.first() else {
+            return Err(SsdError::InvalidColumn);
+        };
+        let needed = rows.div_ceil(16);
+        if first.blocks.capacity() >= needed {
+            return Ok(());
+        }
+        let target = needed
+            .checked_next_power_of_two()
+            .ok_or(SsdError::InvalidColumn)?;
+        let total = (target as u64)
+            .checked_mul(64)
+            .and_then(|v| v.checked_mul(self.columns.len() as u64))
+            .ok_or(SsdError::InvalidColumn)?;
+        let _permit = self
+            .budget
+            .try_reserve(total.saturating_sub(self.tracked_ram_bytes), &self.name)?;
+        for col in &mut self.columns {
+            let ColumnResidency::InRam(c) = col else {
+                return Err(SsdError::InvalidColumn);
+            };
+            let before = c.byte_len();
+            c.blocks
+                .try_reserve_exact(target - c.blocks.len())
+                .map_err(std::io::Error::other)?;
+            let added = c.byte_len() - before;
+            self.tracked_ram_bytes += added;
+            self.budget.record_ram_alloc(added);
+        }
+        Ok(())
+    }
+
+    pub fn try_push_row(&mut self, row: &[BabyBear]) -> Result<(), SsdError> {
+        self.ensure_capacity(self.num_rows + 1)?;
+        self.push_row(row);
+        Ok(())
+    }
+
+    pub fn try_pad(&mut self, min_rows: usize) -> Result<(), SsdError> {
+        self.ensure_capacity(
+            self.num_rows
+                .max(min_rows)
+                .checked_next_power_of_two()
+                .ok_or(SsdError::InvalidColumn)?,
+        )?;
+        self.pad_to_power_of_two(min_rows);
+        Ok(())
+    }
+
     pub fn new(
         name: impl Into<String>,
         col_names: Vec<String>,

@@ -4,6 +4,7 @@ use hashbrown::{HashMap, HashSet};
 use std::sync::Arc;
 use zkhol_compute::ComputeTrace;
 use zkhol_hol::{HolKernel, HypSetKey, RuleTag, SortWitnessKind, SubstKind as S, TermKey, TypeKey};
+use zkhol_store::SsdError;
 use zkhol_store::{MemoryBudget, NodeId as Id, SoaTable};
 
 pub(crate) struct Lowering {
@@ -20,18 +21,18 @@ impl Lowering {
         statement: &crate::PublicStatement,
         traces: &[ComputeTrace],
         budget: Arc<MemoryBudget>,
-    ) -> Self {
+    ) -> Result<Self, SsdError> {
         let public = &statement.semantics;
         let tables = K::ALL
             .into_iter()
             .skip(K::Rom as usize)
             .map(|kind| {
-                (
+                Ok((
                     kind,
-                    SoaTable::new(kind.name(), kind.col_names(), 8, budget.clone()),
-                )
+                    SoaTable::try_new(kind.name(), kind.col_names(), 8, budget.clone())?,
+                ))
             })
-            .collect();
+            .collect::<Result<_, SsdError>>()?;
         let checks = k
             .sorts
             .witnesses()
@@ -47,11 +48,11 @@ impl Lowering {
             seen: HashSet::new(),
         };
         for r in public.facts(&statement.theory).unwrap_or_default() {
-            this.push(K::Rom, &r);
+            this.push(K::Rom, &r)?;
         }
         for (call, trace) in public.calls.iter().zip(traces) {
             for r in vm::fill(call, trace) {
-                this.push(K::Execution, &r);
+                this.push(K::Execution, &r)?;
             }
         }
         let mut maps = HashMap::new();
@@ -93,7 +94,7 @@ impl Lowering {
                     } else {
                         r[m::END] = F::ONE;
                     }
-                    this.push(K::Binding, &r);
+                    this.push(K::Binding, &r)?;
                 }
                 a
             };
@@ -112,14 +113,14 @@ impl Lowering {
                     w.aux_param,
                     k.terms.type_of(w.src_term),
                     k.terms.type_of(w.dst_term),
-                );
+                )?;
                 if let (TermKey::Abs { binder_ty: x, .. }, TermKey::Abs { binder_ty: y, .. }) =
                     (k.terms.get(w.src_term), k.terms.get(w.dst_term))
                 {
-                    this.type_image(k, addr, w.aux_param, *x, *y);
+                    this.type_image(k, addr, w.aux_param, *x, *y)?;
                 }
             } else if matches!(k.terms.get(w.src_term), TermKey::FVar { .. }) {
-                this.resolve(addr, 3, w.src_term, w.dst_term);
+                this.resolve(addr, 3, w.src_term, w.dst_term)?;
             }
         }
         // Kernel traversals are postorder: one per premise hypothesis,
@@ -144,7 +145,7 @@ impl Lowering {
             row[i::EMPTY] = F::ONE;
             row[i::SRC] = F::ONE;
             row[i::DST] = F::ONE;
-            this.push(K::HypImage, &row);
+            this.push(K::HypImage, &row)?;
             row[i::EMPTY] = F::ZERO;
             let mut acc = k.hyps.empty;
             for (j, (set, head, tail)) in chain.into_iter().rev().enumerate() {
@@ -177,21 +178,23 @@ impl Lowering {
                 row[i::HEAD] = F::new(head.raw());
                 row[i::TAIL] = F::new(tail.raw());
                 row[i::RESULT] = F::new(dst.raw());
-                this.push(K::HypImage, &row);
+                this.push(K::HypImage, &row)?;
             }
         }
-        this
+        Ok(this)
     }
     fn table(&mut self, k: K) -> &mut SoaTable {
         &mut self.tables[k as usize - K::Rom as usize].1
     }
-    fn push(&mut self, k: K, r: &[F]) {
-        self.table(k).push_row(r);
+    fn push(&mut self, k: K, r: &[F]) -> Result<(), SsdError> {
+        self.table(k).try_push_row(r)?;
+        Ok(())
     }
-    pub fn arithmetic(&mut self, r: &[F]) {
+    pub fn arithmetic(&mut self, r: &[F]) -> Result<(), SsdError> {
         for n in vm::naturals(r) {
-            self.push(K::NatEquation, &n);
+            self.push(K::NatEquation, &n)?;
         }
+        Ok(())
     }
     pub fn needs_bytes(&mut self) -> bool {
         self.table(K::NatEquation).num_rows() > 0
@@ -201,9 +204,9 @@ impl Lowering {
                 .unwrap()
                 .contains(&F::ONE)
     }
-    fn resolve(&mut self, addr: u32, kind: u32, src: Id, dst: Id) {
+    fn resolve(&mut self, addr: u32, kind: u32, src: Id, dst: Id) -> Result<(), SsdError> {
         if !self.seen.insert((addr, kind, src, dst)) {
-            return;
+            return Ok(());
         }
         let mut pos = addr;
         loop {
@@ -223,16 +226,24 @@ impl Lowering {
                     r[q::INV] = diff.inv();
                 }
             }
-            self.push(K::Resolve, &r);
+            self.push(K::Resolve, &r)?;
             if r[q::MORE].is_zero() {
                 break;
             }
             pos += 1;
         }
+        Ok(())
     }
-    fn type_image(&mut self, k: &HolKernel, addr: u32, len: u32, src: Id, dst: Id) {
+    fn type_image(
+        &mut self,
+        k: &HolKernel,
+        addr: u32,
+        len: u32,
+        src: Id,
+        dst: Id,
+    ) -> Result<(), SsdError> {
         if !self.seen.insert((addr, 0, src, dst)) {
-            return;
+            return Ok(());
         }
         let mut r = [F::ZERO; u::WIDTH];
         r[0] = F::ONE;
@@ -245,7 +256,7 @@ impl Lowering {
                 r[u::TV] = F::ONE;
                 r[u::SORT] = F::new(sort_id.raw());
                 (r[u::LO], r[u::HI]) = symbol_fingerprint(k.types.tvar_name(*name_id));
-                self.resolve(addr, 4, src, dst);
+                self.resolve(addr, 4, src, dst)?;
             }
             TypeKey::TCon { con_id, args } => {
                 let info = k.types.tcon_info(*con_id);
@@ -257,14 +268,20 @@ impl Lowering {
                         r[u::HAS0 + j] = F::ONE;
                         r[u::A + j] = F::new(x.raw());
                         r[u::X + j] = F::new(y.raw());
-                        self.type_image(k, addr, len, x, y);
+                        self.type_image(k, addr, len, x, y)?;
                     }
                 }
             }
         }
-        self.push(K::TypeImage, &r);
+        self.push(K::TypeImage, &r)?;
+        Ok(())
     }
-    pub fn sort(&mut self, k: &HolKernel, w: &zkhol_hol::SortWitness, r: &mut [F]) {
+    pub fn sort(
+        &mut self,
+        k: &HolKernel,
+        w: &zkhol_hol::SortWitness,
+        r: &mut [F],
+    ) -> Result<(), SsdError> {
         match &w.kind {
             SortWitnessKind::TopSort => {}
             SortWitnessKind::TVarSubsort { .. } => {
@@ -304,9 +321,10 @@ impl Lowering {
                     part[p::SINGLE] = F::new(k.sorts.witnesses()[sub as usize - 1].sort_id.raw());
                     part[p::SUB_WID] = F::new(sub);
                     part[p::LAST] = F::from(j == 0);
-                    self.push(K::SortPart, &part);
+                    self.push(K::SortPart, &part)?;
                 }
             }
         }
+        Ok(())
     }
 }

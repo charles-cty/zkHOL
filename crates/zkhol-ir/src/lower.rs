@@ -17,7 +17,7 @@ use zkhol_hol::{
     HolKernel, HypOpKind, HypSetKey, RuleTag, SortWitnessKind, SubstKind, TCON_FUN, TermId,
     TermKey, ThmId, TypeKey,
 };
-use zkhol_store::{MemoryBudget, SoaTable};
+use zkhol_store::{MemoryBudget, SoaTable, SsdError, SsdStreamStore};
 
 /// Self-contained Relational SSA IR segment bounded in proof-rule row count.
 #[derive(Debug)]
@@ -123,6 +123,37 @@ impl RelationalIrProgram {
         max_segment_rows: usize,
         budget: Arc<MemoryBudget>,
     ) -> Self {
+        Self::try_lower(
+            kernel,
+            compute_traces,
+            exported,
+            max_segment_rows,
+            budget,
+            None,
+        )
+        .expect("IR lowering failed. Use try_lower for fallible allocation")
+    }
+
+    pub fn try_lower(
+        kernel: &HolKernel,
+        compute_traces: &[ComputeTrace],
+        exported: &[(String, ThmId)],
+        max_segment_rows: usize,
+        budget: Arc<MemoryBudget>,
+        ssd: Option<&SsdStreamStore>,
+    ) -> Result<Self, SsdError> {
+        let base_nodes = kernel.types.dag.len() + kernel.terms.dag.len() + kernel.hyps.dag.len();
+        let scratch = (kernel.steps().len() as u64)
+            .saturating_mul(96)
+            .saturating_add((base_nodes as u64).saturating_mul(256))
+            .saturating_add(
+                (compute_traces
+                    .iter()
+                    .map(|t| t.rows.len() as u64)
+                    .sum::<u64>())
+                .saturating_mul(512),
+            );
+        let _scratch = budget.try_reserve(scratch, "IR lookup planning")?;
         let exported_set: HashSet<u32> = exported.iter().map(|(_, tid)| tid.raw()).collect();
 
         let mut dag = dag::Dag::default();
@@ -130,7 +161,7 @@ impl RelationalIrProgram {
         let normalized = statement.semantics.binary_kernel(kernel);
         let kernel = normalized.as_ref().unwrap_or(kernel);
         let mut extra =
-            crate::semantics::Lowering::new(kernel, &statement, compute_traces, budget.clone());
+            crate::semantics::Lowering::new(kernel, &statement, compute_traces, budget.clone())?;
 
         // ---------------------------------------------------------------------
         // Pass 1: Collect ALL cross-table consumers so every provider table gets
@@ -427,23 +458,29 @@ impl RelationalIrProgram {
             total_steps.div_ceil(seg_cap)
         };
 
+        let _metadata = budget.try_reserve(
+            (num_segments as u64).saturating_mul(8192),
+            "segment metadata",
+        )?;
         let mut segments = Vec::with_capacity(num_segments);
+        let mut reads = crate::semantics::Reads::new();
+        let mut spilling = false;
 
         for seg_idx in 0..num_segments {
             let step_start = seg_idx * seg_cap;
-            let step_end = ((seg_idx + 1) * seg_cap).min(total_steps);
+            let step_end = step_start.saturating_add(seg_cap).min(total_steps);
             let include_base = seg_idx == 0;
 
             let mut tables: Vec<(ChipKind, SoaTable)> = Vec::new();
 
-            // 1. TypeTable
-            let mut type_tbl = SoaTable::new(
-                format!("seg{seg_idx}_TypeTable"),
-                ChipKind::TypeTable.col_names(),
-                64,
-                budget.clone(),
-            );
             if include_base {
+                // 1. TypeTable
+                let mut type_tbl = SoaTable::try_new(
+                    format!("seg{seg_idx}_TypeTable"),
+                    ChipKind::TypeTable.col_names(),
+                    64,
+                    budget.clone(),
+                )?;
                 for (id, key, _) in kernel.types.dag.iter() {
                     let bmult = *type_dig_consumers.get(&id.raw()).unwrap_or(&0);
                     let fmult = *fun_type_consumers.get(&id.raw()).unwrap_or(&0);
@@ -485,20 +522,18 @@ impl RelationalIrProgram {
                         }
                     }
                     dag.push_type(&row);
-                    type_tbl.push_row(&row);
+                    type_tbl.try_push_row(&row)?;
                 }
-            }
-            type_tbl.pad_to_power_of_two(8);
-            tables.push((ChipKind::TypeTable, type_tbl));
+                type_tbl.try_pad(8)?;
+                tables.push((ChipKind::TypeTable, type_tbl));
 
-            // 2. TermTable
-            let mut term_tbl = SoaTable::new(
-                format!("seg{seg_idx}_TermTable"),
-                ChipKind::TermTable.col_names(),
-                64,
-                budget.clone(),
-            );
-            if include_base {
+                // 2. TermTable
+                let mut term_tbl = SoaTable::try_new(
+                    format!("seg{seg_idx}_TermTable"),
+                    ChipKind::TermTable.col_names(),
+                    64,
+                    budget.clone(),
+                )?;
                 for (id, key, meta) in kernel.terms.dag.iter() {
                     let bmult = *term_dig_consumers.get(&id.raw()).unwrap_or(&0);
                     let smult = *term_struct_consumers.get(&id.raw()).unwrap_or(&0);
@@ -556,20 +591,18 @@ impl RelationalIrProgram {
                         }
                     }
                     dag.push_term(&row);
-                    term_tbl.push_row(&row);
+                    term_tbl.try_push_row(&row)?;
                 }
-            }
-            term_tbl.pad_to_power_of_two(8);
-            tables.push((ChipKind::TermTable, term_tbl));
+                term_tbl.try_pad(8)?;
+                tables.push((ChipKind::TermTable, term_tbl));
 
-            // 3. EqTable (7 cols)
-            let mut eq_tbl = SoaTable::new(
-                format!("seg{seg_idx}_EqTable"),
-                ChipKind::EqTable.col_names(),
-                32,
-                budget.clone(),
-            );
-            if include_base {
+                // 3. EqTable (7 cols)
+                let mut eq_tbl = SoaTable::try_new(
+                    format!("seg{seg_idx}_EqTable"),
+                    ChipKind::EqTable.col_names(),
+                    32,
+                    budget.clone(),
+                )?;
                 for r in &eq_rows {
                     let mult = *eq_consumers.get(&r.eq_term_id).unwrap_or(&0);
                     let mut row = [BabyBear::ZERO; 7];
@@ -580,20 +613,18 @@ impl RelationalIrProgram {
                     row[eq_cols::LHS_ID] = BabyBear::from_u64(r.lhs_id as u64);
                     row[eq_cols::RHS_ID] = BabyBear::from_u64(r.rhs_id as u64);
                     row[eq_cols::EQ_MULT] = BabyBear::from_u64(mult as u64);
-                    eq_tbl.push_row(&row);
+                    eq_tbl.try_push_row(&row)?;
                 }
-            }
-            eq_tbl.pad_to_power_of_two(8);
-            tables.push((ChipKind::EqTable, eq_tbl));
+                eq_tbl.try_pad(8)?;
+                tables.push((ChipKind::EqTable, eq_tbl));
 
-            // 4. HypSetTable
-            let mut hyp_tbl = SoaTable::new(
-                format!("seg{seg_idx}_HypSetTable"),
-                ChipKind::HypSetTable.col_names(),
-                32,
-                budget.clone(),
-            );
-            if include_base {
+                // 4. HypSetTable
+                let mut hyp_tbl = SoaTable::try_new(
+                    format!("seg{seg_idx}_HypSetTable"),
+                    ChipKind::HypSetTable.col_names(),
+                    32,
+                    budget.clone(),
+                )?;
                 for (id, key, _) in kernel.hyps.dag.iter() {
                     let dmult = *hyp_dig_consumers.get(&id.raw()).unwrap_or(&0);
                     let mut row = [BabyBear::ZERO; hyp_cols::WIDTH];
@@ -613,23 +644,21 @@ impl RelationalIrProgram {
                         }
                     }
                     dag.push_hyp(&row);
-                    hyp_tbl.push_row(&row);
+                    hyp_tbl.try_push_row(&row)?;
                 }
                 for (_, row) in &unique_hyp_ops {
-                    hyp_tbl.push_row(row);
+                    hyp_tbl.try_push_row(row)?;
                 }
-            }
-            hyp_tbl.pad_to_power_of_two(8);
-            tables.push((ChipKind::HypSetTable, hyp_tbl));
+                hyp_tbl.try_pad(8)?;
+                tables.push((ChipKind::HypSetTable, hyp_tbl));
 
-            // 5. SortClassTable
-            let mut sort_tbl = SoaTable::new(
-                format!("seg{seg_idx}_SortClassTable"),
-                ChipKind::SortClassTable.col_names(),
-                16,
-                budget.clone(),
-            );
-            if include_base {
+                // 5. SortClassTable
+                let mut sort_tbl = SoaTable::try_new(
+                    format!("seg{seg_idx}_SortClassTable"),
+                    ChipKind::SortClassTable.col_names(),
+                    16,
+                    budget.clone(),
+                )?;
                 for w in kernel.sorts.witnesses() {
                     let (ktag, a0, a1) = match &w.kind {
                         SortWitnessKind::TopSort => (1u32, 0u32, 0u32),
@@ -653,21 +682,19 @@ impl RelationalIrProgram {
                     row[sort_cols::ARG0] = BabyBear::from_u64(a0 as u64);
                     row[sort_cols::ARG1] = BabyBear::from_u64(a1 as u64);
                     row[sort_cols::BUS_MULT] = BabyBear::ZERO;
-                    extra.sort(kernel, w, &mut row);
-                    sort_tbl.push_row(&row);
+                    extra.sort(kernel, w, &mut row)?;
+                    sort_tbl.try_push_row(&row)?;
                 }
-            }
-            sort_tbl.pad_to_power_of_two(8);
-            tables.push((ChipKind::SortClassTable, sort_tbl));
+                sort_tbl.try_pad(8)?;
+                tables.push((ChipKind::SortClassTable, sort_tbl));
 
-            // 6. SubstTable
-            let mut subst_tbl = SoaTable::new(
-                format!("seg{seg_idx}_SubstTable"),
-                ChipKind::SubstTable.col_names(),
-                16,
-                budget.clone(),
-            );
-            if include_base {
+                // 6. SubstTable
+                let mut subst_tbl = SoaTable::try_new(
+                    format!("seg{seg_idx}_SubstTable"),
+                    ChipKind::SubstTable.col_names(),
+                    16,
+                    budget.clone(),
+                )?;
                 // Each traversal emits one contiguous postorder group. Non-root
                 // occurrences are consumed once by their immediate parent, even
                 // when the same term occurs more than once in a shared DAG.
@@ -682,7 +709,7 @@ impl RelationalIrProgram {
                         if let Some(&addr) = extra.addr.get(&child.subst_id) {
                             row[subst_cols::SUBST_ID] = BabyBear::new(addr);
                         }
-                        subst_tbl.push_row(&row);
+                        subst_tbl.try_push_row(&row)?;
                     }
                     let mult = if root.kind == SubstKind::CloseFVar {
                         let key = (
@@ -703,19 +730,19 @@ impl RelationalIrProgram {
                     if let Some(&addr) = extra.addr.get(&root.subst_id) {
                         row[subst_cols::SUBST_ID] = BabyBear::new(addr);
                     }
-                    subst_tbl.push_row(&row);
+                    subst_tbl.try_push_row(&row)?;
                 }
-            }
-            subst_tbl.pad_to_power_of_two(8);
-            tables.push((ChipKind::SubstTable, subst_tbl));
+                subst_tbl.try_pad(8)?;
+                tables.push((ChipKind::SubstTable, subst_tbl));
 
-            // 7. ProofRuleTable
-            let mut proof_tbl = SoaTable::new(
+                // 7. ProofRuleTable
+            }
+            let mut proof_tbl = SoaTable::try_new(
                 format!("seg{seg_idx}_ProofRuleTable"),
                 ChipKind::ProofRuleTable.col_names(),
                 (step_end - step_start).max(16),
                 budget.clone(),
-            );
+            )?;
             for step in &kernel.steps()[step_start..step_end] {
                 let mut row = [BabyBear::ZERO; proof_cols::WIDTH];
                 for (prem, start) in [
@@ -948,19 +975,19 @@ impl RelationalIrProgram {
                 if matches!(step.rule, RuleTag::Inst | RuleTag::InstType) {
                     row[proof_cols::AUX1] = BabyBear::new(extra.addr[&step.aux1]);
                 }
-                proof_tbl.push_row(&row);
+                proof_tbl.try_push_row(&row)?;
             }
-            proof_tbl.pad_to_power_of_two(8);
+            proof_tbl.try_pad(8)?;
             tables.push((ChipKind::ProofRuleTable, proof_tbl));
 
-            // 8. ComputeTable
-            let mut comp_tbl = SoaTable::new(
-                format!("seg{seg_idx}_ComputeTable"),
-                ChipKind::ComputeTable.col_names(),
-                32,
-                budget.clone(),
-            );
             if include_base {
+                // 8. ComputeTable
+                let mut comp_tbl = SoaTable::try_new(
+                    format!("seg{seg_idx}_ComputeTable"),
+                    ChipKind::ComputeTable.col_names(),
+                    32,
+                    budget.clone(),
+                )?;
                 for trace in compute_traces {
                     for row in &trace.rows {
                         let mult = if row.is_top_bridge {
@@ -971,50 +998,70 @@ impl RelationalIrProgram {
                             0
                         };
                         let r = consumers.compute_row(row, mult);
-                        extra.arithmetic(&r);
-                        comp_tbl.push_row(&r);
+                        extra.arithmetic(&r)?;
+                        comp_tbl.try_push_row(&r)?;
                     }
                 }
-            }
-            comp_tbl.pad_to_power_of_two(8);
-            tables.push((ChipKind::ComputeTable, comp_tbl));
+                comp_tbl.try_pad(8)?;
+                tables.push((ChipKind::ComputeTable, comp_tbl));
 
-            // 9. The global byte histogram belongs to the base segment only.
-            let mut bytes = SoaTable::new(
-                format!("seg{seg_idx}_ByteTable"),
-                ChipKind::ByteTable.col_names(),
-                if include_base { 256 } else { 8 },
-                budget.clone(),
-            );
-            if include_base
-                && (!thm_consumers.is_empty()
+                // 9. The global byte histogram belongs to the base segment only.
+                let mut bytes = SoaTable::try_new(
+                    format!("seg{seg_idx}_ByteTable"),
+                    ChipKind::ByteTable.col_names(),
+                    256,
+                    budget.clone(),
+                )?;
+                if !thm_consumers.is_empty()
                     || extra.needs_bytes()
-                    || consumers.bytes.iter().any(|&n| n != 0))
-            {
-                for (value, &mult) in consumers.bytes.iter().enumerate() {
-                    bytes.push_row(&[BabyBear::ONE, BabyBear::from(value), BabyBear::new(mult)]);
+                    || consumers.bytes.iter().any(|&n| n != 0)
+                {
+                    for (value, &mult) in consumers.bytes.iter().enumerate() {
+                        bytes.try_push_row(&[
+                            BabyBear::ONE,
+                            BabyBear::from(value),
+                            BabyBear::new(mult),
+                        ])?;
+                    }
                 }
+                bytes.try_pad(8)?;
+                tables.push((ChipKind::ByteTable, bytes));
             }
-            bytes.pad_to_power_of_two(8);
-            tables.push((ChipKind::ByteTable, bytes));
-
-            segments.push(IrSegment {
+            let mut segment = IrSegment {
                 segment_id: seg_idx,
                 tables,
                 proof_step_range: (step_start, step_end),
-            });
+            };
+            if !include_base {
+                crate::semantics::count(&segment, &mut reads);
+                if let Some(store) = ssd {
+                    let free = budget.available();
+                    if free < budget.max_ram_bytes() / 3 {
+                        spilling = true;
+                    }
+                    if free > budget.max_ram_bytes() / 2 {
+                        spilling = false;
+                    }
+                    if spilling {
+                        for (_, table) in &mut segment.tables {
+                            table.spill_to_ssd(store)?;
+                        }
+                    }
+                }
+            }
+            segments.push(segment);
         }
 
         for (kind, mut table) in extra.tables {
-            table.pad_to_power_of_two(8);
+            table.try_pad(8)?;
             segments[0].tables.push((kind, table));
         }
-        crate::semantics::plan(&mut segments);
-        Self {
+        crate::semantics::plan(&mut segments[0], reads);
+        Ok(Self {
             segments,
             statement,
             dag,
-        }
+        })
     }
 
     /// Compute the canonical AST digests `H_zeta(node)` for all interned types, terms, and hyp sets.
@@ -1029,6 +1076,10 @@ impl RelationalIrProgram {
     /// Sanity-check exact global LogUp bus conservation across all tables and segments +
     /// PublicStatement (using the exact `eval_chip_logup_slots` formulas enforced by the STARK AIR!).
     pub fn verify_bus_conservation(&self) -> bool {
+        self.check_bus_conservation(None).unwrap_or(false)
+    }
+
+    pub fn check_bus_conservation(&self, ssd: Option<&SsdStreamStore>) -> Result<bool, SsdError> {
         let zeta = Ext4::new(
             BabyBear::new(101),
             BabyBear::new(202),
@@ -1049,30 +1100,56 @@ impl RelationalIrProgram {
         );
         let digs = self.compute_ast_digests(zeta);
         if !self.statement.validate() {
-            return false;
+            return Ok(false);
         }
         let mut total = self.statement.public_logup_sum(zeta, alpha, beta);
 
         for seg in &self.segments {
             for (chip, tbl) in &seg.tables {
-                let n = tbl.num_rows();
-                for r in 0..n {
-                    let row = tbl.get_row(r);
-                    if row[0].is_zero() {
-                        continue;
+                let mut row = vec![BabyBear::ZERO; tbl.num_cols()];
+                let mut main_ext = vec![Ext4::ZERO; tbl.num_cols()];
+                let mut denom = Vec::with_capacity(1024);
+                let mut mult = Vec::with_capacity(1024);
+                let mut batch = |denom: &mut Vec<Ext4>, mult: &mut Vec<Ext4>| {
+                    let inv = Ext4::batch_inverse(denom);
+                    for (i, m) in inv.into_iter().zip(mult.drain(..)) {
+                        total += m * i;
                     }
-                    let main_ext: Vec<Ext4> = row.iter().map(|&v| Ext4::from_base(v)).collect();
-                    let row_digs = digs.row_digests(*chip, &row);
-                    let slots = eval_chip_logup_slots(*chip, &main_ext, &row_digs, alpha, beta);
-                    for s in slots {
-                        if !s.gate.is_zero() && !s.mult.is_zero() {
-                            total += s.mult * s.denom.inv();
+                    denom.clear();
+                };
+                let mut invalid = false;
+                tbl.stream_row_tiles(ssd, 4096, |_, cols| {
+                    for r in 0..cols[0].len() {
+                        for (dst, col) in row.iter_mut().zip(cols) {
+                            *dst = col[r];
+                        }
+                        if row[0].is_zero() {
+                            continue;
+                        }
+                        for (dst, &v) in main_ext.iter_mut().zip(&row) {
+                            *dst = v.into();
+                        }
+                        let row_digs = digs.row_digests(*chip, &row);
+                        let slots = eval_chip_logup_slots(*chip, &main_ext, &row_digs, alpha, beta);
+                        for s in slots {
+                            if !s.gate.is_zero() && !s.mult.is_zero() {
+                                invalid |= s.denom.is_zero();
+                                denom.push(s.denom);
+                                mult.push(s.mult);
+                                if denom.len() >= 1024 {
+                                    batch(&mut denom, &mut mult);
+                                }
+                            }
                         }
                     }
+                })?;
+                if invalid {
+                    return Ok(false);
                 }
+                batch(&mut denom, &mut mult);
             }
         }
-        total.is_zero()
+        Ok(total.is_zero())
     }
 }
 
