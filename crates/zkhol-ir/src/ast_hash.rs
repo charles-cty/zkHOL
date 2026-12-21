@@ -196,13 +196,28 @@ impl PublicTypeAst {
                 )
             }
             PublicTypeAst::TCon { name, args } => {
-                let (slo, shi) = symbol_fingerprint(name);
+                let symbol = crate::semantics::spine::symbol(name, args.len());
+                let (slo, shi) = symbol_fingerprint(&symbol);
                 let d0 = args.first().map(|a| a.hash(zeta)).unwrap_or(Ext4::ZERO);
-                let d1 = args.get(1).map(|a| a.hash(zeta)).unwrap_or(Ext4::ZERO);
+                let mut rest = args.iter().skip(1).rev();
+                let mut d1 = rest.next().map(|a| a.hash(zeta)).unwrap_or(Ext4::ZERO);
+                if args.len() > 2 {
+                    let (lo, hi) = symbol_fingerprint("pair");
+                    for arg in rest {
+                        d1 = hash_tcon_fields(
+                            lo.into(),
+                            hi.into(),
+                            Ext4::from_u32(2),
+                            arg.hash(zeta),
+                            d1,
+                            zeta,
+                        );
+                    }
+                }
                 hash_tcon_fields(
                     Ext4::from_base(slo),
                     Ext4::from_base(shi),
-                    Ext4::from_u32(args.len() as u32),
+                    Ext4::from_u32(args.len().min(2) as u32),
                     d0,
                     d1,
                     zeta,

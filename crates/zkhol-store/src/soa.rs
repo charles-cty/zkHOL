@@ -253,6 +253,14 @@ impl SoaTable {
         }
     }
 
+    /// Fill lookup multiplicities prior to committing or spilling a table.
+    pub fn col_slice_mut(&mut self, col_idx: usize) -> Option<&mut [BabyBear]> {
+        match &mut self.columns[col_idx] {
+            ColumnResidency::InRam(c) => Some(c.as_mut_slice()),
+            ColumnResidency::Spilled(_) => None,
+        }
+    }
+
     /// Borrow all resident columns as slices (returns None if any column is spilled).
     pub fn all_col_slices(&self) -> Option<Vec<&[BabyBear]>> {
         self.columns

@@ -47,6 +47,8 @@ pub struct ComputeStepRow {
 /// Completed coprocessor evaluation trace linked to HOL+ proof step `COMPUTE_EVAL`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ComputeTrace {
+    pub program: CvProgram,
+    pub branches: Vec<bool>,
     pub trace_id: u32,
     pub fn_id: u32,
     pub fn_name: String,
@@ -67,6 +69,7 @@ pub struct CvEvaluator<'a> {
     trace_id: u32,
     max_steps: usize,
     next_call_id: u32,
+    branches: Vec<bool>,
 }
 
 impl<'a> CvEvaluator<'a> {
@@ -78,6 +81,7 @@ impl<'a> CvEvaluator<'a> {
             trace_id,
             max_steps,
             next_call_id: 1,
+            branches: Vec::new(),
         }
     }
 
@@ -103,6 +107,7 @@ impl<'a> CvEvaluator<'a> {
         }
         // Each evaluation produces an independent trace with root call 1.
         self.rows.clear();
+        self.branches.clear();
         self.next_call_id = 1;
         let fn_name = f.name.clone();
         let arg_ids: Vec<CvId> = arg_nums.iter().map(|&v| self.arena.num(v)).collect();
@@ -111,6 +116,8 @@ impl<'a> CvEvaluator<'a> {
         let out_num = self.arena.as_num(res_id);
 
         let trace = ComputeTrace {
+            program: self.program.clone(),
+            branches: std::mem::take(&mut self.branches),
             trace_id: self.trace_id,
             fn_id,
             fn_name,
@@ -320,9 +327,9 @@ impl<'a> CvEvaluator<'a> {
                     call_id,
                     fn_id,
                     CvOp::Pair,
-                    va.raw(),
-                    vb.raw(),
-                    pid.raw(),
+                    self.arena.as_num(va),
+                    self.arena.as_num(vb),
+                    0,
                     0,
                     0,
                     false,
@@ -339,9 +346,9 @@ impl<'a> CvEvaluator<'a> {
                     call_id,
                     fn_id,
                     CvOp::Fst,
-                    ve.raw(),
+                    self.arena.as_num(ve),
                     0,
-                    out.raw(),
+                    self.arena.as_num(out),
                     0,
                     0,
                     false,
@@ -358,9 +365,9 @@ impl<'a> CvEvaluator<'a> {
                     call_id,
                     fn_id,
                     CvOp::Snd,
-                    ve.raw(),
+                    self.arena.as_num(ve),
                     0,
-                    out.raw(),
+                    self.arena.as_num(out),
                     0,
                     0,
                     false,
@@ -370,11 +377,22 @@ impl<'a> CvEvaluator<'a> {
             CvExpr::IsPair(e) => {
                 let ve = self.eval_expr(call_id, fn_id, e, env)?;
                 let flag = self.arena.is_pair(ve) as u32;
-                self.emit(call_id, fn_id, CvOp::IsPair, ve.raw(), 0, flag, 0, 0, false)?;
+                self.emit(
+                    call_id,
+                    fn_id,
+                    CvOp::IsPair,
+                    self.arena.as_num(ve),
+                    0,
+                    flag,
+                    0,
+                    0,
+                    false,
+                )?;
                 Ok(self.arena.num(flag))
             }
             CvExpr::If(cond, then_e, else_e) => {
                 let vc = self.eval_expr(call_id, fn_id, cond, env)?;
+                self.branches.push(self.arena.as_num(vc) != 0);
                 if self.arena.as_num(vc) != 0 {
                     self.eval_expr(call_id, fn_id, then_e, env)
                 } else {

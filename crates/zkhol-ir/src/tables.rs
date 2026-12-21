@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-/// The 9 specialized relational SSA chips (tables) in the zero-trust zkHOL zkVM.
+/// Specialized relational SSA chips.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum ChipKind {
@@ -13,10 +13,11 @@ pub enum ChipKind {
     ProofRuleTable = 6,
     ComputeTable = 7,
     ByteTable = 8,
+    Rom, Binding, Resolve, TypeImage, HypImage, SortPart, Execution, NatEquation,
 }
 
 impl ChipKind {
-    pub const ALL: [ChipKind; 9] = [
+    pub const ALL: [ChipKind; 17] = [
         ChipKind::TypeTable,
         ChipKind::TermTable,
         ChipKind::EqTable,
@@ -26,6 +27,8 @@ impl ChipKind {
         ChipKind::ProofRuleTable,
         ChipKind::ComputeTable,
         ChipKind::ByteTable,
+        Self::Rom, Self::Binding, Self::Resolve, Self::TypeImage, Self::HypImage,
+        Self::SortPart, Self::Execution, Self::NatEquation,
     ];
 
     pub fn name(self) -> &'static str {
@@ -39,6 +42,9 @@ impl ChipKind {
             ChipKind::ProofRuleTable => "ProofRuleTable",
             ChipKind::ComputeTable => "ComputeTable",
             ChipKind::ByteTable => "ByteTable",
+            Self::Rom => "Rom", Self::Binding => "Binding", Self::Resolve => "Resolve",
+            Self::TypeImage => "TypeImage", Self::HypImage => "HypImage", Self::SortPart => "SortPart",
+            Self::Execution => "Execution", Self::NatEquation => "NatEquation",
         }
     }
 
@@ -51,30 +57,33 @@ impl ChipKind {
             ChipKind::HypSetTable => 3,    // d_self, d_head, d_tail
             ChipKind::SortClassTable => 1, // d_ty
             ChipKind::SubstTable => 2,     // d_src, d_dst
-            ChipKind::ProofRuleTable => 2, // d_hyps, d_concl
+            ChipKind::ProofRuleTable => 3, // d_hyps, d_concl, d_typedef_premise
             ChipKind::ComputeTable => 0,   // arithmetic + Range8 + ComputeCall + ComputeBridge
-            ChipKind::ByteTable => 0,      // fixed {0..=255} Range8 table
+            ChipKind::ByteTable => 0,
+            _ => 0,
         }
     }
 
     /// Number of in-row algebraically bound LogUp quotient slots `q_0 .. q_{K-1} ∈ F_{p^4}`.
-    pub const fn num_logup_slots(self) -> usize {
-        match self {
+    pub fn num_logup_slots(self) -> usize {
+        let base = match self {
             ChipKind::TypeTable => 4,
-            ChipKind::TermTable => 7,
+            ChipKind::TermTable => 8,
             ChipKind::EqTable => 4,
             ChipKind::HypSetTable => 15,
             ChipKind::SortClassTable => 2,
             ChipKind::SubstTable => 9,
-            ChipKind::ProofRuleTable => 19,
+            ChipKind::ProofRuleTable => 21,
             ChipKind::ComputeTable => 7,
             ChipKind::ByteTable => 1,
-        }
+            _ => 0,
+        };
+        base + crate::semantics::slot_count(self)
     }
 
     /// Total BabyBear columns in the auxiliary trace:
     ///   `4 * (num_aux_digests + num_logup_slots + 1 /* phi running sum */)`
-    pub const fn num_aux_cols(self) -> usize {
+    pub fn num_aux_cols(self) -> usize {
         4 * (self.num_aux_digests() + self.num_logup_slots() + 1)
     }
 
@@ -83,12 +92,12 @@ impl ChipKind {
             ChipKind::TypeTable => &[
                 "active", "type_id", "is_tvar", "is_tcon", "is_fun", "sym_lo", "sym_hi",
                 "sort_lo", "sort_hi", "arity", "arg0", "arg1", "has_arg0", "has_arg1",
-                "bus_mult", "fun_mult",
+                "bus_mult", "fun_mult", "sort_id", "shape_mult", "con_id",
             ],
             ChipKind::TermTable => &[
                 "active", "term_id", "is_bvar", "is_fvar", "is_const", "is_comb", "is_abs",
                 "tag_num", "ty_id", "sym_lo", "sym_hi", "arg0", "arg1", "func_or_body_ty",
-                "arg_ty", "fv_fp", "bus_mult", "struct_mult",
+                "arg_ty", "fv_fp", "bus_mult", "struct_mult", "variable_mult", "symbol_mult",
             ],
             ChipKind::EqTable => &[
                 "active", "eq_term_id", "eq_app_id", "eq_const_id", "lhs_id", "rhs_id", "eq_mult",
@@ -107,6 +116,7 @@ impl ChipKind {
             ChipKind::SortClassTable => &[
                 "active", "witness_id", "type_id", "sort_id", "kind_tag",
                 "k_top", "k_tvar", "k_arity", "k_conj", "arg0", "arg1", "bus_mult",
+                "sym_lo", "sym_hi", "has0", "has1", "ty0", "ty1", "req0", "req1", "w0", "w1", "class", "arity_id",
             ],
             ChipKind::SubstTable => &[
                 "active", "subst_id", "kind_tag", "src_term", "dst_term", "aux_param", "depth",
@@ -120,7 +130,7 @@ impl ChipKind {
                 // Structural TermStruct witnesses for src & dst
                 "src_tag", "src_a0", "src_a1", "dst_tag", "dst_a0", "dst_a1",
                 "has_dst_ts", "has_sub0", "has_sub1",
-                "src_bvar", "src_fvar", "name_inv", "type_inv", "diff_b0", "diff_b1", "has_diff",
+                "src_bvar", "src_fvar", "name_inv", "type_inv", "diff_b0", "diff_b1", "has_diff", "sym_lo", "sym_hi",
             ],
             ChipKind::ProofRuleTable => &[
                 "active", "thm_id", "hyps_id", "concl_id", "concl_ty",
@@ -134,6 +144,7 @@ impl ChipKind {
                 "thm_mult", "is_exported", "has_prem1", "has_prem2", "has_concl_eq",
                 "has_p1_eq", "has_p2_eq", "has_hyp_op1", "has_hyp_op2", "has_ts1",
                 "has_ts2", "has_subst",
+                "gap1_0", "gap1_1", "gap1_2", "gap1_3", "gap2_0", "gap2_1", "gap2_2", "gap2_3",
             ],
             ChipKind::ComputeTable => &[
                 "active", "trace_id", "step", "call_id", "fn_id", "op_tag",
@@ -144,6 +155,7 @@ impl ChipKind {
                 "is_mod", "div_inv", "is_const", "is_pair", "is_fst", "is_snd", "is_pair_test",
             ],
             ChipKind::ByteTable => &["active", "val", "mult"],
+            _ => crate::semantics::names(self),
         };
         names.iter().map(|s| (*s).to_string()).collect()
     }
@@ -153,7 +165,7 @@ impl ChipKind {
     }
 }
 
-/// Column index constants for `TypeTable` (16 columns).
+/// Column index constants for `TypeTable`.
 pub mod type_cols {
     pub const ACTIVE: usize = 0;
     pub const TYPE_ID: usize = 1;
@@ -171,9 +183,12 @@ pub mod type_cols {
     pub const HAS_ARG1: usize = 13;
     pub const BUS_MULT: usize = 14;
     pub const FUN_MULT: usize = 15;
+    pub const SORT_ID: usize = 16;
+    pub const SHAPE_MULT: usize = 17;
+    pub const CON_ID: usize = 18;
 }
 
-/// Column index constants for `TermTable` (18 columns).
+/// Column index constants for `TermTable`.
 pub mod term_cols {
     pub const ACTIVE: usize = 0;
     pub const TERM_ID: usize = 1;
@@ -193,6 +208,8 @@ pub mod term_cols {
     pub const FV_FP: usize = 15;
     pub const BUS_MULT: usize = 16;
     pub const STRUCT_MULT: usize = 17;
+    pub const VARIABLE_MULT: usize = 18;
+    pub const SYMBOL_MULT: usize = 19;
 }
 
 /// Column index constants for `EqTable` (7 columns).
@@ -252,7 +269,7 @@ pub mod hyp_cols {
     pub const WIDTH: usize = VAR_TY + 1;
 }
 
-/// Column index constants for `SortClassTable` (12 columns).
+/// Column index constants for `SortClassTable`.
 pub mod sort_cols {
     pub const ACTIVE: usize = 0;
     pub const WITNESS_ID: usize = 1;
@@ -266,6 +283,18 @@ pub mod sort_cols {
     pub const ARG0: usize = 9;
     pub const ARG1: usize = 10;
     pub const BUS_MULT: usize = 11;
+    pub const LO: usize = 12;
+    pub const HI: usize = 13;
+    pub const HAS0: usize = 14;
+    pub const HAS1: usize = 15;
+    pub const TY0: usize = 16;
+    pub const TY1: usize = 17;
+    pub const REQ0: usize = 18;
+    pub const REQ1: usize = 19;
+    pub const W0: usize = 20;
+    pub const W1: usize = 21;
+    pub const CLASS: usize = 22;
+    pub const ARITY_ID: usize = 23;
 }
 
 /// Column index constants for `SubstTable`.
@@ -306,10 +335,12 @@ pub mod subst_cols {
     pub const DIFF_B0: usize = 33;
     pub const DIFF_B1: usize = 34;
     pub const HAS_DIFF: usize = 35;
-    pub const WIDTH: usize = HAS_DIFF + 1;
+    pub const SYM_LO: usize = 36;
+    pub const SYM_HI: usize = 37;
+    pub const WIDTH: usize = SYM_HI + 1;
 }
 
-/// Column index constants for `ProofRuleTable` (51 columns).
+/// Column index constants for `ProofRuleTable`.
 pub mod proof_cols {
     pub const ACTIVE: usize = 0;
     pub const THM_ID: usize = 1;
@@ -362,6 +393,9 @@ pub mod proof_cols {
     pub const HAS_TS1: usize = 48;
     pub const HAS_TS2: usize = 49;
     pub const HAS_SUBST: usize = 50;
+    pub const GAP1: usize = 51;
+    pub const GAP2: usize = 55;
+    pub const WIDTH: usize = 59;
 }
 
 /// Column index constants for `ComputeTable`.

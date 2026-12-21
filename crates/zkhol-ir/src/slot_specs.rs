@@ -42,7 +42,7 @@ pub fn eval_chip_logup_slots<E: AirField>(
         mult: -gate,
         gate,
     };
-    match chip {
+    let mut slots = match chip {
         ChipKind::TypeTable => {
             let active = main[type_cols::ACTIVE];
             let tid = main[type_cols::TYPE_ID];
@@ -768,5 +768,67 @@ pub fn eval_chip_logup_slots<E: AirField>(
                 },
             ]
         }
+        _ => Vec::new(),
+    };
+    // These boundaries include challenge-dependent AST digests, unlike the
+    // main-trace-only lookups used by the multiplicity planner.
+    match chip {
+        ChipKind::TermTable => {
+            let gate = main[term_cols::IS_CONST];
+            let bus = BusId::ConstantInstance;
+            slots.push(SlotEval {
+                bus,
+                gate,
+                mult: gate,
+                denom: rlc_tuple(
+                    bus,
+                    &[
+                        main[term_cols::ARG0],
+                        main[term_cols::SYM_LO],
+                        main[term_cols::SYM_HI],
+                        digs[1],
+                    ],
+                    alpha,
+                    beta,
+                ),
+            });
+        }
+        ChipKind::ProofRuleTable => {
+            let td = main[proof_cols::R_DEF_TYPE];
+            let gate = td + main[proof_cols::R_DEF_CONST];
+            let bus = BusId::Definition;
+            slots.push(SlotEval {
+                bus,
+                gate,
+                mult: gate,
+                denom: rlc_tuple(
+                    bus,
+                    &[
+                        main[proof_cols::THM_ID],
+                        main[proof_cols::AUX1],
+                        td,
+                        digs[1],
+                        digs[2],
+                    ],
+                    alpha,
+                    beta,
+                ),
+            });
+            let bus = BusId::TermDigest;
+            slots.push(SlotEval {
+                bus,
+                gate: td,
+                mult: -td,
+                denom: rlc_tuple(
+                    bus,
+                    &[main[proof_cols::PREM1_C], digs[2], E::from_u32(TY_BOOL_ID)],
+                    alpha,
+                    beta,
+                ),
+            });
+        }
+        _ => {}
     }
+    crate::semantics::append(chip, main, digs, alpha, beta, &mut slots);
+    slots
 }

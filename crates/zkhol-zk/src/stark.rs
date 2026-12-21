@@ -1,7 +1,8 @@
 mod coset;
 
 use crate::air::{ConstraintFolder, NUM_QUOTIENT_CHUNKS, eval_chip_full_air};
-use crate::fri::{FriConfig, FriProof, fri_prove, fri_verify};
+use crate::fri::fri_prove;
+use crate::fri::{FriConfig, FriProof, fri_verify};
 use crate::logup::ChipAuxTrace;
 use crate::merkle::{MerkleProof, MerkleTree};
 use coset::{Challenges, Coset, Deep};
@@ -9,12 +10,12 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zkhol_backend::ComputeBackend;
-use zkhol_field::{
-    BabyBear, Digest, Ext4, GENERATOR, NttPlan, Transcript, eval_poly_ext4, poseidon2_hash,
-};
-use zkhol_ir::{AstDigestLookup, ChipKind};
+use zkhol_field::{BabyBear, Digest, Ext4, GENERATOR, Transcript, poseidon2_hash};
+use zkhol_field::{NttPlan, eval_poly_ext4};
+use zkhol_ir::AstDigestLookup;
+use zkhol_ir::ChipKind;
 
-const CHIP_DOMAIN: &[u8] = b"zkHOL::ChipStark::v3";
+const CHIP_DOMAIN: &[u8] = b"zkHOL::TransparentChip::v5";
 
 #[derive(Error, Debug)]
 pub enum StarkError {
@@ -308,7 +309,11 @@ pub fn verify_chip_stark(
     fri_cfg: &FriConfig,
 ) -> Result<(), StarkError> {
     let n = proof.domain_size;
-    if !n.is_power_of_two() || n < 8 || (proof.chip == ChipKind::ByteTable && n != 256) {
+    if !fri_cfg.supported()
+        || !n.is_power_of_two()
+        || !(8..=(1 << 25)).contains(&n)
+        || (proof.chip == ChipKind::ByteTable && n != 256)
+    {
         return Err(StarkError::VerificationFailed("invalid domain size".into()));
     }
     if proof.num_main_cols != proof.chip.num_cols() {

@@ -170,6 +170,18 @@ impl Consumers {
         row[s::BUS_MULT] = F::new(mult);
         row[s::SRC_TAG..=s::SRC_A1].copy_from_slice(&parts(src).map(F::new));
         row[s::DST_TAG..=s::DST_A1].copy_from_slice(&parts(dst).map(F::new));
+        if w.kind == SubstKind::TypeInst {
+            let name = match *src {
+                TermKey::FVar { name_id, .. } => Some(kernel.terms.var_name(name_id)),
+                TermKey::Const { const_id, .. } => {
+                    Some(kernel.terms.const_info(const_id).name.as_str())
+                }
+                _ => None,
+            };
+            if let Some(name) = name {
+                (row[s::SYM_LO], row[s::SYM_HI]) = crate::symbol_fingerprint(name);
+            }
+        }
         row[s::HAS_DST_TS] = F::ONE;
         match src {
             TermKey::Comb { .. } => {

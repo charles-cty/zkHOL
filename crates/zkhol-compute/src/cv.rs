@@ -69,7 +69,7 @@ pub enum CvOp {
 }
 
 /// Functional call-by-value expression language compiled from HOL+ equational definitions.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CvExpr {
     Num(u32),
     Var(usize),
@@ -89,7 +89,7 @@ pub enum CvExpr {
     Call(u32, Vec<CvExpr>),
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CvFn {
     pub id: u32,
     pub name: String,
@@ -97,7 +97,7 @@ pub struct CvFn {
     pub body: CvExpr,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CvProgram {
     pub functions: Vec<CvFn>,
 }

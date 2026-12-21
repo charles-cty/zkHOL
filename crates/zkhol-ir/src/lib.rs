@@ -1,8 +1,10 @@
 pub mod ast_hash;
 pub mod bus;
 pub mod lower;
+pub mod semantics;
 pub mod slot_specs;
 pub mod tables;
+pub mod theory;
 mod witness;
 
 pub use ast_hash::{
@@ -13,12 +15,10 @@ pub use ast_hash::{
 };
 pub use bus::{BusId, ExportedTheorem, PublicAxiom, PublicStatement, rlc_tuple};
 pub use lower::{AstDigestLookup, IrSegment, RelationalIrProgram};
-pub use slot_specs::{
-    CONST_EQ_ID, EMPTY_HYPS_ID, SlotEval, TY_BOOL_ID, eval_chip_logup_slots,
-};
+pub use slot_specs::{CONST_EQ_ID, EMPTY_HYPS_ID, SlotEval, TY_BOOL_ID, eval_chip_logup_slots};
 pub use tables::{
-    ChipKind, byte_cols, compute_cols, eq_cols, hyp_cols, proof_cols, sort_cols, subst_cols, term_cols,
-    type_cols,
+    ChipKind, byte_cols, compute_cols, eq_cols, hyp_cols, proof_cols, sort_cols, subst_cols,
+    term_cols, type_cols,
 };
 
 #[cfg(test)]
@@ -29,7 +29,7 @@ mod tests {
     use zkhol_store::MemoryBudget;
 
     #[test]
-    fn test_hardened_relational_ir_and_16_bus_conservation() {
+    fn test_hardened_relational_ir_and_bus_conservation() {
         let script = r#"
             (class semigroup)
             (class monoid semigroup)
@@ -63,7 +63,7 @@ mod tests {
         assert_eq!(ir.statement.axioms_used.len(), 1);
         assert!(
             ir.verify_bus_conservation(),
-            "All 16 in-row Lookup Buses + AST hashes + PublicExport + PublicAxiom must balance to 0"
+            "All lookup buses, public ASTs, theory facts and CV wiring must balance to 0"
         );
     }
 }

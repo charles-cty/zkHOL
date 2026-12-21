@@ -1,15 +1,17 @@
 use crate::fri::FriConfig;
 use crate::merkle::MerkleTree;
-use crate::stark::{ChipStarkProof, StarkError, prove_chip_stark, verify_chip_stark};
+use crate::stark::prove_chip_stark;
+use crate::stark::{ChipStarkProof, StarkError, verify_chip_stark};
 use serde::{Deserialize, Serialize};
 use zkhol_backend::HeterogeneousRuntime;
+use zkhol_field::GENERATOR;
 use zkhol_field::{
-    BabyBear, Digest, Ext4, GENERATOR, Transcript, poseidon2_compress, poseidon2_hash,
-    poseidon2_hash_bytes,
+    BabyBear, Digest, Ext4, Transcript, poseidon2_compress, poseidon2_hash, poseidon2_hash_bytes,
 };
-use zkhol_ir::{ChipKind, PublicStatement, RelationalIrProgram};
+use zkhol_ir::RelationalIrProgram;
+use zkhol_ir::{ChipKind, PublicStatement};
 
-const PROGRAM_DOMAIN: &[u8] = b"zkHOL::GlobalProgram::v3";
+const PROGRAM_DOMAIN: &[u8] = b"zkHOL::TransparentProgram::v5";
 
 /// Cryptographic proof of a single memory-bounded topological DAG segment.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -23,7 +25,7 @@ pub struct SegmentProof {
     pub segment_digest: Digest,
 }
 
-/// Binary recursive aggregation tree node folding segment proofs into a single succinct root.
+/// Binary commitment tree. Verification visits every segment proof.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum AggregationTree {
     Leaf(Box<SegmentProof>),
@@ -85,7 +87,7 @@ impl AggregationTree {
     }
 }
 
-/// Complete end-to-end cryptographically hardened zkHOL Zero-Knowledge Proof artifact.
+/// Transparent STARK artifact. No witness privacy is claimed.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ZkHolProof {
     pub statement: PublicStatement,
@@ -94,11 +96,18 @@ pub struct ZkHolProof {
     pub root_digest: Digest,
 }
 
-fn absorb_statement(transcript: &mut Transcript, stmt: &PublicStatement) {
+fn absorb_statement(transcript: &mut Transcript, stmt: &PublicStatement, cfg: &FriConfig) {
+    transcript.absorb_u64(cfg.blowup as u64);
+    transcript.absorb_u64(cfg.num_queries as u64);
+    let theory = serde_json::to_vec(&stmt.theory).expect("serializable public theory");
+    transcript.absorb_digest(&poseidon2_hash_bytes(&theory));
+    let semantics = serde_json::to_vec(&stmt.semantics).expect("serializable public theory");
+    transcript.absorb_digest(&poseidon2_hash_bytes(&semantics));
     transcript.absorb_u64(stmt.total_proof_steps as u64);
     transcript.absorb_u64(stmt.total_compute_steps as u64);
     transcript.absorb_u64(stmt.exported_theorems.len() as u64);
     for thm in &stmt.exported_theorems {
+        transcript.absorb_digest(&poseidon2_hash_bytes(thm.pretty.as_bytes()));
         let nd = poseidon2_hash_bytes(thm.name.as_bytes());
         transcript.absorb_digest(&nd);
         // Bind full canonical ASTs into the global transcript before sampling `zeta`!
@@ -109,6 +118,7 @@ fn absorb_statement(transcript: &mut Transcript, stmt: &PublicStatement) {
     }
     transcript.absorb_u64(stmt.axioms_used.len() as u64);
     for ax in &stmt.axioms_used {
+        transcript.absorb_digest(&poseidon2_hash_bytes(ax.pretty.as_bytes()));
         let ld = poseidon2_hash_bytes(ax.label.as_bytes());
         transcript.absorb_digest(&ld);
         let ast_json = serde_json::to_vec(&ax.prop_ast).expect("AST serialization cannot fail");
@@ -138,12 +148,17 @@ pub fn prove_zkhol_program(
     fri_cfg: FriConfig,
     rt: &HeterogeneousRuntime,
 ) -> Result<ZkHolProof, StarkError> {
+    if !fri_cfg.supported() || !ir.statement.validate() {
+        return Err(StarkError::VerificationFailed(
+            "invalid public theory or CV program".into(),
+        ));
+    }
     let shift = BabyBear::new(GENERATOR);
 
     // Phase 1: Commit to ALL main trace Merkle roots across ALL non-empty chips BEFORE sampling
     // global Fiat-Shamir challenges `(zeta, alpha, beta)`.
     let mut global_transcript = Transcript::new(PROGRAM_DOMAIN);
-    absorb_statement(&mut global_transcript, &ir.statement);
+    absorb_statement(&mut global_transcript, &ir.statement, &fri_cfg);
 
     for seg in ir.segments.iter_mut() {
         for (chip, tbl) in seg.tables.iter() {
@@ -231,7 +246,12 @@ pub fn prove_zkhol_program(
     }
 
     // Phase 3: Binary-tree recursive aggregation folding pairs into a single root
-    let tree = fold_aggregation_tree(leaves);
+    let tree = fold_aggregation_tree(leaves)?;
+    if !(tree.logup_sum() + ir.statement.public_logup_sum(zeta, alpha, beta)).is_zero() {
+        return Err(StarkError::VerificationFailed(
+            "unbalanced program lookups".into(),
+        ));
+    }
     let root_digest = tree.digest();
 
     Ok(ZkHolProof {
@@ -242,8 +262,33 @@ pub fn prove_zkhol_program(
     })
 }
 
-fn fold_aggregation_tree(mut nodes: Vec<AggregationTree>) -> AggregationTree {
-    assert!(!nodes.is_empty());
+/// Rebuild the canonical commitment tree from a flat sequence of leaf proofs.
+/// Files never have to deserialize a recursively nested, prover-chosen tree.
+pub fn fold_aggregation_tree(
+    mut nodes: Vec<AggregationTree>,
+) -> Result<AggregationTree, StarkError> {
+    if nodes.is_empty()
+        || nodes
+            .iter()
+            .any(|node| !matches!(node, AggregationTree::Leaf(_)))
+    {
+        return Err(StarkError::VerificationFailed(
+            "expected a nonempty list of leaves".into(),
+        ));
+    }
+    let mut layout = (0, 0);
+    let total = match nodes.last() {
+        Some(AggregationTree::Leaf(s)) => s.proof_step_range.1,
+        _ => unreachable!(),
+    };
+    if total >= 1 << 26 {
+        return Err(StarkError::VerificationFailed(
+            "too many proof steps".into(),
+        ));
+    }
+    for node in &nodes {
+        check_layout(node, &mut layout, total)?;
+    }
     while nodes.len() > 1 {
         let mut next = Vec::with_capacity(nodes.len().div_ceil(2));
         let mut it = nodes.into_iter();
@@ -265,21 +310,49 @@ fn fold_aggregation_tree(mut nodes: Vec<AggregationTree>) -> AggregationTree {
         }
         nodes = next;
     }
-    nodes.pop().unwrap()
+    Ok(nodes.pop().expect("at least one leaf"))
 }
 
-/// Cryptographically verify a complete hardened `ZkHolProof`:
+/// Check the application-approved statement (including theory and CV definitions)
+/// before verifying the proof. Never derive `expected` from an untrusted artifact.
+pub fn verify_zkhol_proof_against(
+    proof: &ZkHolProof,
+    expected: &PublicStatement,
+) -> Result<(), StarkError> {
+    if &proof.statement != expected {
+        return Err(StarkError::VerificationFailed(
+            "unexpected public statement".into(),
+        ));
+    }
+    verify_zkhol_proof(proof)
+}
+
+/// Verify relative to the theory and programs inside this artifact:
 /// 1. Replays global Fiat-Shamir transcript from canonical public ASTs + committed main roots -> `(zeta, alpha, beta)`.
 /// 2. Verifies EVERY chip STARK (Main AIR + AST H_zeta recurrences + In-Row LogUp + Merkle + FRI).
 /// 3. Verifies recursive digest & LogUp accumulator folding at every aggregation branch.
 /// 4. Computes `public_logup_sum(zeta, alpha, beta)` independently from visible ASTs and asserts
 ///    Global LogUp Conservation: `tree.logup_sum() + public_logup_sum == 0 ∈ F_{p^4}`.
 pub fn verify_zkhol_proof(proof: &ZkHolProof) -> Result<(), StarkError> {
+    if !proof.fri_cfg.supported() || !proof.statement.validate() {
+        return Err(StarkError::VerificationFailed(
+            "invalid public theory or CV program".into(),
+        ));
+    }
     let mut main_roots = Vec::new();
     proof.tree.collect_main_roots(&mut main_roots);
+    let mut seen = std::collections::HashSet::new();
+    for &(seg, k, _) in &main_roots {
+        if (seg != 0 && k != ChipKind::ProofRuleTable) || !seen.insert((seg, k)) {
+            return Err(StarkError::VerificationFailed(
+                "duplicate or misplaced chip".into(),
+            ));
+        }
+    }
 
     let mut global_transcript = Transcript::new(PROGRAM_DOMAIN);
-    absorb_statement(&mut global_transcript, &proof.statement);
+    check_layout(&proof.tree, &mut (0, 0), proof.statement.total_proof_steps)?;
+    absorb_statement(&mut global_transcript, &proof.statement, &proof.fri_cfg);
     for (seg_id, chip, root) in &main_roots {
         global_transcript.absorb_u64(*seg_id as u64);
         global_transcript.absorb_u64(*chip as u64);
@@ -312,6 +385,43 @@ pub fn verify_zkhol_proof(proof: &ZkHolProof) -> Result<(), StarkError> {
         )));
     }
 
+    Ok(())
+}
+
+fn check_layout(
+    tree: &AggregationTree,
+    next: &mut (usize, usize),
+    total: usize,
+) -> Result<(), StarkError> {
+    match tree {
+        AggregationTree::Leaf(seg) => {
+            let (start, end) = seg.proof_step_range;
+            if (seg.segment_id, start) != *next
+                || end > total
+                || end < start
+                || (end == start && (total != 0 || seg.segment_id != 0))
+            {
+                return Err(StarkError::VerificationFailed(
+                    "invalid segment ordering or step range".into(),
+                ));
+            }
+            *next = (seg.segment_id + 1, end);
+        }
+        AggregationTree::Branch {
+            left,
+            right,
+            combined_steps,
+            ..
+        } => {
+            if *combined_steps > total {
+                return Err(StarkError::VerificationFailed(
+                    "invalid subtree length".into(),
+                ));
+            }
+            check_layout(left, next, total)?;
+            check_layout(right, next, total)?;
+        }
+    }
     Ok(())
 }
 

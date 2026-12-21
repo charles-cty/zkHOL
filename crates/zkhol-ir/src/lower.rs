@@ -77,8 +77,47 @@ fn extract_eq_row(kernel: &HolKernel, term: TermId) -> Option<EqRow> {
     None
 }
 
+impl PublicStatement {
+    /// Derive an approval document without generating witnesses for the STARK.
+    pub fn from_kernel(
+        kernel: &HolKernel,
+        compute_traces: &[ComputeTrace],
+        exported: &[(String, ThmId)],
+    ) -> Self {
+        let exported_theorems = exported
+            .iter()
+            .map(|(name, tid)| {
+                let step = kernel.get_thm(*tid);
+                ExportedTheorem {
+                    name: name.clone(),
+                    hyps_ast: PublicHypSetAst::from_kernel(kernel, step.hyps),
+                    concl_ast: PublicTermAst::from_kernel(kernel, step.concl),
+                    pretty: kernel.format_thm(*tid),
+                }
+            })
+            .collect();
+        let axioms_used = kernel
+            .axioms_used()
+            .iter()
+            .map(|(label, tid)| PublicAxiom {
+                label: label.clone(),
+                prop_ast: PublicTermAst::from_kernel(kernel, kernel.get_thm(*tid).concl),
+                pretty: kernel.format_thm(*tid),
+            })
+            .collect();
+        Self {
+            theory: crate::theory::Theory::from_kernel(kernel),
+            semantics: crate::semantics::PublicSemantics::new(kernel, compute_traces),
+            exported_theorems,
+            axioms_used,
+            total_proof_steps: kernel.steps().len(),
+            total_compute_steps: compute_traces.iter().map(|t| t.rows.len()).sum(),
+        }
+    }
+}
+
 impl RelationalIrProgram {
-    /// Lower a verified `HolKernel` (+ optional CV compute traces) into the 9-table
+    /// Lower a verified `HolKernel` (+ optional CV compute traces) into the multi-table
     /// cryptographically hardened Relational SSA IR, partitioned into segments of `max_segment_rows`.
     pub fn lower(
         kernel: &HolKernel,
@@ -90,7 +129,7 @@ impl RelationalIrProgram {
         let exported_set: HashSet<u32> = exported.iter().map(|(_, tid)| tid.raw()).collect();
 
         // Build full canonical ASTs for every interned TypeId, TermId, HypSetId (1-indexed -> vec[id-1])
-        let type_asts: Vec<PublicTypeAst> = (1..=kernel.types.dag.len() as u32)
+        let mut type_asts: Vec<PublicTypeAst> = (1..=kernel.types.dag.len() as u32)
             .map(|id| PublicTypeAst::from_kernel(kernel, zkhol_store::NodeId::new(id)))
             .collect();
         let term_asts: Vec<PublicTermAst> = (1..=kernel.terms.dag.len() as u32)
@@ -100,43 +139,15 @@ impl RelationalIrProgram {
             .map(|id| PublicHypSetAst::from_kernel(kernel, zkhol_store::NodeId::new(id)))
             .collect();
 
-        let exported_theorems: Vec<ExportedTheorem> = exported
-            .iter()
-            .map(|(name, tid)| {
-                let step = kernel.get_thm(*tid);
-                ExportedTheorem {
-                    name: name.clone(),
-                    hyps_ast: hyp_asts[step.hyps.index()].clone(),
-                    concl_ast: term_asts[step.concl.index()].clone(),
-                    pretty: kernel.format_thm(*tid),
-                }
-            })
-            .collect();
-
-        let axioms_used: Vec<PublicAxiom> = kernel
-            .axioms_used()
-            .iter()
-            .map(|(label, tid)| {
-                let step = kernel.get_thm(*tid);
-                PublicAxiom {
-                    label: label.clone(),
-                    prop_ast: term_asts[step.concl.index()].clone(),
-                    pretty: kernel.format_thm(*tid),
-                }
-            })
-            .collect();
-
-        let total_compute_steps: usize = compute_traces.iter().map(|t| t.rows.len()).sum();
-        let statement = PublicStatement {
-            exported_theorems,
-            axioms_used,
-            total_proof_steps: kernel.steps().len(),
-            total_compute_steps,
-        };
+        let statement = PublicStatement::from_kernel(kernel, compute_traces, exported);
+        let normalized = statement.semantics.binary_kernel(kernel, &mut type_asts);
+        let kernel = normalized.as_ref().unwrap_or(kernel);
+        let mut extra =
+            crate::semantics::Lowering::new(kernel, &statement, compute_traces, budget.clone());
 
         // ---------------------------------------------------------------------
         // Pass 1: Collect ALL cross-table consumers so every provider table gets
-        // exact multiplicities for all 16 lookup buses.
+        // exact multiplicities. Semantic lookups are routed by `semantics::plan`.
         // ---------------------------------------------------------------------
         let mut type_dig_consumers: HashMap<u32, u32> = HashMap::new();
         let mut fun_type_consumers: HashMap<u32, u32> = HashMap::new();
@@ -372,6 +383,11 @@ impl RelationalIrProgram {
                     *subst_consumers.entry(step.aux1).or_insert(0) += 1;
                 }
                 RuleTag::DefineConst | RuleTag::DefineType => {
+                    if step.rule == RuleTag::DefineType {
+                        *term_dig_consumers
+                            .entry(p1.unwrap().concl.raw())
+                            .or_default() += 1;
+                    }
                     register_eq(step.concl);
                 }
                 RuleTag::Axiom => {}
@@ -433,7 +449,7 @@ impl RelationalIrProgram {
 
             let mut tables: Vec<(ChipKind, SoaTable)> = Vec::new();
 
-            // 1. TypeTable (16 cols)
+            // 1. TypeTable
             let mut type_tbl = SoaTable::new(
                 format!("seg{seg_idx}_TypeTable"),
                 ChipKind::TypeTable.col_names(),
@@ -444,7 +460,7 @@ impl RelationalIrProgram {
                 for (id, key, _) in kernel.types.dag.iter() {
                     let bmult = *type_dig_consumers.get(&id.raw()).unwrap_or(&0);
                     let fmult = *fun_type_consumers.get(&id.raw()).unwrap_or(&0);
-                    let mut row = [BabyBear::ZERO; 16];
+                    let mut row = [BabyBear::ZERO; 19];
                     row[type_cols::ACTIVE] = BabyBear::ONE;
                     row[type_cols::TYPE_ID] = BabyBear::from_u64(id.raw() as u64);
                     row[type_cols::BUS_MULT] = BabyBear::from_u64(bmult as u64);
@@ -455,6 +471,7 @@ impl RelationalIrProgram {
                             let (slo, shi) = symbol_fingerprint(kernel.types.tvar_name(*name_id));
                             let skey = canonical_sort_key(kernel, *sort_id);
                             let (klo, khi) = symbol_fingerprint(&skey);
+                            row[type_cols::SORT_ID] = BabyBear::new(sort_id.raw());
                             row[type_cols::IS_TVAR] = BabyBear::ONE;
                             row[type_cols::SYM_LO] = slo;
                             row[type_cols::SYM_HI] = shi;
@@ -463,9 +480,12 @@ impl RelationalIrProgram {
                         }
                         TypeKey::TCon { con_id, args } => {
                             let info = kernel.types.tcon_info(*con_id);
-                            let (slo, shi) = symbol_fingerprint(&info.name);
+                            let (slo, shi) = symbol_fingerprint(&crate::semantics::spine::symbol(
+                                &info.name, info.arity,
+                            ));
                             let a0 = args.first().map(|x| x.raw()).unwrap_or(0);
                             let a1 = args.get(1).map(|x| x.raw()).unwrap_or(0);
+                            row[type_cols::CON_ID] = BabyBear::new(con_id.0);
                             row[type_cols::IS_TCON] = BabyBear::ONE;
                             row[type_cols::IS_FUN] = BabyBear::from_bool(*con_id == TCON_FUN);
                             row[type_cols::SYM_LO] = slo;
@@ -483,7 +503,7 @@ impl RelationalIrProgram {
             type_tbl.pad_to_power_of_two(8);
             tables.push((ChipKind::TypeTable, type_tbl));
 
-            // 2. TermTable (18 cols)
+            // 2. TermTable
             let mut term_tbl = SoaTable::new(
                 format!("seg{seg_idx}_TermTable"),
                 ChipKind::TermTable.col_names(),
@@ -494,7 +514,7 @@ impl RelationalIrProgram {
                 for (id, key, meta) in kernel.terms.dag.iter() {
                     let bmult = *term_dig_consumers.get(&id.raw()).unwrap_or(&0);
                     let smult = *term_struct_consumers.get(&id.raw()).unwrap_or(&0);
-                    let mut row = [BabyBear::ZERO; 18];
+                    let mut row = [BabyBear::ZERO; 20];
                     row[term_cols::ACTIVE] = BabyBear::ONE;
                     row[term_cols::TERM_ID] = BabyBear::from_u64(id.raw() as u64);
                     row[term_cols::TY_ID] = BabyBear::from_u64(key.ty().raw() as u64);
@@ -612,7 +632,7 @@ impl RelationalIrProgram {
             hyp_tbl.pad_to_power_of_two(8);
             tables.push((ChipKind::HypSetTable, hyp_tbl));
 
-            // 5. SortClassTable (12 cols)
+            // 5. SortClassTable
             let mut sort_tbl = SoaTable::new(
                 format!("seg{seg_idx}_SortClassTable"),
                 ChipKind::SortClassTable.col_names(),
@@ -633,7 +653,7 @@ impl RelationalIrProgram {
                             (4, sub_witnesses.len() as u32, 0)
                         }
                     };
-                    let mut row = [BabyBear::ZERO; 12];
+                    let mut row = [BabyBear::ZERO; 24];
                     row[sort_cols::K_TOP + ktag as usize - 1] = BabyBear::ONE;
                     row[sort_cols::ACTIVE] = BabyBear::ONE;
                     row[sort_cols::WITNESS_ID] = BabyBear::from_u64(w.id as u64);
@@ -643,6 +663,7 @@ impl RelationalIrProgram {
                     row[sort_cols::ARG0] = BabyBear::from_u64(a0 as u64);
                     row[sort_cols::ARG1] = BabyBear::from_u64(a1 as u64);
                     row[sort_cols::BUS_MULT] = BabyBear::ZERO;
+                    extra.sort(kernel, w, &mut row);
                     sort_tbl.push_row(&row);
                 }
             }
@@ -667,7 +688,11 @@ impl RelationalIrProgram {
                 {
                     let (root, children) = group.split_last().unwrap();
                     for child in children {
-                        subst_tbl.push_row(&consumers.subst_row(kernel, child, 1));
+                        let mut row = consumers.subst_row(kernel, child, 1);
+                        if let Some(&addr) = extra.addr.get(&child.subst_id) {
+                            row[subst_cols::SUBST_ID] = BabyBear::new(addr);
+                        }
+                        subst_tbl.push_row(&row);
                     }
                     let mult = if root.kind == SubstKind::CloseFVar {
                         let key = (
@@ -680,13 +705,21 @@ impl RelationalIrProgram {
                     } else {
                         subst_consumers.get(&root.subst_id).copied().unwrap_or(0)
                     };
-                    subst_tbl.push_row(&consumers.subst_row(kernel, root, mult));
+                    let mut row = consumers.subst_row(
+                        kernel,
+                        root,
+                        mult + u32::from(extra.hyp_roots.contains(&root.subst_id)),
+                    );
+                    if let Some(&addr) = extra.addr.get(&root.subst_id) {
+                        row[subst_cols::SUBST_ID] = BabyBear::new(addr);
+                    }
+                    subst_tbl.push_row(&row);
                 }
             }
             subst_tbl.pad_to_power_of_two(8);
             tables.push((ChipKind::SubstTable, subst_tbl));
 
-            // 7. ProofRuleTable (51 cols)
+            // 7. ProofRuleTable
             let mut proof_tbl = SoaTable::new(
                 format!("seg{seg_idx}_ProofRuleTable"),
                 ChipKind::ProofRuleTable.col_names(),
@@ -694,7 +727,17 @@ impl RelationalIrProgram {
                 budget.clone(),
             );
             for step in &kernel.steps()[step_start..step_end] {
-                let mut row = [BabyBear::ZERO; 51];
+                let mut row = [BabyBear::ZERO; proof_cols::WIDTH];
+                for (prem, start) in [
+                    (step.prem1, proof_cols::GAP1),
+                    (step.prem2, proof_cols::GAP2),
+                ] {
+                    if !prem.is_null() {
+                        let gap = step.id.raw() - prem.raw() - 1;
+                        row[start..start + 4]
+                            .copy_from_slice(&gap.to_le_bytes().map(|b| BabyBear::new(b as u32)));
+                    }
+                }
                 row[proof_cols::ACTIVE] = BabyBear::ONE;
                 row[proof_cols::THM_ID] = BabyBear::from_u64(step.id.raw() as u64);
                 row[proof_cols::HYPS_ID] = BabyBear::from_u64(step.hyps.raw() as u64);
@@ -728,21 +771,21 @@ impl RelationalIrProgram {
                     None
                 };
 
-                let set_concl_eq = |row: &mut [BabyBear; 51]| {
+                let set_concl_eq = |row: &mut [BabyBear; proof_cols::WIDTH]| {
                     let (l, r) = kernel.terms.dest_eq(step.concl).unwrap();
                     row[proof_cols::EQ_LHS] = BabyBear::from_u64(l.raw() as u64);
                     row[proof_cols::EQ_RHS] = BabyBear::from_u64(r.raw() as u64);
                     row[proof_cols::HAS_CONCL_EQ] = BabyBear::ONE;
                     (l, r)
                 };
-                let set_p1_eq = |row: &mut [BabyBear; 51], s1_concl: TermId| {
+                let set_p1_eq = |row: &mut [BabyBear; proof_cols::WIDTH], s1_concl: TermId| {
                     let (l, r) = kernel.terms.dest_eq(s1_concl).unwrap();
                     row[proof_cols::P1_LHS] = BabyBear::from_u64(l.raw() as u64);
                     row[proof_cols::P1_RHS] = BabyBear::from_u64(r.raw() as u64);
                     row[proof_cols::HAS_P1_EQ] = BabyBear::ONE;
                     (l, r)
                 };
-                let set_p2_eq = |row: &mut [BabyBear; 51], s2_concl: TermId| {
+                let set_p2_eq = |row: &mut [BabyBear; proof_cols::WIDTH], s2_concl: TermId| {
                     let (l, r) = kernel.terms.dest_eq(s2_concl).unwrap();
                     row[proof_cols::P2_LHS] = BabyBear::from_u64(l.raw() as u64);
                     row[proof_cols::P2_RHS] = BabyBear::from_u64(r.raw() as u64);
@@ -912,6 +955,9 @@ impl RelationalIrProgram {
                         row[proof_cols::AUX2] = BabyBear::from_u64(step.aux2 as u64); // fn_id
                     }
                 }
+                if matches!(step.rule, RuleTag::Inst | RuleTag::InstType) {
+                    row[proof_cols::AUX1] = BabyBear::new(extra.addr[&step.aux1]);
+                }
                 proof_tbl.push_row(&row);
             }
             proof_tbl.pad_to_power_of_two(8);
@@ -934,7 +980,9 @@ impl RelationalIrProgram {
                         } else {
                             0
                         };
-                        comp_tbl.push_row(&consumers.compute_row(row, mult));
+                        let r = consumers.compute_row(row, mult);
+                        extra.arithmetic(&r);
+                        comp_tbl.push_row(&r);
                     }
                 }
             }
@@ -948,7 +996,11 @@ impl RelationalIrProgram {
                 if include_base { 256 } else { 8 },
                 budget.clone(),
             );
-            if include_base && consumers.bytes.iter().any(|&n| n != 0) {
+            if include_base
+                && (!thm_consumers.is_empty()
+                    || extra.needs_bytes()
+                    || consumers.bytes.iter().any(|&n| n != 0))
+            {
                 for (value, &mult) in consumers.bytes.iter().enumerate() {
                     bytes.push_row(&[BabyBear::ONE, BabyBear::from(value), BabyBear::new(mult)]);
                 }
@@ -963,6 +1015,11 @@ impl RelationalIrProgram {
             });
         }
 
+        for (kind, mut table) in extra.tables {
+            table.pad_to_power_of_two(8);
+            segments[0].tables.push((kind, table));
+        }
+        crate::semantics::plan(&mut segments);
         Self {
             segments,
             statement,
@@ -984,7 +1041,7 @@ impl RelationalIrProgram {
         }
     }
 
-    /// Sanity-check exact global LogUp bus conservation across ALL 9 tables + ALL segments +
+    /// Sanity-check exact global LogUp bus conservation across all tables and segments +
     /// PublicStatement (using the exact `eval_chip_logup_slots` formulas enforced by the STARK AIR!).
     pub fn verify_bus_conservation(&self) -> bool {
         let zeta = Ext4::new(
@@ -1006,6 +1063,9 @@ impl RelationalIrProgram {
             BabyBear::new(888),
         );
         let digs = self.compute_ast_digests(zeta);
+        if !self.statement.validate() {
+            return false;
+        }
         let mut total = self.statement.public_logup_sum(zeta, alpha, beta);
 
         for seg in &self.segments {
@@ -1125,9 +1185,14 @@ impl AstDigestLookup {
             ChipKind::ProofRuleTable => {
                 let hid = row[proof_cols::HYPS_ID].as_u32();
                 let cid = row[proof_cols::CONCL_ID].as_u32();
-                vec![self.hyp_d(hid), self.term_d(cid)]
+                let premise = if row[proof_cols::R_DEF_TYPE] == BabyBear::ONE {
+                    self.term_d(row[proof_cols::PREM1_C].as_u32())
+                } else {
+                    Ext4::ZERO
+                };
+                vec![self.hyp_d(hid), self.term_d(cid), premise]
             }
-            ChipKind::ComputeTable | ChipKind::ByteTable => Vec::new(),
+            _ => Vec::new(),
         }
     }
 }

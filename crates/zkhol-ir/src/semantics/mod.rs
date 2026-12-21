@@ -1,0 +1,244 @@
+//! Symbolic lookup descriptions shared by lowering, packed AIR and scalar OOD.
+mod logic;
+mod public;
+pub(crate) mod spine;
+mod vm;
+mod witness;
+use crate::IrSegment;
+use crate::tables::{byte_cols as byte, hyp_cols as h, sort_cols as s};
+use crate::{BusId as B, ChipKind as K, SlotEval, rlc_tuple};
+use hashbrown::HashMap;
+pub use public::PublicSemantics;
+pub(crate) use witness::Lowering;
+use zkhol_field::{AirField, BabyBear as F, Ext4};
+
+macro_rules! columns {
+    ($mod:ident: $($field:ident),+ $(,)?) => {
+        pub mod $mod {
+            #[allow(non_camel_case_types, clippy::upper_case_acronyms)]
+            #[repr(usize)]
+            enum Col { $($field),+ }
+            $(pub const $field: usize = Col::$field as usize;)+
+            pub const NAMES: &[&str] = &[$(stringify!($field)),+];
+            pub const WIDTH: usize = NAMES.len();
+        }
+    }
+}
+columns!(rom: ACTIVE, TAG, A,B,C,D,E,G,H,I,J, MULT);
+columns!(bind: ACTIVE, ADDR, KIND, LEFT, KEY, VALUE, END, TERM, TYPE, TY, LO, HI, WID, DST_FV, MULT, START, START_MULT, HAS_NEXT, D0,D1,D2,D3);
+columns!(scan: ACTIVE, ADDR, KIND, LEFT, SRC, DST, KEY, VALUE, END, HIT, MORE, INV, MULT);
+columns!(ty: ACTIVE, ADDR, LEFT, SRC, DST, TV, SORT, LO, HI, CON, HAS0, HAS1, A, B, X, Y, MULT);
+columns!(image: ACTIVE, ADDR, KIND, LEFT, SRC, DST, EMPTY, HEAD, TAIL, RESULT, SINGLE, SUB);
+columns!(part: ACTIVE, WID, TY, SORT, POS, SINGLE, SUB_WID, LAST);
+columns!(nat: ACTIVE, A,B,C,D,CARRY, A0,A1,A2,A3,B0,B1,B2,B3,C0,C1,C2,C3,D0,D1,D2,D3,K0,K1);
+columns!(exec: ACTIVE, TRACE, STEP, FRAME, FN, OP, TOP, RA,RB,RC, RD, MULT, FIX, IMM, COPY, CHECK, EVENT, A,B,C, OUT, INV);
+
+pub(crate) fn names(k: K) -> &'static [&'static str] {
+    match k {
+        K::Rom => rom::NAMES,
+        K::Binding => bind::NAMES,
+        K::Resolve => scan::NAMES,
+        K::TypeImage => ty::NAMES,
+        K::HypImage => image::NAMES,
+        K::SortPart => part::NAMES,
+        K::Execution => exec::NAMES,
+        K::NatEquation => nat::NAMES,
+        _ => unreachable!(),
+    }
+}
+
+pub trait Check<E: AirField> {
+    fn zero(&mut self, x: E);
+    fn first(&mut self, x: E);
+    fn last(&mut self, x: E);
+    fn transition(&mut self, x: E);
+    fn bit(&mut self, x: E) {
+        self.zero(x * (x - E::from_u32(1)));
+    }
+}
+
+pub fn constrain<E: AirField>(k: K, r: &[E], n: &[E], f: &mut impl Check<E>) {
+    if k as u8 >= K::Rom as u8 {
+        f.bit(r[0]);
+        let inactive = E::from_u32(1) - r[0];
+        f.transition(inactive * n[0]);
+        for &v in &r[1..] {
+            f.zero(inactive * v);
+        }
+    }
+    logic::constraints(k, r, n, f);
+    vm::constraints(k, r, f);
+}
+
+#[derive(Copy, Clone)]
+enum Flow {
+    Read,
+    Write(usize),
+    Once,
+}
+type Emit<'a, E> = dyn FnMut(B, E, &[E], Flow) + 'a;
+fn links<E: AirField>(k: K, r: &[E], emit: &mut Emit<E>) {
+    if k == K::Rom {
+        emit(B::PublicRom, r[0], &r[rom::TAG..rom::MULT], Flow::Read);
+        emit(
+            B::Rom,
+            r[0],
+            &r[rom::TAG..rom::MULT],
+            Flow::Write(rom::MULT),
+        );
+    }
+    logic::links(k, r, emit);
+    vm::links(k, r, emit);
+}
+
+pub(crate) fn slot_count(k: K) -> usize {
+    static COUNTS: std::sync::OnceLock<[usize; K::ALL.len()]> = std::sync::OnceLock::new();
+    COUNTS.get_or_init(|| {
+        K::ALL.map(|kind| {
+            let mut count = 0;
+            links(
+                kind,
+                &vec![Ext4::ZERO; kind.num_cols()],
+                &mut |_, _, _, _| count += 1,
+            );
+            count
+        })
+    })[k as usize]
+}
+
+pub(crate) fn append<E: AirField>(
+    k: K,
+    r: &[E],
+    digs: &[E],
+    alpha: E,
+    beta: E,
+    out: &mut Vec<SlotEval<E>>,
+) {
+    links(k, r, &mut |bus, gate, fields, flow| {
+        let mult = match flow {
+            Flow::Read => -gate,
+            Flow::Write(col) => r[col],
+            Flow::Once => gate,
+        };
+        let denom = if bus == B::PublicCompute {
+            rlc_tuple(bus, &[fields[0], fields[1], digs[1]], alpha, beta)
+        } else {
+            rlc_tuple(bus, fields, alpha, beta)
+        };
+        out.push(SlotEval {
+            bus,
+            gate,
+            mult,
+            denom,
+        });
+    });
+}
+
+// Count exact tuples, not compressed field denominators. ROM keys are zero-padded.
+fn key(bus: B, values: &[Ext4]) -> (B, Vec<u32>) {
+    let mut v: Vec<_> = values.iter().map(|x| x.0[0].as_u32()).collect();
+    while v.last() == Some(&0) {
+        v.pop();
+    }
+    (bus, v)
+}
+
+pub(crate) fn plan(seg: &mut [IrSegment]) {
+    let mut reads = HashMap::<_, u32>::new();
+    for segment in seg.iter() {
+        for (k, t) in &segment.tables {
+            if slot_count(*k) == 0 {
+                continue;
+            }
+            for i in 0..t.num_rows() {
+                if t.col_slice(0).unwrap()[i].is_zero() {
+                    break;
+                }
+                let r: Vec<_> = t.get_row(i).into_iter().map(Ext4::from_base).collect();
+                links(*k, &r, &mut |bus, g, v, flow| {
+                    if matches!(flow, Flow::Read)
+                        && !g.is_zero()
+                        && matches!(
+                            bus,
+                            B::Rom
+                                | B::MapStart
+                                | B::TermSymbol
+                                | B::Binding
+                                | B::Resolve
+                                | B::TypeImage
+                                | B::TypeShape
+                                | B::Variable
+                                | B::HypOp
+                                | B::HypStruct
+                                | B::SortCheck
+                                | B::Range8
+                        )
+                    {
+                        *reads.entry(key(bus, v)).or_default() += 1;
+                    }
+                });
+            }
+        }
+    }
+    for (k, t) in &mut seg[0].tables {
+        if !matches!(
+            k,
+            K::TypeTable
+                | K::TermTable
+                | K::HypSetTable
+                | K::SortClassTable
+                | K::ByteTable
+                | K::Rom
+                | K::Binding
+                | K::Resolve
+                | K::TypeImage
+        ) {
+            continue;
+        }
+        for i in 0..t.num_rows() {
+            if t.col_slice(0).unwrap()[i].is_zero() {
+                break;
+            }
+            let r: Vec<_> = t.get_row(i).into_iter().map(Ext4::from_base).collect();
+            let mut put = |bus, g: Ext4, v: &[Ext4], flow| {
+                if let Flow::Write(col) = flow
+                    && !g.is_zero()
+                    && let Some(m) = reads.remove(&key(bus, v))
+                {
+                    t.col_slice_mut(col).unwrap()[i] += F::new(m);
+                }
+            };
+            links(*k, &r, &mut put);
+            match k {
+                K::SortClassTable => put(
+                    B::SortCheck,
+                    r[0],
+                    &r[s::WITNESS_ID..=s::SORT_ID],
+                    Flow::Write(s::BUS_MULT),
+                ),
+                K::HypSetTable => {
+                    put(
+                        B::HypStruct,
+                        r[h::IS_CONS],
+                        &r[h::SET_ID..=h::TAIL_SET],
+                        Flow::Write(h::STRUCT_MULT),
+                    );
+                    put(
+                        B::HypOp,
+                        r[h::IS_OP],
+                        &[
+                            r[h::OP_TAG],
+                            r[h::LHS_ID],
+                            r[h::RHS_ID],
+                            r[h::RES_ID],
+                            r[h::VAR_TY],
+                        ],
+                        Flow::Write(h::OP_MULT),
+                    );
+                }
+                K::ByteTable => put(B::Range8, r[0], &[r[byte::VAL]], Flow::Write(byte::MULT)),
+                _ => {}
+            }
+        }
+    }
+}

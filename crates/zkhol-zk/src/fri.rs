@@ -9,6 +9,13 @@ pub struct FriConfig {
     pub num_queries: usize,
 }
 
+impl FriConfig {
+    /// Wire format limits, not an application security policy.
+    pub fn supported(&self) -> bool {
+        self.blowup == 4 && (1..=256).contains(&self.num_queries)
+    }
+}
+
 impl Default for FriConfig {
     fn default() -> Self {
         Self {

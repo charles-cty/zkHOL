@@ -9,6 +9,7 @@ pub use fri::{FriConfig, FriProof};
 pub use merkle::{MerkleProof, MerkleTree};
 pub use recursion::{
     AggregationTree, SegmentProof, ZkHolProof, prove_zkhol_program, verify_zkhol_proof,
+    verify_zkhol_proof_against,
 };
 pub use stark::{ChipStarkProof, StarkError, prove_chip_stark, verify_chip_stark};
 
@@ -140,13 +141,8 @@ mod tests {
         let mut kernel = HolKernel::new();
         let res = execute_holp_script(&mut kernel, script).unwrap();
         let rt = HeterogeneousRuntime::cpu_with_budget(32 * 1024 * 1024).unwrap();
-        let mut ir = RelationalIrProgram::lower(
-            &kernel,
-            &[],
-            &res.exported_theorems,
-            16,
-            rt.budget.clone(),
-        );
+        let mut ir =
+            RelationalIrProgram::lower(&kernel, &[], &res.exported_theorems, 16, rt.budget.clone());
 
         // Directly tamper ProofRuleTable row 1 (TRANS): break `p1_rhs == p2_lhs`!
         let (_, proof_tbl) = ir.segments[0]

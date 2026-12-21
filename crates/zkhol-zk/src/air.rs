@@ -195,6 +195,7 @@ fn eval_chip_main_and_ast_air<E: AirField>(
     f: &mut ConstraintFolder<E>,
 ) {
     let one = E::from_u32(1);
+    zkhol_ir::semantics::constrain(chip, cur, next, f);
     match chip {
         ChipKind::TypeTable => {
             let active = cur[type_cols::ACTIVE];
@@ -561,6 +562,8 @@ fn eval_chip_main_and_ast_air<E: AirField>(
             // 9. Empty-hyp rules: DEF_CONST, DEF_TYPE, AXIOM, COMPUTE_EVAL
             let is_empty_hyp_ext = r_def_const + r_def_type + r_axiom + r_compute;
             f.assert_zero_everywhere(is_empty_hyp_ext * (hyps_id - empty_h));
+            f.assert_zero_everywhere(r_def_type * (p1_h - empty_h));
+            f.assert_zero_everywhere((one - r_def_type) * digs[2]);
         }
         ChipKind::ComputeTable => {
             let active = cur[compute_cols::ACTIVE];
@@ -578,5 +581,21 @@ fn eval_chip_main_and_ast_air<E: AirField>(
             f.assert_zero_transition(next[byte_cols::VAL] - val - one);
             f.assert_zero_last_row(val - E::from_u32(255));
         }
+        _ => {}
+    }
+}
+
+impl<E: AirField> zkhol_ir::semantics::Check<E> for ConstraintFolder<E> {
+    fn zero(&mut self, x: E) {
+        self.assert_zero_everywhere(x);
+    }
+    fn first(&mut self, x: E) {
+        self.assert_zero_first_row(x);
+    }
+    fn last(&mut self, x: E) {
+        self.assert_zero_last_row(x);
+    }
+    fn transition(&mut self, x: E) {
+        self.assert_zero_transition(x);
     }
 }

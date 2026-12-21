@@ -2,7 +2,7 @@ use crate::ast_hash::{PublicHypSetAst, PublicTermAst};
 use serde::{Deserialize, Serialize};
 use zkhol_field::{AirField, BabyBear, Ext4};
 
-/// Typed cross-table Lookup Bus identifiers in the zero-trust hardened zkHOL zkVM (16 buses across 9 chips).
+/// Typed cross-table lookup bus identifiers.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[repr(u32)]
 pub enum BusId {
@@ -39,6 +39,25 @@ pub enum BusId {
     HypStruct = 15,
     /// `(trace_id, call_id, fn_id, arg0, arg1, out)` — call-stack frame bus binding caller `CallSite` <-> callee `CallRet`.
     ComputeCall = 16,
+    PublicRom,
+    Rom,
+    TypeShape,
+    Variable,
+    Binding,
+    Resolve,
+    TypeImage,
+    HypImage,
+    SortPart,
+    InstructionEvent,
+    Wire,
+    Gate,
+    NatEquation,
+    PublicCompute,
+    MapStart,
+    TermSymbol,
+    Definition,
+    ConstantInstance,
+    ProofIndex,
 }
 
 impl BusId {
@@ -95,6 +114,8 @@ pub struct PublicStatement {
     pub axioms_used: Vec<PublicAxiom>,
     pub total_proof_steps: usize,
     pub total_compute_steps: usize,
+    pub theory: crate::theory::Theory,
+    pub semantics: crate::semantics::PublicSemantics,
 }
 
 impl PublicStatement {
@@ -102,7 +123,12 @@ impl PublicStatement {
     ///   - For each exported theorem: `-1 / rlc(PublicExport, [H_zeta(hyps_ast), H_zeta(concl_ast)])`
     ///   - For each declared axiom:   `-1 / rlc(PublicAxiom,  [H_zeta(prop_ast)])`
     pub fn public_logup_sum(&self, zeta: Ext4, alpha: Ext4, beta: Ext4) -> Ext4 {
-        let mut sum = Ext4::ZERO;
+        let mut sum = self.semantics.public_sum(&self.theory, zeta, alpha, beta);
+        sum += self.theory.boundary(zeta, alpha, beta);
+        // Active row i supplies i and consumes i+1. Only the two endpoints remain.
+        let end = Ext4::from_u32(self.total_proof_steps as u32) + Ext4::ONE;
+        sum += rlc_tuple(BusId::ProofIndex, &[end], alpha, beta).inv();
+        sum -= rlc_tuple(BusId::ProofIndex, &[Ext4::ONE], alpha, beta).inv();
         for thm in &self.exported_theorems {
             let dh = thm.hyps_ast.hash(zeta);
             let dc = thm.concl_ast.hash(zeta);
