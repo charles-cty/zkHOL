@@ -96,7 +96,9 @@ fn expect_atom(e: &SExpr) -> Result<&str, HolError> {
 fn expect_list(e: &SExpr) -> Result<&[SExpr], HolError> {
     match e {
         SExpr::List(v) => Ok(v.as_slice()),
-        SExpr::Atom(s) => Err(HolError::ParseError(format!("expected list, got atom '{s}'"))),
+        SExpr::Atom(s) => Err(HolError::ParseError(format!(
+            "expected list, got atom '{s}'"
+        ))),
     }
 }
 
@@ -196,6 +198,21 @@ pub fn execute_holp_script(kernel: &mut HolKernel, src: &str) -> Result<ScriptRe
                 };
                 let tid = kernel.rule_define_const(cid, cty, rhs)?;
                 thms.insert(bind.to_string(), tid);
+            }
+            "typedef" => {
+                let [_, bind, ty, abs, rep, nonempty] = list else {
+                    return Err(HolError::ParseError(
+                        "expected (typedef theorem type abs rep nonempty)".into(),
+                    ));
+                };
+                let premise = lookup_thm(&thms, expect_atom(nonempty)?)?;
+                let (_, tid) = kernel.rule_define_type(
+                    expect_atom(ty)?,
+                    expect_atom(abs)?,
+                    expect_atom(rep)?,
+                    premise,
+                )?;
+                thms.insert(expect_atom(bind)?.to_owned(), tid);
             }
             "axiom" => {
                 // (axiom BindName Label PropTerm)

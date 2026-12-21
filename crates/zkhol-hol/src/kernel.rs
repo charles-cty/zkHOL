@@ -181,16 +181,7 @@ impl HolKernel {
         }
         let hyps = self.hyps.union(h1, h2);
         let concl = self.terms.mk_eq(s, u, &mut self.types, &self.sorts)?;
-        Ok(self.push_step(
-            RuleTag::Trans,
-            hyps,
-            concl,
-            thm1,
-            thm2,
-            t1.raw(),
-            0,
-            None,
-        ))
+        Ok(self.push_step(RuleTag::Trans, hyps, concl, thm1, thm2, t1.raw(), 0, None))
     }
 
     /// MK_COMB: `G1 |- f = g`, `G2 |- x = y`  ==>  `G1 U G2 |- f x = g y`
@@ -243,9 +234,15 @@ impl HolKernel {
             let closed = self.terms.close_fvar(head, var_name_id, var_ty);
             debug_assert_eq!(closed, head);
         }
-        let abs_l = self.terms.mk_abs_var(var_name_id, var_ty, lhs, &mut self.types);
-        let abs_r = self.terms.mk_abs_var(var_name_id, var_ty, rhs, &mut self.types);
-        let concl = self.terms.mk_eq(abs_l, abs_r, &mut self.types, &self.sorts)?;
+        let abs_l = self
+            .terms
+            .mk_abs_var(var_name_id, var_ty, lhs, &mut self.types);
+        let abs_r = self
+            .terms
+            .mk_abs_var(var_name_id, var_ty, rhs, &mut self.types);
+        let concl = self
+            .terms
+            .mk_eq(abs_l, abs_r, &mut self.types, &self.sorts)?;
         Ok(self.push_step(
             RuleTag::Abs,
             h,
@@ -268,8 +265,15 @@ impl HolKernel {
             _ => return Err(HolError::NotABetaRedex),
         };
         let reduced = self.terms.open_bvar(body, arg);
-        let subst_id = self.terms.subst_witnesses().last().map(|w| w.subst_id).unwrap_or(0);
-        let concl = self.terms.mk_eq(redex, reduced, &mut self.types, &self.sorts)?;
+        let subst_id = self
+            .terms
+            .subst_witnesses()
+            .last()
+            .map(|w| w.subst_id)
+            .unwrap_or(0);
+        let concl = self
+            .terms
+            .mk_eq(redex, reduced, &mut self.types, &self.sorts)?;
         Ok(self.push_step(
             RuleTag::Beta,
             self.hyps.empty,
@@ -374,11 +378,16 @@ impl HolKernel {
                 .inst_type(ht, subst, &mut self.types, &mut self.sorts)?;
             new_h_terms.push(nt);
         }
-        let new_h = self.hyps.from_terms(new_h_terms);
+        let new_h = self.hyps.image(&new_h_terms);
         let new_c = self
             .terms
             .inst_type(c, subst, &mut self.types, &mut self.sorts)?;
-        let subst_id = self.terms.subst_witnesses().last().map(|w| w.subst_id).unwrap_or(0);
+        let subst_id = self
+            .terms
+            .subst_witnesses()
+            .last()
+            .map(|w| w.subst_id)
+            .unwrap_or(0);
         let sort_w_id = self.sorts.witnesses().last().map(|w| w.id).unwrap_or(0);
         Ok(self.push_step(
             RuleTag::InstType,
@@ -415,10 +424,15 @@ impl HolKernel {
         let new_h_terms: Vec<TermId> = h_terms
             .into_iter()
             .map(|ht| self.terms.subst_term(ht, subst))
-            .collect();
-        let new_h = self.hyps.from_terms(new_h_terms);
+            .collect::<Vec<_>>();
+        let new_h = self.hyps.image(&new_h_terms);
         let new_c = self.terms.subst_term(c, subst);
-        let subst_id = self.terms.subst_witnesses().last().map(|w| w.subst_id).unwrap_or(0);
+        let subst_id = self
+            .terms
+            .subst_witnesses()
+            .last()
+            .map(|w| w.subst_id)
+            .unwrap_or(0);
         Ok(self.push_step(
             RuleTag::Inst,
             new_h,
@@ -443,6 +457,23 @@ impl HolKernel {
         const_ty: TypeId,
         rhs: TermId,
     ) -> Result<ThmId, HolError> {
+        let info = self.terms.const_info(const_id);
+        if self.types.match_type(info.poly_ty, const_ty).is_none() {
+            return Err(HolError::InvalidDefinition(
+                "definition does not match its declared type scheme".into(),
+            ));
+        }
+        if !info.is_overloaded
+            && self
+                .overloading
+                .const_defs()
+                .iter()
+                .any(|d| d.const_id == const_id)
+        {
+            return Err(HolError::InvalidDefinition(
+                "multiple definitions of a non-overloaded constant".into(),
+            ));
+        }
         let rhs_ty = self.terms.type_of(rhs);
         if rhs_ty != const_ty {
             return Err(HolError::TypeMismatch {
@@ -479,7 +510,9 @@ impl HolKernel {
         )?;
 
         let c_term = self.terms.mk_const(const_id, const_ty);
-        let concl = self.terms.mk_eq(c_term, rhs, &mut self.types, &self.sorts)?;
+        let concl = self
+            .terms
+            .mk_eq(c_term, rhs, &mut self.types, &self.sorts)?;
         let cname = self.terms.const_info(const_id).name.clone();
         Ok(self.push_step(
             RuleTag::DefineConst,
@@ -519,11 +552,24 @@ impl HolKernel {
                 ));
             }
         };
+        if self.types.lookup_tcon(name).is_some()
+            || abs_name == rep_name
+            || self.terms.lookup_const(abs_name).is_some()
+            || self.terms.lookup_const(rep_name).is_some()
+        {
+            return Err(HolError::InvalidDefinition(
+                "typedef must introduce fresh type, abstraction and representation symbols".into(),
+            ));
+        }
+        if !self.terms.meta(pred).free_vars.is_empty() {
+            return Err(HolError::InvalidDefinition(
+                "typedef predicate must be closed".into(),
+            ));
+        }
         let pred_ty = self.terms.type_of(pred);
-        let (rep_ty, cod) = self
-            .types
-            .dest_fun(pred_ty)
-            .ok_or_else(|| HolError::NotAFunctionType(self.types.format_type(pred_ty, &self.sorts)))?;
+        let (rep_ty, cod) = self.types.dest_fun(pred_ty).ok_or_else(|| {
+            HolError::NotAFunctionType(self.types.format_type(pred_ty, &self.sorts))
+        })?;
         if cod != self.types.ty_bool {
             return Err(HolError::NotBooleanTerm(
                 self.types.format_type(cod, &self.sorts),
@@ -559,9 +605,15 @@ impl HolKernel {
         let a_var = self.terms.mk_fvar("a", abs_ty);
         let rep_term = self.terms.mk_const(rep_c, rep_fn_ty);
         let abs_term = self.terms.mk_const(abs_c, abs_fn_ty);
-        let rep_a = self.terms.mk_comb(rep_term, a_var, &self.types, &self.sorts)?;
-        let abs_rep_a = self.terms.mk_comb(abs_term, rep_a, &self.types, &self.sorts)?;
-        let concl = self.terms.mk_eq(abs_rep_a, a_var, &mut self.types, &self.sorts)?;
+        let rep_a = self
+            .terms
+            .mk_comb(rep_term, a_var, &self.types, &self.sorts)?;
+        let abs_rep_a = self
+            .terms
+            .mk_comb(abs_term, rep_a, &self.types, &self.sorts)?;
+        let concl = self
+            .terms
+            .mk_eq(abs_rep_a, a_var, &mut self.types, &self.sorts)?;
 
         let thm = self.push_step(
             RuleTag::DefineType,

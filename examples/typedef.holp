@@ -1,0 +1,4 @@
+; The premise is |- (= 0) 0. Neither statement uses an axiom.
+(refl nonempty (const 0 num))
+(typedef abs_rep zero_set abs_zero rep_zero nonempty)
+(export abs_rep)

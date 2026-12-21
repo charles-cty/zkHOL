@@ -71,6 +71,16 @@ impl HypSetDag {
         res
     }
 
+    /// Fold substitution images through witnessed operations (including duplicates).
+    pub fn image(&mut self, terms: &[TermId]) -> HypSetId {
+        let mut acc = self.empty;
+        for &t in terms.iter().rev() {
+            let single = self.singleton(t);
+            acc = self.union(single, acc);
+        }
+        acc
+    }
+
     pub fn from_terms(&mut self, mut terms: Vec<TermId>) -> HypSetId {
         terms.sort_unstable();
         terms.dedup();

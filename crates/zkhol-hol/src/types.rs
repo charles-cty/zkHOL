@@ -119,6 +119,10 @@ impl TypeDag {
         self.tcon_by_name.get(name).copied()
     }
 
+    pub fn declarations(&self) -> &[TConInfo] {
+        &self.tcons
+    }
+
     pub fn tcon_info(&self, id: TConId) -> &TConInfo {
         &self.tcons[id.0 as usize]
     }

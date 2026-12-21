@@ -4,7 +4,9 @@ use smallvec::SmallVec;
 use zkhol_store::{HashConsDag, NodeId};
 
 /// Typeclass identifier (e.g., `HOL.type`, `Groups.plus`, `Groups.monoid`).
-#[derive(Copy, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[derive(
+    Copy, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize,
+)]
 pub struct ClassId(pub u32);
 
 /// Canonical minimized sort identifier (hash-consed set of typeclasses).
@@ -12,7 +14,9 @@ pub struct ClassId(pub u32);
 pub type SortId = NodeId;
 
 /// Type constructor identifier (e.g., `bool`, `fun`, `num`, `list`).
-#[derive(Copy, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[derive(
+    Copy, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize,
+)]
 pub struct TConId(pub u32);
 
 /// Arity declaration: `tcon :: (arg_sorts[0], ..., arg_sorts[n-1]) class`.
@@ -187,10 +191,18 @@ impl SortAlgebra {
     }
 
     /// Register a type constructor arity `tcon :: (arg_sorts...) class` and also propagate to superclasses.
-    pub fn declare_arity(&mut self, tcon: TConId, class: ClassId, arg_sorts: SmallVec<[SortId; 2]>) {
+    pub fn declare_arity(
+        &mut self,
+        tcon: TConId,
+        class: ClassId,
+        arg_sorts: SmallVec<[SortId; 2]>,
+    ) {
         // The arity index is committed in SortClassTable. Do not let the
         // randomized HashSet order change proofs between identical runs.
-        let mut supers: Vec<ClassId> = self.superclasses[class.0 as usize].iter().copied().collect();
+        let mut supers: Vec<ClassId> = self.superclasses[class.0 as usize]
+            .iter()
+            .copied()
+            .collect();
         supers.sort_unstable();
         for sup_c in supers {
             if !self.arities.contains_key(&(tcon, sup_c)) {
@@ -228,6 +240,16 @@ impl SortAlgebra {
         });
         self.witness_cache.insert((type_id, sort_id), id);
         id
+    }
+
+    pub fn class_names(&self) -> &[String] {
+        &self.class_names
+    }
+    pub fn sort_count(&self) -> usize {
+        self.sorts.len()
+    }
+    pub fn arity_declarations(&self) -> &[ArityDecl] {
+        &self.arity_list
     }
 
     pub fn witnesses(&self) -> &[SortWitness] {

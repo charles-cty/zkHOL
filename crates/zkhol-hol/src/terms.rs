@@ -8,7 +8,9 @@ use zkhol_store::{HashConsDag, NodeId};
 
 pub type TermId = NodeId;
 
-#[derive(Copy, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[derive(
+    Copy, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize,
+)]
 pub struct ConstId(pub u32);
 
 pub const CONST_EQ: ConstId = ConstId(0);
@@ -107,6 +109,14 @@ pub struct SubstWitness {
     pub depth: u32,
 }
 
+/// A canonical map shared by all recursively visited nodes of one traversal.
+#[derive(Clone, Debug)]
+pub struct InstMap {
+    pub id: u32,
+    pub kind: SubstKind,
+    pub entries: Vec<(NodeId, NodeId)>,
+}
+
 /// Hash-consed locally-nameless Term DAG.
 #[derive(Clone, Debug)]
 pub struct TermDag {
@@ -117,6 +127,7 @@ pub struct TermDag {
     var_by_name: HashMap<String, u32>,
     subst_witnesses: Vec<SubstWitness>,
     next_subst_id: u32,
+    inst_maps: Vec<InstMap>,
 }
 
 impl TermDag {
@@ -129,6 +140,7 @@ impl TermDag {
             var_by_name: HashMap::new(),
             subst_witnesses: Vec::new(),
             next_subst_id: 1,
+            inst_maps: Vec::new(),
         };
 
         let a = types.mk_tvar("A", sorts.top_sort);
@@ -210,6 +222,10 @@ impl TermDag {
 
     pub fn lookup_const(&self, name: &str) -> Option<ConstId> {
         self.const_by_name.get(name).copied()
+    }
+
+    pub fn declarations(&self) -> &[ConstInfo] {
+        &self.consts
     }
 
     pub fn const_info(&self, id: ConstId) -> &ConstInfo {
@@ -303,11 +319,7 @@ impl TermDag {
                 actual: types.format_type(a_ty, sorts),
             });
         }
-        Ok(self.intern(TermKey::Comb {
-            func,
-            arg,
-            ty: cod,
-        }))
+        Ok(self.intern(TermKey::Comb { func, arg, ty: cod }))
     }
 
     /// Build `\x:ty. body` by closing free variable `(name_id, binder_ty)` to `BVar(0)` in `body`.
@@ -426,10 +438,9 @@ impl TermDag {
         subst_id: u32,
     ) -> TermId {
         let res = match *self.dag.get(term) {
-            TermKey::FVar {
-                name_id: n,
-                ty: t,
-            } if n == name_id && t == var_ty => self.mk_bvar(depth, var_ty),
+            TermKey::FVar { name_id: n, ty: t } if n == name_id && t == var_ty => {
+                self.mk_bvar(depth, var_ty)
+            }
             TermKey::Comb { func, arg, ty } => {
                 let nf = self.close_fvar_rec(func, name_id, var_ty, depth, subst_id);
                 let na = self.close_fvar_rec(arg, name_id, var_ty, depth, subst_id);
@@ -542,12 +553,23 @@ impl TermDag {
 
     /// Simultaneous capture-avoiding substitution of free variables `{(name_id, ty) -> term}`.
     /// Records every structural induction step for `SubstTable`.
-    pub fn subst_term(
-        &mut self,
-        term: TermId,
-        subst: &HashMap<(u32, TypeId), TermId>,
-    ) -> TermId {
+    pub fn subst_term(&mut self, term: TermId, subst: &HashMap<(u32, TypeId), TermId>) -> TermId {
         let subst_id = self.alloc_subst_id();
+        let mut entries: Vec<_> = subst
+            .iter()
+            .map(|(&(name, ty), &dst)| ((name, ty), dst))
+            .collect();
+        entries.sort_unstable();
+        let mut map: Vec<_> = entries
+            .into_iter()
+            .map(|((name, ty), dst)| (self.mk_fvar_id(name, ty), dst))
+            .collect();
+        map.sort_unstable();
+        self.inst_maps.push(InstMap {
+            id: subst_id,
+            kind: SubstKind::TermSubst,
+            entries: map,
+        });
         self.subst_term_rec(term, subst, subst_id)
     }
 
@@ -617,10 +639,25 @@ impl TermDag {
         types: &mut TypeDag,
         sorts: &mut SortAlgebra,
     ) -> Result<TermId, HolError> {
-        for (&(_, req_sort), &target_ty) in subst {
+        let mut entries: Vec<_> = subst
+            .iter()
+            .map(|(&(name, sort), &dst)| ((name, sort), dst))
+            .collect();
+        entries.sort_unstable();
+        for &((_, req_sort), target_ty) in &entries {
             types.check_sort(target_ty, req_sort, sorts)?;
         }
         let subst_id = self.alloc_subst_id();
+        let mut map: Vec<_> = entries
+            .into_iter()
+            .map(|((name, sort), dst)| (types.mk_tvar_id(name, sort), dst))
+            .collect();
+        map.sort_unstable();
+        self.inst_maps.push(InstMap {
+            id: subst_id,
+            kind: SubstKind::TypeInst,
+            entries: map,
+        });
         Ok(self.inst_type_rec(term, subst, types, subst_id))
     }
 
@@ -719,6 +756,10 @@ impl TermDag {
                 self.collect_tvars(body, types, out);
             }
         }
+    }
+
+    pub fn inst_maps(&self) -> &[InstMap] {
+        &self.inst_maps
     }
 
     pub fn subst_witnesses(&self) -> &[SubstWitness] {
