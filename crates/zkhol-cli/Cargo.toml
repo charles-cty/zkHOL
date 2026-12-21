@@ -1,0 +1,23 @@
+[package]
+name = "zkhol-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Command-line interface and benchmarks for the zkHOL Zero-Knowledge Formal Verification zkVM"
+
+[[bin]]
+name = "zkhol"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+bincode.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+zkhol-backend.workspace = true
+zkhol-compute.workspace = true
+zkhol-field.workspace = true
+zkhol-hol.workspace = true
+zkhol-ir.workspace = true
+zkhol-store.workspace = true
+zkhol-zk.workspace = true

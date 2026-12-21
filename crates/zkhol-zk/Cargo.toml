@@ -1,0 +1,19 @@
+[package]
+name = "zkhol-zk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lookup-centric multi-table BabyBear STARK prover/verifier (LogUp + FRI + recursive binary-tree aggregation) for zkHOL"
+
+[dependencies]
+rayon.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+zkhol-backend.workspace = true
+zkhol-field.workspace = true
+zkhol-ir.workspace = true
+zkhol-store.workspace = true
+
+[dev-dependencies]
+zkhol-compute.workspace = true
+zkhol-hol.workspace = true

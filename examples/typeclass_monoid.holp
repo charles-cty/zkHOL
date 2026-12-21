@@ -1,0 +1,29 @@
+; Isabelle/HOL-style typeclasses, subclass hierarchy, arities, and arXiv:2002.10212
+; orthogonal ad-hoc overloading verified inside zkHOL!
+
+(class semigroup)
+(class monoid semigroup)
+(class comm_monoid monoid)
+
+; Type constructor arities: num :: comm_monoid, list :: (monoid) monoid
+(arity num comm_monoid ())
+(arity list monoid (monoid))
+
+; Ad-hoc overloaded constant `neutral` defined orthogonally at `num` and `bool`
+(overload_const neutral 'A)
+(overload_def neutral_num neutral num (const 0 num))
+(overload_def neutral_bool neutral bool (const F bool))
+
+; Polymorphic theorem constrained by sort `monoid`
+(refl r_poly (var m 'A::monoid))
+
+; Sort-checked type instantiation: 'A::monoid |-> (num list)
+; Succeeds because num :: comm_monoid <= monoid and list :: (monoid) monoid!
+(inst_type r_list ((A monoid (list num))) r_poly)
+
+; Abstract over the list variable
+(abs r_list_fn m (list num) r_list)
+
+(export neutral_num)
+(export neutral_bool)
+(export r_list_fn)

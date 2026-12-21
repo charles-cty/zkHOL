@@ -1,0 +1,21 @@
+; Classic HOL+ equality, beta-reduction, and abstraction proof
+; Compatible with HOL4, HOL Light, and Isabelle/HOL core rules
+
+(refl r_x (var x num))
+(refl r_y (var y num))
+
+; Identity lambda beta-conversion: |- (\z:num. z) x = x
+(beta r_beta (app (lam z num (var z num)) (var x num)))
+
+; Transitivity chain: |- (\z:num. z) x = x
+(trans r_id r_beta r_x)
+
+; Abstraction (x not free in empty hypotheses): |- (\x. (\z. z) x) = (\x. x)
+(abs r_eta_id x num r_id)
+
+; Boolean deduction antisymmetry: {p} |- p  ==>  |- p = p
+(assume a_p (var p bool))
+(deduct_antisym r_pp a_p a_p)
+
+(export r_eta_id)
+(export r_pp)

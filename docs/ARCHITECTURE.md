@@ -1,0 +1,56 @@
+# zkHOL Architecture Deep-Dive
+
+## 1. Why a Typed Relational SSA Proof IR (Not a Stack/Register VM)?
+
+General-purpose zkVMs emulate a fetch-decode-execute CPU loop with linear RAM, paying large per-instruction overheads for program counters, register files, memory read/write timestamps, and sequential trace dependencies.
+
+Formal proofs in Higher-Order Logic (HOL4, HOL Light, Isabelle/HOL) are **pure immutable DAGs**:
+- Types, terms, hypothesis sets, and theorems are write-once content-addressed nodes.
+- Proof checking has no mutable global heap; checking step $k$ depends only on immutable ancestor IDs $< k$.
+
+By compiling HOL+ directly into a **Typed Relational SSA Proof IR**:
+1. Every node class lives in its own narrow, specialized **SoA relational table (chip)** (`TypeTable`, `TermTable`, `HypSetTable`, `SortClassTable`, `SubstTable`, `ProofRuleTable`, `ComputeTable`).
+2. Row validation inside every chip is **100% data-parallel** across rows.
+3. Cross-table references (e.g., `ProofRuleTable` referencing premise theorems, conclusion terms, or `ComputeTable` call results) are verified via **Haböck LogUp** logarithmic-derivative lookups over $\mathbb{F}_{p^4}$.
+4. Locally-nameless representation (de Bruijn indices for bound variables + hash-consing) reduces $\alpha$-equivalence to a single BabyBear equality constraint `id_1 == id_2`.
+
+## 2. HOL+ & arXiv:2002.10212 Consistency
+
+HOL+ combines the classic Q0 / HOL Light / HOL4 kernel with Isabelle/HOL's **typeclasses (sorts)** and **ad-hoc overloading**:
+- **Sorts & Arities**: Every type variable carries a canonical minimized `SortId`. `INST_TYPE` checks `ty :: sort` via `SortAlgebra` and emits explicit `SortWitness` nodes into `SortClassTable`.
+- **Ad-hoc Overloading (`crates/zkhol-hol/src/overload.rs`)**:
+  - **Orthogonality**: Robinson unification guarantees no two definitions of the same overloaded constant have unifiable LHS type instances.
+  - **Substitutive Dependency Acyclicity**: Unification-driven DFS across constant and typedef dependencies rejects direct cycles (`c[bool] = ~c[bool]`), mutual cycles, and cross-type Kunčar–Popescu paradoxes (`c['a list] -> d['a]`, `d[bool] -> c[bool list]`), while permitting structurally descending recursion (`eq['a list] -> eq['a]`).
+
+## 3. Verified Computation Coprocessor (`crates/zkhol-compute`)
+
+Inspired by *"Fast, Verified Computation for HOL ITPs"* (`cv_compute`), ground equational computations (`fib`, `fact`, `gcd`, arithmetic, pair/list traversal) bypass millions of primitive `BETA`/`TRANS`/`MK_COMB` steps:
+- Values embed into `CvVal = Num(u32) | Pair(CvId, CvId)`.
+- The evaluator executes natively and emits low-degree ($\le 3$) witness rows (`Add`, monus `Sub` with borrow bit, `Mul`, `Div`/`Mod` with `a = q*b + r`, `Eq` with inverse witness `(a-b)*inv + out = 1`).
+- `ProofRuleTable` consumes `BusId::ComputeBridge(trace_id, fn_id)` matched by `ComputeTable`'s `CallRet` row.
+
+## 4. Lookup-Centric Multi-Table STARK & Recursive Aggregation (`crates/zkhol-zk`)
+
+- **Field**: BabyBear $p = 2^{31} - 2^{27} + 1$ with AVX2 8-wide Montgomery SIMD (`_mm256_mul_epu32` + branchless `_mm256_min_epu32` reduction) and quartic extension $\mathbb{F}_{p^4} = \mathbb{F}_p[X]/(X^4 - 11)$.
+- **Commitments**: Poseidon2 ($t = 16$, $d = 7$) Merkle trees over coset LDEs ($g_{\text{coset}} = 31$, blowup $4\times$).
+- **DEEP-ALI + LogUp**:
+  - Global Fiat-Shamir commits all segment main trace roots *before* deriving shared LogUp challenges $(\alpha, \beta) \in \mathbb{F}_{p^4}^2$.
+  - Each chip proves both its main AIR constraints and its LogUp running-sum transition/boundary AIR (`phi(1) = 0`, `(phi(gx) - phi(x))*den(x) = num(x)`, last-row `claimed_sum`) via degree-$< 3N$ quotient chunking (`Q_0 + X^N Q_1 + X^{2N} Q_2`) + DEEP composition + full FRI commit & query rounds.
+- **Recursive Binary-Tree Aggregation**:
+  - Large DAGs are partitioned into topological segments bounded by `MemoryBudget`.
+  - Segment proofs are folded pairwise in a binary tree summing `segment_logup_sum` and compressing `segment_digest` via Poseidon2.
+  - At the root, all internal cross-segment bus terms cancel, and the verifier asserts `root_logup_sum + public_export_logup_sum == 0`.
+
+## 5. Adaptive 3-Tier Heterogeneous Execution
+
+```
+  Tier 0: NVIDIA GPU + VRAM (CUDA kernels in crates/zkhol-cuda)
+          └─ Activated ONLY if cc >= 7.5 AND VRAM >= 6 GiB AND not denylisted
+             (GT 1030 sm_61 / 2 GiB is automatically skipped)
+                  │
+                  ▼ (fallback / default on consumer CPU machines)
+  Tier 1: CPU + RAM (AVX2 8-wide SIMD + Rayon multi-threading + 64B-aligned SoA)
+                  │
+                  ▼ (MemoryBudget SoftSpill >= 75% / HardSpill >= 100%)
+  Tier 2: SSD Streaming (Non-Compute: CRC32-verified chunked column spill & tiled streaming)
+```
