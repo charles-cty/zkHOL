@@ -43,7 +43,7 @@ Inspired by *"Fast, Verified Computation for HOL ITPs"* (`cv_compute`), ground e
   - Global Fiat-Shamir commits `PublicStatement` canonical ASTs and all segment main trace roots *before* deriving shared challenges $(\zeta, \alpha, \beta) \in \mathbb{F}_{p^4}^3$.
   - Every chip proves its main AIR constraints, bottom-up $H_\zeta$ AST hash recurrences, in-row LogUp slot quotient equations ($q_j \cdot d_j = m_j$, $(1 - \text{gate}_j) \cdot q_j = 0$), and LogUp running-sum transition/boundary AIR (`phi(1) = 0`, `phi(gx) - phi(x) = sum_j q_j(x)`, last-row `claimed_sum`) via degree-$< 3N$ quotient chunking (`Q_0 + X^N Q_1 + X^{2N} Q_2`) + DEEP composition + full FRI commit & query rounds.
 - **Binary-tree aggregation** (not recursive proof compression):
-  - Large DAGs are partitioned into topological segments bounded by `MemoryBudget`.
+  - The [CPU scheduler](CPU.md) selects the proof-step cap from the estimated working set. Global tables stay in the first segment.
   - Segment proofs are folded pairwise in a binary tree summing `segment_logup_sum` and compressing `segment_digest` via Poseidon2.
   - At the root, all internal cross-segment bus terms cancel, and the verifier independently computes `public_logup_sum(zeta, alpha, beta)` over the statement (including definitions, program wiring, ROM, constant instances and step endpoints) and asserts `root_logup_sum + public_logup_sum == 0`.
 
@@ -64,6 +64,6 @@ Inspired by *"Fast, Verified Computation for HOL ITPs"* (`cv_compute`), ground e
                   ▼ (fallback / default on consumer CPU machines)
   Tier 1: CPU + RAM (AVX-512F / AVX2 / scalar + Rayon + 64B-aligned SoA)
                   │
-                  ▼ (MemoryBudget SoftSpill >= 75% / HardSpill >= 100%)
+                  ▼ (MemoryBudget SoftSpill >= 75% / HardSpill >= 85%)
   Tier 2: SSD Streaming (Non-Compute: CRC32-verified chunked column spill & tiled streaming)
 ```

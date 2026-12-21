@@ -1,6 +1,6 @@
 # zkHOL
 
-**zkHOL** is an experimental transparent STARK prover and verifier for Higher-Order Logic proofs. **The current protocol is not zero-knowledge.** Do not supply secrets. See the [trust model](docs/TRUST_MODEL.md), [HOL profile](docs/HOL_SEMANTICS.md), [AIR contracts](docs/AIR_SPECIFICATION.md) and [CPU baseline](docs/BASELINE.md).
+**zkHOL** is an experimental transparent STARK prover and verifier for Higher-Order Logic proofs. **The current protocol is not zero-knowledge.** Do not supply secrets. See the [trust model](docs/TRUST_MODEL.md), [HOL profile](docs/HOL_SEMANTICS.md) and [AIR contracts](docs/AIR_SPECIFICATION.md). For CPU performance, see the [tuning guide](docs/CPU.md) and [measurements](docs/BASELINE.md).
 
 Instead of mimicking a von Neumann stack or register CPU, zkHOL compiles **HOL+** proofs directly into a **Typed Relational SSA Proof IR**—a content-addressed, DAG-structured, embarrassingly parallel multi-table relational machine verified via **BabyBear STARKs + Haböck LogUp + FRI + binary-tree commitments**.
 
@@ -23,7 +23,7 @@ Instead of mimicking a von Neumann stack or register CPU, zkHOL compiles **HOL+*
 3. **Typed Relational SSA Proof IR (`crates/zkhol-ir`)**
    - Lowers proof DAGs and coprocessor traces into 17 relational SSA chips. The semantic chips check shared instantiation maps, typeclass derivations, CV dataflow and bounded natural arithmetic.
    - Uses [35 typed lookup buses](docs/ARCHITECTURE.md) for cross-table references and public boundaries.
-   - Topological **DAG Segment Partitioner** slices large proofs into memory-bounded segments with conserved boundary buses.
+   - Topological **DAG Segment Partitioner** uses the memory budget to select proof-step segments with conserved boundary buses.
 
 4. **Lookup-Centric Multi-Table Small-Field zkVM (`crates/zkhol-field`, `crates/zkhol-zk`)**
    - **BabyBear** prime field ($p = 2^{31} - 2^{27} + 1$) + quartic extension $\mathbb{F}_{p^4} = \mathbb{F}_p[X]/(X^4 - 11)$.
@@ -35,8 +35,8 @@ Instead of mimicking a von Neumann stack or register CPU, zkHOL compiles **HOL+*
    - **Core Storage**: Content-addressed `HashConsDag` (AoS construction) transposed into 64-byte cache-line aligned `SoaTable` columnar matrices.
    - **Adaptive `MemoryBudget` & 3-Tier Hierarchy**:
      - **Tier 0 (GPU + VRAM)**: CUDA C++ kernels in `crates/zkhol-cuda` (`babybear.cuh`, NTT butterfly, Poseidon2 Merkle layer), strictly gated by `GpuEligibilityPolicy` ($\text{cc} \ge 7.5$ & $\text{VRAM} \ge 6\text{ GiB}$; entry-level GPUs like **GT 1030** are automatically skipped).
-     - **Tier 1 (CPU + RAM + SIMD)**: Runtime dispatch to AVX-512F (16 lanes), AVX2 (8 lanes), or portable scalar kernels. Rayon distributes independent NTT/LDE, Poseidon2/Merkle, AIR, and DEEP batches.
-     - **Tier 2 (SSD Streaming, Non-Compute)**: CRC32-verified disk-backed `SsdStreamStore` that transparently spills cold `SoaTable` columns & segments under RAM pressure and streams them back in bounded tiles.
+     - **Tier 1 (CPU + RAM + SIMD)**: Runtime dispatch to AVX-512F (16 lanes), AVX2 (8 lanes), or portable scalar kernels. Rayon distributes chips, NTT/LDE columns, LogUp blocks, Poseidon2/Merkle hashes, AIR, OOD and DEEP batches.
+     - **Tier 2 (SSD Streaming, Non-Compute)**: CRC32-verified disk-backed `SsdStreamStore` that spills cold tables and streams oversized LDE matrices in checked tiles.
 
 ## Quick Start
 
