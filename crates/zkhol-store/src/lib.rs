@@ -1,0 +1,87 @@
+pub mod budget;
+pub mod dag;
+pub mod soa;
+pub mod ssd;
+
+pub use budget::{MemoryBudget, MemoryPressure, MemoryStats};
+pub use dag::{DagStats, HashConsDag, NodeId};
+pub use soa::{AlignedColumn, ColumnResidency, SoaTable};
+pub use ssd::{DiskHandle, SsdError, SsdStreamStore};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zkhol_field::BabyBear;
+
+    #[test]
+    fn test_hash_cons_dag_sharing() {
+        let mut dag: HashConsDag<(u32, u32)> = HashConsDag::new();
+        let a = dag.intern((1, 2));
+        let b = dag.intern((3, 4));
+        let a2 = dag.intern((1, 2));
+        assert_eq!(a, a2);
+        assert_ne!(a, b);
+        assert_eq!(dag.len(), 2);
+        assert_eq!(dag.stats().cache_hits, 1);
+        assert_eq!(*dag.get(b), (3, 4));
+    }
+
+    #[test]
+    fn test_aligned_column_and_ssd_streaming() {
+        let budget = MemoryBudget::new(8 * 1024 * 1024, 0);
+        let ssd = SsdStreamStore::new_temp(budget.clone()).unwrap();
+
+        let mut table = SoaTable::new(
+            "test_chip",
+            vec!["c0".into(), "c1".into(), "c2".into()],
+            256,
+            budget.clone(),
+        );
+        for i in 0..200u32 {
+            table.push_row(&[
+                BabyBear::new(i),
+                BabyBear::new(i * 3 + 1),
+                BabyBear::new(i * i),
+            ]);
+        }
+        table.pad_to_power_of_two(64);
+        assert_eq!(table.num_rows(), 256);
+
+        // Verify 64-byte alignment
+        let col0 = table.col_slice(0).unwrap();
+        assert_eq!((col0.as_ptr() as usize) % 64, 0);
+
+        let ram_before_spill = budget.live_ram_bytes();
+        assert!(ram_before_spill > 0);
+
+        // Spill to SSD Tier-2
+        let freed = table.spill_to_ssd(&ssd).unwrap();
+        assert!(freed > 0);
+        assert!(table.is_spilled());
+        assert_eq!(budget.live_ram_bytes(), 0);
+
+        // Stream in tiles directly from SSD without reloading into full RAM
+        let mut seen = 0usize;
+        table
+            .stream_row_tiles(Some(&ssd), 37, |offset, cols| {
+                assert_eq!(cols.len(), 3);
+                for j in 0..cols[0].len() {
+                    let row_i = offset + j;
+                    if row_i < 200 {
+                        assert_eq!(cols[0][j], BabyBear::new(row_i as u32));
+                        assert_eq!(cols[1][j], BabyBear::new(row_i as u32 * 3 + 1));
+                    } else {
+                        assert_eq!(cols[0][j], BabyBear::ZERO);
+                    }
+                    seen += 1;
+                }
+            })
+            .unwrap();
+        assert_eq!(seen, 256);
+
+        // Reload from SSD and verify exact match
+        table.reload_from_ssd(&ssd).unwrap();
+        assert!(!table.is_spilled());
+        assert_eq!(table.get_row(42)[2], BabyBear::new(42 * 42));
+    }
+}
