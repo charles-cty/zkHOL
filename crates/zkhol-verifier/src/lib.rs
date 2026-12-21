@@ -53,18 +53,29 @@ fn flatten<'a>(node: &'a AggregationTree, out: &mut Vec<&'a SegmentProof>) {
 /// The recursion-limited JSON section contains the only recursive data. The
 /// binary tail is a list of bounded-depth segments, not a recursive tree.
 pub fn encode(proof: &ZkHolProof) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    encode_into(proof, &mut out)?;
+    Ok(out)
+}
+
+/// Stream the binary tail without keeping a second proof in memory.
+pub fn encode_into(proof: &ZkHolProof, mut out: impl std::io::Write) -> Result<usize> {
     let statement = serde_json::to_vec(&proof.statement)?;
     ensure!(statement.len() <= MAX_STATEMENT, "statement too large");
     serde_json::from_slice::<PublicStatement>(&statement)
         .context("statement exceeds v5 nesting limit")?;
-    let mut out = MAGIC.to_vec();
-    out.extend_from_slice(&(statement.len() as u32).to_le_bytes());
-    out.extend_from_slice(&statement);
     let mut leaves = Vec::new();
     flatten(&proof.tree, &mut leaves);
-    codec().serialize_into(&mut out, &(&proof.fri_cfg, proof.root_digest, leaves))?;
-    ensure!(out.len() <= MAX_FILE, "proof exceeds v5 size limit");
-    Ok(out)
+    let body = (&proof.fri_cfg, proof.root_digest, leaves);
+    let header = MAGIC.len() + 4 + statement.len();
+    let size = codec().serialized_size(&body)? as usize;
+    ensure!(size <= MAX_FILE - header, "proof exceeds v5 size limit");
+    out.write_all(MAGIC)?;
+    out.write_all(&(statement.len() as u32).to_le_bytes())?;
+    out.write_all(&statement)?;
+    codec().serialize_into(&mut out, &body)?;
+    out.flush()?;
+    Ok(header + size)
 }
 
 pub fn decode(bytes: &[u8]) -> Result<ZkHolProof> {

@@ -21,6 +21,4 @@ zkhol-hol.workspace = true
 zkhol-ir.workspace = true
 zkhol-store.workspace = true
 zkhol-zk.workspace = true
-
-[dev-dependencies]
 tempfile.workspace = true

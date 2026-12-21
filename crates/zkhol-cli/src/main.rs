@@ -41,11 +41,11 @@ enum Command {
         /// Input format override.
         #[arg(long, value_enum, default_value_t = InputFormat::Auto)]
         format: InputFormat,
-        /// Adaptive RAM budget in MiB (cold segments spill to Tier-2 SSD Streaming).
-        #[arg(long, default_value_t = 128)]
-        ram_budget_mb: u64,
+        /// Process RAM target in MiB. Defaults to detected safe headroom.
+        #[arg(long)]
+        ram_budget_mb: Option<u64>,
         /// Maximum proof steps per topological DAG segment.
-        #[arg(long, default_value_t = 64)]
+        #[arg(long, default_value_t = 1 << 25)]
         max_segment_rows: usize,
         /// Number of FRI queries.
         #[arg(long, default_value_t = 24)]
@@ -68,8 +68,8 @@ enum Command {
     Demo {
         #[arg(long, default_value_t = 20)]
         fib_n: u32,
-        #[arg(long, default_value_t = 64)]
-        ram_budget_mb: u64,
+        #[arg(long)]
+        ram_budget_mb: Option<u64>,
     },
 
     /// Run CPU+AVX2 SIMD + SSD Streaming throughput & memory benchmark.
@@ -80,13 +80,39 @@ enum Command {
         /// Fibonacci argument for verified CV coprocessor benchmark.
         #[arg(long, default_value_t = 25)]
         fib_n: u32,
-        /// Adaptive RAM budget in MiB.
-        #[arg(long, default_value_t = 64)]
-        ram_budget_mb: u64,
+        /// Process RAM target in MiB. Defaults to detected safe headroom.
+        #[arg(long)]
+        ram_budget_mb: Option<u64>,
         /// Max proof steps per segment (exercises recursive binary aggregation).
-        #[arg(long, default_value_t = 32)]
+        #[arg(long, default_value_t = 1 << 25)]
         segment_rows: usize,
     },
+}
+
+fn runtime(requested: Option<u64>) -> Result<HeterogeneousRuntime> {
+    let rt = HeterogeneousRuntime::auto(requested)?;
+    println!(
+        "[zkHOL] {} | Requested {} | Effective target {} MiB",
+        rt.plan.summary(),
+        requested
+            .map(|x| format!("{x} MiB"))
+            .unwrap_or_else(|| "auto".into()),
+        rt.budget.max_ram_bytes() >> 20
+    );
+    Ok(rt)
+}
+
+fn memory_report(rt: &HeterogeneousRuntime) {
+    let stats = rt.budget.stats();
+    let mib = |v: u64| v as f64 / 1048576.;
+    println!(
+        "Peak RSS: {:.2} MiB | Peak tables: {:.2} MiB | Peak planned: {:.2} MiB | SSD writes: {:.2} MiB | SSD reads: {:.2} MiB",
+        mib(stats.peak_rss_bytes),
+        mib(stats.peak_ram_bytes),
+        mib(stats.peak_committed_bytes),
+        mib(stats.total_ssd_writes),
+        mib(stats.total_ssd_reads)
+    );
 }
 
 fn main() -> Result<()> {
@@ -128,6 +154,23 @@ fn main() -> Result<()> {
                 })
             });
             anyhow::ensure!(output != input, "input and output paths must differ");
+            let rt = if statement_only {
+                None
+            } else {
+                Some(runtime(ram_budget_mb)?)
+            };
+            let _source = rt
+                .as_ref()
+                .map(|rt| {
+                    rt.budget.try_reserve(
+                        std::fs::metadata(&input)
+                            .map_or(0, |m| m.len())
+                            .saturating_mul(4)
+                            .saturating_add(256 << 10),
+                        "source parsing",
+                    )
+                })
+                .transpose()?;
             let src = std::fs::read_to_string(&input)
                 .with_context(|| format!("failed to read {}", input.display()))?;
             let effective_fmt = match format {
@@ -148,6 +191,8 @@ fn main() -> Result<()> {
                 InputFormat::Holp | InputFormat::Auto => execute_holp_script(&mut kernel, &src)?,
             };
 
+            drop(src);
+            drop(_source);
             let mut compute_traces = Vec::new();
             if let Some(spec) = compute {
                 let (thm_name, thm_id, trace) = run_compute_spec(&mut kernel, &spec, 1)?;
@@ -169,34 +214,51 @@ fn main() -> Result<()> {
                 );
                 return Ok(());
             }
-            let rt = HeterogeneousRuntime::auto(Some(ram_budget_mb))?;
-            println!("[zkHOL] {}", rt.plan.summary());
-
-            let mut ir = RelationalIrProgram::lower(
-                &kernel,
-                &compute_traces,
-                &script_res.exported_theorems,
-                max_segment_rows,
-                rt.budget.clone(),
-            );
-            anyhow::ensure!(
-                ir.verify_bus_conservation(),
-                "internal error: LogUp bus conservation violated"
-            );
-
-            let t_prove = Instant::now();
+            let rt = rt.unwrap();
             let fri_cfg = FriConfig {
                 blowup: 4,
                 num_queries: queries,
             };
+            let cap = zkhol_zk::schedule::segment_rows(
+                kernel.steps().len(),
+                max_segment_rows,
+                &fri_cfg,
+                &rt.budget,
+            )?;
+            let mut ir = RelationalIrProgram::try_lower(
+                &kernel,
+                &compute_traces,
+                &script_res.exported_theorems,
+                cap,
+                rt.budget.clone(),
+                Some(&rt.ssd),
+            )?;
+            drop(kernel);
+            drop(compute_traces);
+            {
+                let _scratch = rt
+                    .budget
+                    .try_reserve(ir.digest_bytes() + (2 << 20), "bus conservation")?;
+                anyhow::ensure!(
+                    ir.check_bus_conservation(Some(&rt.ssd))?,
+                    "internal error: LogUp bus conservation violated"
+                );
+            }
+            let t_prove = Instant::now();
             let proof = prove_zkhol_program(&mut ir, fri_cfg, &rt)?;
             let prove_ms = t_prove.elapsed().as_secs_f64() * 1000.0;
 
-            let bytes = zkhol_verifier::encode(&proof)?;
-            std::fs::write(&output, &bytes)
+            drop(ir);
+            let dir = output
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+            let bytes =
+                zkhol_verifier::encode_into(&proof, std::io::BufWriter::new(tmp.as_file_mut()))?;
+            tmp.persist(&output)
                 .with_context(|| format!("failed to write {}", output.display()))?;
-
-            let stats = rt.budget.stats();
+            memory_report(&rt);
             println!(
                 "[zkHOL] Proved {} HOL+ steps ({} compute steps, {} segments) in {:.2} ms (total {:.2} ms)",
                 proof.statement.total_proof_steps,
@@ -206,11 +268,9 @@ fn main() -> Result<()> {
                 t0.elapsed().as_secs_f64() * 1000.0
             );
             println!(
-                "[zkHOL] Proof written to {} ({:.2} KiB) | Peak RAM: {:.2} MiB | SSD Spilled: {:.2} MiB",
+                "[zkHOL] Proof written to {} ({:.2} KiB)",
                 output.display(),
-                bytes.len() as f64 / 1024.0,
-                stats.peak_ram_bytes as f64 / (1024.0 * 1024.0),
-                stats.total_ssd_writes as f64 / (1024.0 * 1024.0),
+                bytes as f64 / 1024.
             );
             for thm in &proof.statement.exported_theorems {
                 println!("  Exported theorem [{}]: {}", thm.name, thm.pretty);
@@ -259,10 +319,9 @@ fn run_compute_spec(
     Ok((format!("{fname}_{args_str}"), thm_id, trace))
 }
 
-fn run_demo(fib_n: u32, ram_budget_mb: u64) -> Result<()> {
-    let rt = HeterogeneousRuntime::auto(Some(ram_budget_mb))?;
+fn run_demo(fib_n: u32, ram_budget_mb: Option<u64>) -> Result<()> {
+    let rt = runtime(ram_budget_mb)?;
     println!("=== zkHOL End-to-End Formal Verification Demo ===");
-    println!("{}", rt.plan.summary());
 
     let script = r#"
         ; Isabelle/HOL-style typeclass hierarchy & arities
@@ -304,20 +363,24 @@ fn run_demo(fib_n: u32, ram_budget_mb: u64) -> Result<()> {
     res.exported_theorems
         .push((format!("fib_{fib_n}"), fib_thm));
 
-    let mut ir = RelationalIrProgram::lower(
+    let mut ir = RelationalIrProgram::try_lower(
         &kernel,
         &[fib_trace],
         &res.exported_theorems,
         4,
         rt.budget.clone(),
-    );
-    anyhow::ensure!(ir.verify_bus_conservation());
+        Some(&rt.ssd),
+    )?;
+    drop(kernel);
+    anyhow::ensure!(ir.check_bus_conservation(Some(&rt.ssd))?);
 
     let t_p = Instant::now();
     let proof = prove_zkhol_program(&mut ir, FriConfig::default(), &rt)?;
     let prove_ms = t_p.elapsed().as_secs_f64() * 1000.0;
 
-    let proof_bytes = zkhol_verifier::encode(&proof)?;
+    drop(ir);
+    let proof_bytes = zkhol_verifier::encode_into(&proof, std::io::sink())?;
+    memory_report(&rt);
     let t_v = Instant::now();
     verify_zkhol_proof(&proof)?;
     let verify_ms = t_v.elapsed().as_secs_f64() * 1000.0;
@@ -326,7 +389,7 @@ fn run_demo(fib_n: u32, ram_budget_mb: u64) -> Result<()> {
         "[STARK+LogUp] Proved in {:.2} ms | Verified in {:.2} ms | Proof size: {:.2} KiB | Segments: {}",
         prove_ms,
         verify_ms,
-        proof_bytes.len() as f64 / 1024.0,
+        proof_bytes as f64 / 1024.0,
         proof.tree.num_leaves()
     );
     println!("Exported verified theorems:");
@@ -343,11 +406,18 @@ fn run_demo(fib_n: u32, ram_budget_mb: u64) -> Result<()> {
     Ok(())
 }
 
-fn run_bench(steps: usize, fib_n: u32, ram_budget_mb: u64, segment_rows: usize) -> Result<()> {
-    let rt = HeterogeneousRuntime::auto(Some(ram_budget_mb))?;
+fn run_bench(
+    steps: usize,
+    fib_n: u32,
+    ram_budget_mb: Option<u64>,
+    segment_rows: usize,
+) -> Result<()> {
+    let rt = runtime(ram_budget_mb)?;
     println!("=== zkHOL Performance & Memory Benchmark ===");
-    println!("{}", rt.plan.summary());
 
+    let _input = rt
+        .budget
+        .try_reserve((steps as u64).saturating_mul(256), "synthetic HOL input")?;
     let mut kernel = HolKernel::new();
     let ty_num = kernel.types.ty_num;
     let x = kernel.terms.mk_fvar("x", ty_num);
@@ -364,14 +434,23 @@ fn run_bench(steps: usize, fib_n: u32, ram_budget_mb: u64, segment_rows: usize) 
         (format!("fib_{fib_n}"), fib_thm),
     ];
 
+    drop(_input);
+    let segment_rows = zkhol_zk::schedule::segment_rows(
+        kernel.steps().len(),
+        segment_rows,
+        &FriConfig::default(),
+        &rt.budget,
+    )?;
     let t_lower = Instant::now();
-    let mut ir = RelationalIrProgram::lower(
+    let mut ir = RelationalIrProgram::try_lower(
         &kernel,
         &[fib_trace],
         &exports,
         segment_rows,
         rt.budget.clone(),
-    );
+        Some(&rt.ssd),
+    )?;
+    drop(kernel);
     let lower_ms = t_lower.elapsed().as_secs_f64() * 1000.0;
 
     let t_prove = Instant::now();
@@ -382,8 +461,8 @@ fn run_bench(steps: usize, fib_n: u32, ram_budget_mb: u64, segment_rows: usize) 
     verify_zkhol_proof(&proof)?;
     let verify_ms = t_verify.elapsed().as_secs_f64() * 1000.0;
 
-    let bytes = zkhol_verifier::encode(&proof)?;
-    let stats = rt.budget.stats();
+    drop(ir);
+    let bytes = zkhol_verifier::encode_into(&proof, std::io::sink())?;
 
     println!(
         "HOL+ steps: {} | Compute steps: {} | Segments: {}",
@@ -399,12 +478,7 @@ fn run_bench(steps: usize, fib_n: u32, ram_budget_mb: u64, segment_rows: usize) 
             / (prove_ms / 1000.0),
         verify_ms
     );
-    println!(
-        "Proof Size: {:.2} KiB | Peak RAM: {:.2} MiB / {:.0} MiB budget | SSD Spilled: {:.2} MiB",
-        bytes.len() as f64 / 1024.0,
-        stats.peak_ram_bytes as f64 / (1024.0 * 1024.0),
-        stats.max_ram_bytes as f64 / (1024.0 * 1024.0),
-        stats.total_ssd_writes as f64 / (1024.0 * 1024.0)
-    );
+    println!("Proof Size: {:.2} KiB", bytes as f64 / 1024.);
+    memory_report(&rt);
     Ok(())
 }
