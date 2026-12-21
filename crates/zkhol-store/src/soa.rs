@@ -62,7 +62,7 @@ impl AlignedColumn {
 
     #[inline]
     pub fn byte_len(&self) -> u64 {
-        (self.blocks.len() * std::mem::size_of::<AlignedBlock>()) as u64
+        (self.blocks.capacity() * std::mem::size_of::<AlignedBlock>()) as u64
     }
 
     #[inline]
@@ -99,9 +99,7 @@ impl AlignedColumn {
         }
         // SAFETY: AlignedBlock is #[repr(C, align(64))] containing [BabyBear; 16] with no padding,
         // and blocks.len() * 16 >= self.len.
-        unsafe {
-            std::slice::from_raw_parts(self.blocks.as_ptr() as *const BabyBear, self.len)
-        }
+        unsafe { std::slice::from_raw_parts(self.blocks.as_ptr() as *const BabyBear, self.len) }
     }
 
     #[inline]
@@ -151,13 +149,15 @@ impl SoaTable {
             .iter()
             .map(|_| ColumnResidency::InRam(AlignedColumn::with_capacity(capacity)))
             .collect();
+        let bytes = cols.len() as u64 * capacity.div_ceil(16) as u64 * 64;
+        budget.record_ram_alloc(bytes);
         Self {
             name: name.into(),
             col_names,
             columns: cols,
             num_rows: 0,
             budget,
-            tracked_ram_bytes: 0,
+            tracked_ram_bytes: bytes,
         }
     }
 
@@ -280,7 +280,10 @@ impl SoaTable {
             .map(|c| match c {
                 ColumnResidency::InRam(col) => col.as_slice()[row_idx],
                 ColumnResidency::Spilled(_) => {
-                    panic!("get_row on spilled table '{}'; reload or stream first", self.name)
+                    panic!(
+                        "get_row on spilled table '{}'; reload or stream first",
+                        self.name
+                    )
                 }
             })
             .collect()
@@ -293,13 +296,12 @@ impl SoaTable {
             if let ColumnResidency::InRam(c) = col {
                 let tag = format!("{}_{}", self.name, self.col_names[idx]);
                 let handle = ssd.write_column(&tag, c.as_slice())?;
-                freed += c.byte_len();
+                let bytes = c.byte_len();
+                freed += bytes;
                 *col = ColumnResidency::Spilled(handle);
+                self.tracked_ram_bytes -= bytes;
+                self.budget.record_ram_free(bytes);
             }
-        }
-        if freed > 0 {
-            self.tracked_ram_bytes = self.tracked_ram_bytes.saturating_sub(freed);
-            self.budget.record_ram_free(freed);
         }
         Ok(freed)
     }
@@ -317,19 +319,34 @@ impl SoaTable {
 
     /// Reload all spilled columns back into aligned RAM buffers.
     pub fn reload_from_ssd(&mut self, ssd: &SsdStreamStore) -> Result<(), SsdError> {
-        let mut added = 0u64;
-        for col in self.columns.iter_mut() {
+        let permit = self.budget.try_reserve(self.reload_bytes(), &self.name)?;
+        for col in &mut self.columns {
             if let ColumnResidency::Spilled(handle) = col {
-                let data = ssd.read_column(handle)?;
-                let aligned = AlignedColumn::from_slice(&data);
-                added += aligned.byte_len();
-                ssd.delete_column(handle);
+                let mut aligned = AlignedColumn::zeros(handle.num_elems);
+                ssd.read_into(handle, 0, aligned.as_mut_slice())?;
+                ssd.delete_column(handle)?;
+                let bytes = aligned.byte_len();
                 *col = ColumnResidency::InRam(aligned);
+                self.tracked_ram_bytes += bytes;
+                self.budget.record_ram_alloc(bytes);
             }
         }
-        self.tracked_ram_bytes += added;
-        self.budget.record_ram_alloc(added);
+        drop(permit);
         Ok(())
+    }
+
+    pub fn reload_bytes(&self) -> u64 {
+        self.columns
+            .iter()
+            .map(|col| match col {
+                ColumnResidency::InRam(_) => 0,
+                ColumnResidency::Spilled(h) => h.num_elems.div_ceil(16) as u64 * 64,
+            })
+            .sum()
+    }
+
+    pub fn resident_bytes(&self) -> u64 {
+        self.tracked_ram_bytes
     }
 
     /// Stream rows in bounded tiles (works transparently whether resident in RAM or spilled on SSD!).
@@ -353,7 +370,7 @@ impl SoaTable {
                         col_tiles.push(c.as_slice()[start..start + count].to_vec());
                     }
                     ColumnResidency::Spilled(handle) => {
-                        let store = ssd.expect("SsdStreamStore required to stream spilled table");
+                        let store = ssd.ok_or(SsdError::InvalidColumn)?;
                         col_tiles.push(store.read_column_range(handle, start, count)?);
                     }
                 }
