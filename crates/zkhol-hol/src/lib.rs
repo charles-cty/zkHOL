@@ -79,6 +79,11 @@ mod tests {
         // num :: monoid, list :: (monoid) monoid; bool is NOT a monoid
         k.declare_arity(TCON_NUM, c_monoid, SmallVec::new());
         k.declare_arity(TCON_LIST, c_monoid, SmallVec::from_slice(&[s_monoid]));
+        for tcon in [TCON_NUM, TCON_LIST] {
+            let semi = k.sorts.lookup_arity(tcon, c_semi).unwrap().0;
+            let monoid = k.sorts.lookup_arity(tcon, c_monoid).unwrap().0;
+            assert!(semi < monoid, "arity indices follow stable class ID order");
+        }
 
         let a_monoid = k.types.mk_tvar("A", s_monoid);
         let x = k.terms.mk_fvar("x", a_monoid);

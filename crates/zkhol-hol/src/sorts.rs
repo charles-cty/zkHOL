@@ -188,7 +188,10 @@ impl SortAlgebra {
 
     /// Register a type constructor arity `tcon :: (arg_sorts...) class` and also propagate to superclasses.
     pub fn declare_arity(&mut self, tcon: TConId, class: ClassId, arg_sorts: SmallVec<[SortId; 2]>) {
-        let supers: Vec<ClassId> = self.superclasses[class.0 as usize].iter().copied().collect();
+        // The arity index is committed in SortClassTable. Do not let the
+        // randomized HashSet order change proofs between identical runs.
+        let mut supers: Vec<ClassId> = self.superclasses[class.0 as usize].iter().copied().collect();
+        supers.sort_unstable();
         for sup_c in supers {
             if !self.arities.contains_key(&(tcon, sup_c)) {
                 let idx = self.arity_list.len() as u32;
