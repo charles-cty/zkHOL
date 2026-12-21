@@ -21,14 +21,14 @@ Instead of mimicking a von Neumann stack or register CPU, zkHOL compiles **HOL+*
    - Emits low-degree ($\le 3$) arithmetic witness rows directly to `ComputeTable` in the zkVM.
 
 3. **Typed Relational SSA Proof IR (`crates/zkhol-ir`)**
-   - Lowers verified HOL+ proof DAGs and coprocessor traces into 7 normalized relational SSA tables (`TypeTable`, `TermTable`, `HypSetTable`, `SortClassTable`, `SubstTable`, `ProofRuleTable`, `ComputeTable`).
-   - Cross-table integrity is enforced via typed **Lookup Buses** (`TypeNode`, `TermNode`, `Theorem`, `SortCheck`, `SubstRel`, `ComputeBridge`, `PublicExport`).
+   - Lowers verified HOL+ proof DAGs and coprocessor traces into 9 relational SSA tables (`TypeTable`, `TermTable`, `EqTable`, `HypSetTable`, `SortClassTable`, `SubstTable`, `ProofRuleTable`, `ComputeTable`, `ByteTable`).
+   - Uses [16 typed lookup buses](docs/ARCHITECTURE.md) for cross-table references, including recursive hypothesis operations, structural substitutions, byte ranges, and call/return matching.
    - Topological **DAG Segment Partitioner** slices large proofs into memory-bounded segments with conserved boundary buses.
 
 4. **Lookup-Centric Multi-Table Small-Field zkVM (`crates/zkhol-field`, `crates/zkhol-zk`)**
    - **BabyBear** prime field ($p = 2^{31} - 2^{27} + 1$) + quartic extension $\mathbb{F}_{p^4} = \mathbb{F}_p[X]/(X^4 - 11)$ (~124-bit soundness).
    - **Poseidon2** width-16 ($d=7$) sponge & 2-to-1 Merkle compression.
-   - **DEEP-ALI STARK + Haböck LogUp + FRI** prover & verifier across all 7 chips, with exact out-of-domain polynomial openings, Merkle authentication paths, and global LogUp conservation $\sum_{\text{segments, chips}} S + S_{\text{public}} = 0$.
+   - **DEEP-ALI STARK + Haböck LogUp + FRI** prover & verifier across all 9 chips, with exact out-of-domain polynomial openings, Merkle authentication paths, and global LogUp conservation $\sum_{\text{segments, chips}} S + S_{\text{public}} = 0$.
    - **Binary-Tree Recursive Aggregation** folds segment proofs and cross-segment LogUp accumulators into a single root commitment.
 
 5. **Hash-Consed DAG + Hybrid AoS/SoA + 3-Tier Heterogeneous Compute (`crates/zkhol-store`, `crates/zkhol-backend`, `crates/zkhol-cuda`)**
@@ -39,6 +39,8 @@ Instead of mimicking a von Neumann stack or register CPU, zkHOL compiles **HOL+*
      - **Tier 2 (SSD Streaming, Non-Compute)**: CRC32-verified disk-backed `SsdStreamStore` that transparently spills cold `SoaTable` columns & segments under RAM pressure and streams them back in bounded tiles.
 
 ## Quick Start
+
+The nine-table AIR uses v3 Fiat–Shamir domains. Regenerate `.zkhol` proofs produced with v2 before verifying them with this version.
 
 ```bash
 # Run full workspace test suite (field, store, HOL+, overloading paradoxes, compute, IR, STARK + tamper tests)

@@ -65,6 +65,7 @@ pub enum CvOp {
     Snd = 11,
     IsPair = 12,
     CallRet = 13,
+    CallSite = 14,
 }
 
 /// Functional call-by-value expression language compiled from HOL+ equational definitions.

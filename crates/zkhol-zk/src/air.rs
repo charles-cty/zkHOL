@@ -1,7 +1,9 @@
+mod relations;
+
 use zkhol_field::{BabyBear, Ext4};
 use zkhol_ir::{
     ChipKind, EMPTY_HYPS_ID, TAG_ABS, TAG_BVAR, TAG_COMB, TAG_CONST, TAG_FVAR, TY_BOOL_ID,
-    compute_cols, eq_cols, eval_chip_logup_slots, hash_abs_fields, hash_bvar_fields,
+    byte_cols, compute_cols, eq_cols, eval_chip_logup_slots, hash_abs_fields, hash_bvar_fields,
     hash_comb_fields, hash_const_fields, hash_fvar_fields, hash_hyp_cons_fields, hash_hyp_empty,
     hash_tcon_fields, hash_tvar_fields, hyp_cols, proof_cols, sort_cols, subst_cols,
     symbol_fingerprint, term_cols, type_cols,
@@ -295,10 +297,12 @@ fn eval_chip_main_and_ast_air(
             f.assert_zero_everywhere(is_empty * (d_self - hash_hyp_empty()));
             f.assert_zero_everywhere(is_cons * (d_self - hash_hyp_cons_fields(d_head, d_tail, zeta)));
             f.assert_zero_everywhere((one - is_empty - is_cons) * d_self);
+            relations::hypothesis(cur, next, f);
         }
         ChipKind::SortClassTable => {
             let active = cur[sort_cols::ACTIVE];
             let next_active = next[sort_cols::ACTIVE];
+            relations::sort(cur, f);
             let wid = cur[sort_cols::WITNESS_ID];
             let bmult = cur[sort_cols::BUS_MULT];
             f.assert_bool(active);
@@ -309,6 +313,7 @@ fn eval_chip_main_and_ast_air(
         ChipKind::SubstTable => {
             let active = cur[subst_cols::ACTIVE];
             let next_active = next[subst_cols::ACTIVE];
+            relations::substitution(cur, f);
             let sid = cur[subst_cols::SUBST_ID];
             let bmult = cur[subst_cols::BUS_MULT];
             f.assert_bool(active);
@@ -504,40 +509,17 @@ fn eval_chip_main_and_ast_air(
             let active = cur[compute_cols::ACTIVE];
             let next_active = next[compute_cols::ACTIVE];
             let trace_id = cur[compute_cols::TRACE_ID];
-            let arg0 = cur[compute_cols::ARG0];
-            let arg1 = cur[compute_cols::ARG1];
-            let out = cur[compute_cols::OUT];
-            let aux0 = cur[compute_cols::AUX0];
-            let aux1 = cur[compute_cols::AUX1];
-            let is_cr = cur[compute_cols::IS_CALLRET];
-            let bmult = cur[compute_cols::BRIDGE_MULT];
-            let is_add = cur[compute_cols::IS_ADD];
-            let is_sub = cur[compute_cols::IS_SUB];
-            let is_mul = cur[compute_cols::IS_MUL];
-            let is_divmod = cur[compute_cols::IS_DIVMOD];
-            let is_eq = cur[compute_cols::IS_EQ];
-
             f.assert_bool(active);
-            f.assert_bool(is_cr);
-            f.assert_bool(is_add);
-            f.assert_bool(is_sub);
-            f.assert_bool(is_mul);
-            f.assert_bool(is_divmod);
-            f.assert_bool(is_eq);
             f.assert_zero_everywhere((one - active) * trace_id);
-            f.assert_zero_everywhere((one - is_cr) * bmult);
             f.assert_zero_transition((one - active) * next_active);
-
-            // Coprocessor arithmetic soundness (all degree <= 3!)
-            f.assert_zero_everywhere(is_add * (arg0 + arg1 - out));
-            f.assert_zero_everywhere(is_mul * (arg0 * arg1 - out));
-            f.assert_zero_everywhere(is_sub * aux0 * (aux0 - one));
-            f.assert_zero_everywhere(is_sub * (one - aux0) * (arg0 - arg1 - out));
-            f.assert_zero_everywhere(is_sub * aux0 * out);
-            f.assert_zero_everywhere(is_divmod * (aux0 * arg1 + aux1 - arg0));
-            f.assert_zero_everywhere(is_eq * out * (out - one));
-            f.assert_zero_everywhere(is_eq * out * (arg0 - arg1));
-            f.assert_zero_everywhere(is_eq * ((arg0 - arg1) * aux0 + out - one));
+            relations::compute(cur, f);
+        }
+        ChipKind::ByteTable => {
+            let val = cur[byte_cols::VAL];
+            f.assert_zero_everywhere(cur[byte_cols::ACTIVE] - one);
+            f.assert_zero_first_row(val);
+            f.assert_zero_transition(next[byte_cols::VAL] - val - one);
+            f.assert_zero_last_row(val - Ext4::from_u32(255));
         }
     }
 }

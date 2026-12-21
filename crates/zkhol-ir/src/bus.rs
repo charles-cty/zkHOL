@@ -2,7 +2,7 @@ use crate::ast_hash::{PublicHypSetAst, PublicTermAst};
 use serde::{Deserialize, Serialize};
 use zkhol_field::{BabyBear, Ext4};
 
-/// Typed cross-table Lookup Bus identifiers in the cryptographically hardened zkHOL zkVM.
+/// Typed cross-table Lookup Bus identifiers in the zero-trust hardened zkHOL zkVM (16 buses across 9 chips).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[repr(u32)]
 pub enum BusId {
@@ -12,26 +12,33 @@ pub enum BusId {
     FunType = 2,
     /// `(term_id, d_term, ty_id)` — binds TermId to its canonical AST hash `H_zeta(term)` and TypeId.
     TermDigest = 3,
-    /// `(term_id, tag, arg0, arg1, ty_id)` — exposes exact structural decomposition of Comb/Abs/Const.
+    /// `(term_id, tag, arg0, arg1)` — exposes exact structural decomposition of every Term node.
     TermStruct = 4,
     /// `(eq_term_id, lhs_id, rhs_id)` — proven by `EqTable`: `eq_term_id == ((= lhs_id) rhs_id)`.
     EqTerm = 5,
     /// `(set_id, d_hyps)` — binds HypSetId to canonical sorted hypothesis-set AST hash.
     HypDigest = 6,
-    /// `(op_tag, lhs_set, rhs_val, res_set)` — proven by `HypSetTable` (Singleton/Union/Remove/NotFv).
+    /// `(op_tag, lhs_set, rhs_val, res_set, var_ty)` — `var_ty` is zero except for NotFv.
     HypOp = 7,
     /// `(thm_id, hyps_id, concl_id)` — proven by `ProofRuleTable`.
     Theorem = 8,
     /// `(witness_id, type_id, sort_id)` — proven by `SortClassTable`.
     SortCheck = 9,
-    /// `(subst_id, kind_tag, src_term, dst_term, aux_param)` — proven by `SubstTable`.
+    /// `(key, kind_tag, src_term, dst_term, aux_param, depth)` — the key is the binder
+    /// type for CloseFVar and the substitution ID for other kinds.
     SubstRel = 10,
-    /// `(trace_id, fn_id, lhs_term_id, rhs_term_id)` — proven by `ComputeTable`.
+    /// `(trace_id, fn_id, lhs_term_id, rhs_term_id)` — proven by `ComputeTable` top-level bridge.
     ComputeBridge = 11,
     /// `(d_hyps, d_concl)` — ID-independent canonical AST hashes of exported theorems!
     PublicExport = 12,
     /// `(d_prop)` — ID-independent canonical AST hash of every AXIOM step used!
     PublicAxiom = 13,
+    /// `(byte_val)` — 8-bit unsigned integer in `[0, 255]` proven by `ByteTable`.
+    Range8 = 14,
+    /// `(set_id, head_term, tail_set)` — exposes `HypSet::Cons` structure for inductive `HypOp` AIR.
+    HypStruct = 15,
+    /// `(trace_id, call_id, fn_id, arg0, arg1, out)` — call-stack frame bus binding caller `CallSite` <-> callee `CallRet`.
+    ComputeCall = 16,
 }
 
 impl BusId {
@@ -51,7 +58,7 @@ impl BusId {
 ///   2. Aux trace builder in `zkhol-zk/src/logup.rs`
 ///   3. Verifier's `PublicStatement::public_logup_sum()`
 ///
-///   rlc(bus, [v0, v1, v2, v3, v4]) = alpha + beta*bus + beta^2*v0 + ... + beta^6*v4
+///   rlc(bus, [v0, v1, ...]) = alpha + beta*bus + beta^2*v0 + beta^3*v1 + ...
 #[inline]
 pub fn rlc_tuple(bus: BusId, vals: &[Ext4], alpha: Ext4, beta: Ext4) -> Ext4 {
     let mut acc = alpha + beta * bus.as_ext4();
@@ -94,10 +101,6 @@ impl PublicStatement {
     /// Verifier-side independent computation of the public LogUp boundary sum:
     ///   - For each exported theorem: `-1 / rlc(PublicExport, [H_zeta(hyps_ast), H_zeta(concl_ast)])`
     ///   - For each declared axiom:   `-1 / rlc(PublicAxiom,  [H_zeta(prop_ast)])`
-    ///
-    /// Note: These consume the exact `+1` provides emitted by `ProofRuleTable` rows, so:
-    ///   - Prover CANNOT swap theorem text / forge theorem ASTs
-    ///   - Prover CANNOT hide undeclared AXIOM steps
     pub fn public_logup_sum(&self, zeta: Ext4, alpha: Ext4, beta: Ext4) -> Ext4 {
         let mut sum = Ext4::ZERO;
         for thm in &self.exported_theorems {

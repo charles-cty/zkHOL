@@ -238,6 +238,11 @@ impl HolKernel {
                 var: self.terms.var_name(var_name_id).to_string(),
             });
         }
+        // A successful NotFv step is witnessed by closing the head to itself.
+        for head in self.hyps.to_vec(h) {
+            let closed = self.terms.close_fvar(head, var_name_id, var_ty);
+            debug_assert_eq!(closed, head);
+        }
         let abs_l = self.terms.mk_abs_var(var_name_id, var_ty, lhs, &mut self.types);
         let abs_r = self.terms.mk_abs_var(var_name_id, var_ty, rhs, &mut self.types);
         let concl = self.terms.mk_eq(abs_l, abs_r, &mut self.types, &self.sorts)?;

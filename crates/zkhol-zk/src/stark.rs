@@ -11,6 +11,8 @@ use zkhol_field::{
 };
 use zkhol_ir::{AstDigestLookup, ChipKind};
 
+const CHIP_DOMAIN: &[u8] = b"zkHOL::ChipStark::v3";
+
 #[derive(Error, Debug)]
 pub enum StarkError {
     #[error("AIR constraint violation in chip {chip:?}: quotient polynomial has non-zero high-degree terms (max coeff idx {bad_idx})")]
@@ -127,7 +129,7 @@ pub fn prove_chip_stark(
     let main_root = main_tree.root();
 
     // Chip Fiat-Shamir transcript bound to chip id, domain size, (zeta, alpha, beta), and main_root
-    let mut transcript = Transcript::new(b"zkHOL::ChipStark::v2");
+    let mut transcript = Transcript::new(CHIP_DOMAIN);
     transcript.absorb_u64(chip as u64);
     transcript.absorb_u64(domain_size as u64);
     transcript.absorb_ext4(zeta);
@@ -348,7 +350,7 @@ pub fn verify_chip_stark(
     fri_cfg: &FriConfig,
 ) -> Result<(), StarkError> {
     let n = proof.domain_size;
-    if !n.is_power_of_two() || n < 8 {
+    if !n.is_power_of_two() || n < 8 || (proof.chip == ChipKind::ByteTable && n != 256) {
         return Err(StarkError::VerificationFailed("invalid domain size".into()));
     }
     if proof.num_main_cols != proof.chip.num_cols() {
@@ -381,7 +383,7 @@ pub fn verify_chip_stark(
     let omega_lde = BabyBear::two_adic_generator(log_lde);
 
     // 1. Replay Fiat-Shamir transcript identically
-    let mut transcript = Transcript::new(b"zkHOL::ChipStark::v2");
+    let mut transcript = Transcript::new(CHIP_DOMAIN);
     transcript.absorb_u64(proof.chip as u64);
     transcript.absorb_u64(n as u64);
     transcript.absorb_ext4(zeta);

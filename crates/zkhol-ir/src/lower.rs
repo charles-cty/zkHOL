@@ -4,10 +4,13 @@ use crate::ast_hash::{
 };
 use crate::bus::{ExportedTheorem, PublicAxiom, PublicStatement};
 use crate::slot_specs::{CONST_EQ_ID, EMPTY_HYPS_ID, eval_chip_logup_slots};
-use crate::tables::{ChipKind, eq_cols, hyp_cols, proof_cols, sort_cols, subst_cols, term_cols, type_cols};
+use crate::tables::{
+    ChipKind, eq_cols, hyp_cols, proof_cols, sort_cols, subst_cols, term_cols, type_cols,
+};
+use crate::witness::Consumers;
 use hashbrown::{HashMap, HashSet};
 use std::sync::Arc;
-use zkhol_compute::{ComputeTrace, CvOp};
+use zkhol_compute::ComputeTrace;
 use zkhol_field::{BabyBear, Ext4};
 use zkhol_hol::{
     HolKernel, HypOpKind, HypSetKey, RuleTag, SortWitnessKind, SubstKind, TCON_FUN, TermId,
@@ -75,7 +78,7 @@ fn extract_eq_row(kernel: &HolKernel, term: TermId) -> Option<EqRow> {
 }
 
 impl RelationalIrProgram {
-    /// Lower a verified `HolKernel` (+ optional CV compute traces) into the 8-table
+    /// Lower a verified `HolKernel` (+ optional CV compute traces) into the 9-table
     /// cryptographically hardened Relational SSA IR, partitioned into segments of `max_segment_rows`.
     pub fn lower(
         kernel: &HolKernel,
@@ -133,7 +136,7 @@ impl RelationalIrProgram {
 
         // ---------------------------------------------------------------------
         // Pass 1: Collect ALL cross-table consumers so every provider table gets
-        // exact, bug-free multiplicities for all 13 Lookup Buses!
+        // exact multiplicities for all 16 lookup buses.
         // ---------------------------------------------------------------------
         let mut type_dig_consumers: HashMap<u32, u32> = HashMap::new();
         let mut fun_type_consumers: HashMap<u32, u32> = HashMap::new();
@@ -142,7 +145,8 @@ impl RelationalIrProgram {
         let mut eq_consumers: HashMap<u32, u32> = HashMap::new();
         let mut eq_rows_map: HashMap<u32, EqRow> = HashMap::new();
         let mut hyp_dig_consumers: HashMap<u32, u32> = HashMap::new();
-        let mut hyp_op_consumers: HashMap<(u32, u32, u32, u32), u32> = HashMap::new();
+        let mut consumers = Consumers::new();
+        let hyp_op_consumers = &mut consumers.ops;
         let mut thm_consumers: HashMap<u32, u32> = HashMap::new();
         let mut subst_consumers: HashMap<u32, u32> = HashMap::new();
         let mut compute_consumers: HashMap<(u32, u32, u32, u32), u32> = HashMap::new();
@@ -192,10 +196,12 @@ impl RelationalIrProgram {
             *type_dig_consumers.entry(w.type_id.raw()).or_insert(0) += 1;
         }
 
-        // 1e. SubstTable consumers (src_term, dst_term)
+        // 1e. Every recursive substitution reads both typed terms and their structures.
         for sw in kernel.terms.subst_witnesses() {
-            *term_dig_consumers.entry(sw.src_term.raw()).or_insert(0) += 1;
-            *term_dig_consumers.entry(sw.dst_term.raw()).or_insert(0) += 1;
+            for id in [sw.src_term.raw(), sw.dst_term.raw()] {
+                *term_dig_consumers.entry(id).or_default() += 1;
+                *term_struct_consumers.entry(id).or_default() += 1;
+            }
         }
 
         // Helper to register an EqTerm consumption
@@ -238,7 +244,13 @@ impl RelationalIrProgram {
                     register_eq(s1.concl);
                     register_eq(s2.concl);
                     *hyp_op_consumers
-                        .entry((HypOpKind::Union as u32, s1.hyps.raw(), s2.hyps.raw(), step.hyps.raw()))
+                        .entry((
+                            HypOpKind::Union as u32,
+                            s1.hyps.raw(),
+                            s2.hyps.raw(),
+                            step.hyps.raw(),
+                            0,
+                        ))
                         .or_insert(0) += 1;
                 }
                 RuleTag::MkComb => {
@@ -251,7 +263,13 @@ impl RelationalIrProgram {
                     *term_struct_consumers.entry(eq_lhs.raw()).or_insert(0) += 1;
                     *term_struct_consumers.entry(eq_rhs.raw()).or_insert(0) += 1;
                     *hyp_op_consumers
-                        .entry((HypOpKind::Union as u32, s1.hyps.raw(), s2.hyps.raw(), step.hyps.raw()))
+                        .entry((
+                            HypOpKind::Union as u32,
+                            s1.hyps.raw(),
+                            s2.hyps.raw(),
+                            step.hyps.raw(),
+                            0,
+                        ))
                         .or_insert(0) += 1;
                 }
                 RuleTag::Abs => {
@@ -262,8 +280,24 @@ impl RelationalIrProgram {
                     *term_struct_consumers.entry(eq_lhs.raw()).or_insert(0) += 1;
                     *term_struct_consumers.entry(eq_rhs.raw()).or_insert(0) += 1;
                     *hyp_op_consumers
-                        .entry((HypOpKind::NotFv as u32, s1.hyps.raw(), step.aux1, EMPTY_HYPS_ID))
+                        .entry((
+                            HypOpKind::NotFv as u32,
+                            s1.hyps.raw(),
+                            step.aux1,
+                            EMPTY_HYPS_ID,
+                            step.aux2,
+                        ))
                         .or_insert(0) += 1;
+                    let (left, right) = kernel.terms.dest_eq(s1.concl).unwrap();
+                    for (src, abs) in [(left, eq_lhs), (right, eq_rhs)] {
+                        let TermKey::Abs { body, .. } = *kernel.terms.get(abs) else {
+                            unreachable!()
+                        };
+                        *consumers
+                            .closes
+                            .entry((step.aux2, step.aux1, src.raw(), body.raw()))
+                            .or_default() += 1;
+                    }
                 }
                 RuleTag::Beta => {
                     register_eq(step.concl);
@@ -283,6 +317,7 @@ impl RelationalIrProgram {
                             EMPTY_HYPS_ID,
                             step.concl.raw(),
                             step.hyps.raw(),
+                            0,
                         ))
                         .or_insert(0) += 1;
                 }
@@ -291,7 +326,13 @@ impl RelationalIrProgram {
                     let s2 = p2.unwrap();
                     register_eq(s1.concl);
                     *hyp_op_consumers
-                        .entry((HypOpKind::Union as u32, s1.hyps.raw(), s2.hyps.raw(), step.hyps.raw()))
+                        .entry((
+                            HypOpKind::Union as u32,
+                            s1.hyps.raw(),
+                            s2.hyps.raw(),
+                            step.hyps.raw(),
+                            0,
+                        ))
                         .or_insert(0) += 1;
                 }
                 RuleTag::DeductAntisym => {
@@ -300,13 +341,31 @@ impl RelationalIrProgram {
                     register_eq(step.concl);
                     // aux1 = h1 \ {q}, aux2 = h2 \ {p}, hyps = union(aux1, aux2)
                     *hyp_op_consumers
-                        .entry((HypOpKind::Union as u32, step.aux1, step.aux2, step.hyps.raw()))
+                        .entry((
+                            HypOpKind::Union as u32,
+                            step.aux1,
+                            step.aux2,
+                            step.hyps.raw(),
+                            0,
+                        ))
                         .or_insert(0) += 1;
                     *hyp_op_consumers
-                        .entry((HypOpKind::Remove as u32, s1.hyps.raw(), s2.concl.raw(), step.aux1))
+                        .entry((
+                            HypOpKind::Remove as u32,
+                            s1.hyps.raw(),
+                            s2.concl.raw(),
+                            step.aux1,
+                            0,
+                        ))
                         .or_insert(0) += 1;
                     *hyp_op_consumers
-                        .entry((HypOpKind::Remove as u32, s2.hyps.raw(), s1.concl.raw(), step.aux2))
+                        .entry((
+                            HypOpKind::Remove as u32,
+                            s2.hyps.raw(),
+                            s1.concl.raw(),
+                            step.aux2,
+                            0,
+                        ))
                         .or_insert(0) += 1;
                 }
                 RuleTag::InstType | RuleTag::Inst => {
@@ -335,18 +394,27 @@ impl RelationalIrProgram {
             *term_struct_consumers.entry(r.eq_const_id).or_insert(0) += 1;
         }
 
-        // Deduplicate HypOp witnesses into unique canonical tuples
-        let mut unique_hyp_ops: Vec<(u32, u32, u32, u32)> = Vec::new();
-        let mut seen_hyp_ops: HashSet<(u32, u32, u32, u32)> = HashSet::new();
+        // Count each distinct recursive operation's outgoing lookups exactly once.
+        let mut unique_hyp_ops = Vec::new();
+        let mut seen_hyp_ops = HashSet::new();
         for op in &kernel.hyps.ops {
-            let key = (op.kind as u32, op.lhs.raw(), op.rhs, op.result.raw());
+            let key = (
+                op.kind as u32,
+                op.lhs.raw(),
+                op.rhs,
+                op.result.raw(),
+                op.var_ty.raw(),
+            );
             if seen_hyp_ops.insert(key) {
-                unique_hyp_ops.push(key);
+                unique_hyp_ops.push((key, consumers.hyp_row(kernel, op)));
             }
+        }
+        for (key, row) in &mut unique_hyp_ops {
+            row[hyp_cols::OP_MULT] = BabyBear::new(consumers.ops.get(key).copied().unwrap_or(0));
         }
 
         // ---------------------------------------------------------------------
-        // Pass 2: Materialize the 8 SoA Tables across topological segments!
+        // Pass 2: Materialize the 9 SoA tables across topological segments.
         // ---------------------------------------------------------------------
         let total_steps = kernel.steps().len();
         let seg_cap = max_segment_rows.max(1);
@@ -509,7 +577,7 @@ impl RelationalIrProgram {
             eq_tbl.pad_to_power_of_two(8);
             tables.push((ChipKind::EqTable, eq_tbl));
 
-            // 4. HypSetTable (13 cols)
+            // 4. HypSetTable
             let mut hyp_tbl = SoaTable::new(
                 format!("seg{seg_idx}_HypSetTable"),
                 ChipKind::HypSetTable.col_names(),
@@ -519,7 +587,9 @@ impl RelationalIrProgram {
             if include_base {
                 for (id, key, _) in kernel.hyps.dag.iter() {
                     let dmult = *hyp_dig_consumers.get(&id.raw()).unwrap_or(&0);
-                    let mut row = [BabyBear::ZERO; 13];
+                    let mut row = [BabyBear::ZERO; hyp_cols::WIDTH];
+                    row[hyp_cols::STRUCT_MULT] =
+                        BabyBear::new(consumers.structures.get(&id.raw()).copied().unwrap_or(0));
                     row[hyp_cols::ACTIVE] = BabyBear::ONE;
                     row[hyp_cols::SET_ID] = BabyBear::from_u64(id.raw() as u64);
                     row[hyp_cols::DIG_MULT] = BabyBear::from_u64(dmult as u64);
@@ -535,23 +605,14 @@ impl RelationalIrProgram {
                     }
                     hyp_tbl.push_row(&row);
                 }
-                for &(op_tag, lhs, rhs, res) in &unique_hyp_ops {
-                    let omult = *hyp_op_consumers.get(&(op_tag, lhs, rhs, res)).unwrap_or(&0);
-                    let mut row = [BabyBear::ZERO; 13];
-                    row[hyp_cols::ACTIVE] = BabyBear::ONE;
-                    row[hyp_cols::IS_OP] = BabyBear::ONE;
-                    row[hyp_cols::OP_TAG] = BabyBear::from_u64(op_tag as u64);
-                    row[hyp_cols::LHS_ID] = BabyBear::from_u64(lhs as u64);
-                    row[hyp_cols::RHS_ID] = BabyBear::from_u64(rhs as u64);
-                    row[hyp_cols::RES_ID] = BabyBear::from_u64(res as u64);
-                    row[hyp_cols::OP_MULT] = BabyBear::from_u64(omult as u64);
-                    hyp_tbl.push_row(&row);
+                for (_, row) in &unique_hyp_ops {
+                    hyp_tbl.push_row(row);
                 }
             }
             hyp_tbl.pad_to_power_of_two(8);
             tables.push((ChipKind::HypSetTable, hyp_tbl));
 
-            // 5. SortClassTable (8 cols)
+            // 5. SortClassTable (12 cols)
             let mut sort_tbl = SoaTable::new(
                 format!("seg{seg_idx}_SortClassTable"),
                 ChipKind::SortClassTable.col_names(),
@@ -572,7 +633,8 @@ impl RelationalIrProgram {
                             (4, sub_witnesses.len() as u32, 0)
                         }
                     };
-                    let mut row = [BabyBear::ZERO; 8];
+                    let mut row = [BabyBear::ZERO; 12];
+                    row[sort_cols::K_TOP + ktag as usize - 1] = BabyBear::ONE;
                     row[sort_cols::ACTIVE] = BabyBear::ONE;
                     row[sort_cols::WITNESS_ID] = BabyBear::from_u64(w.id as u64);
                     row[sort_cols::TYPE_ID] = BabyBear::from_u64(w.type_id.raw() as u64);
@@ -587,7 +649,7 @@ impl RelationalIrProgram {
             sort_tbl.pad_to_power_of_two(8);
             tables.push((ChipKind::SortClassTable, sort_tbl));
 
-            // 6. SubstTable (9 cols)
+            // 6. SubstTable
             let mut subst_tbl = SoaTable::new(
                 format!("seg{seg_idx}_SubstTable"),
                 ChipKind::SubstTable.col_names(),
@@ -595,21 +657,30 @@ impl RelationalIrProgram {
                 budget.clone(),
             );
             if include_base {
-                for sw in kernel.terms.subst_witnesses() {
-                    let mult = *subst_consumers.get(&sw.subst_id).unwrap_or(&0);
-                    let src_ty = kernel.terms.type_of(sw.src_term);
-                    let dst_ty = kernel.terms.type_of(sw.dst_term);
-                    let mut row = [BabyBear::ZERO; 9];
-                    row[subst_cols::ACTIVE] = BabyBear::ONE;
-                    row[subst_cols::SUBST_ID] = BabyBear::from_u64(sw.subst_id as u64);
-                    row[subst_cols::KIND_TAG] = BabyBear::new(sw.kind as u32);
-                    row[subst_cols::SRC_TERM] = BabyBear::from_u64(sw.src_term.raw() as u64);
-                    row[subst_cols::DST_TERM] = BabyBear::from_u64(sw.dst_term.raw() as u64);
-                    row[subst_cols::AUX_PARAM] = BabyBear::from_u64(sw.aux_param as u64);
-                    row[subst_cols::SRC_TY] = BabyBear::from_u64(src_ty.raw() as u64);
-                    row[subst_cols::DST_TY] = BabyBear::from_u64(dst_ty.raw() as u64);
-                    row[subst_cols::BUS_MULT] = BabyBear::from_u64(mult as u64);
-                    subst_tbl.push_row(&row);
+                // Each traversal emits one contiguous postorder group. Non-root
+                // occurrences are consumed once by their immediate parent, even
+                // when the same term occurs more than once in a shared DAG.
+                for group in kernel
+                    .terms
+                    .subst_witnesses()
+                    .chunk_by(|a, b| a.subst_id == b.subst_id)
+                {
+                    let (root, children) = group.split_last().unwrap();
+                    for child in children {
+                        subst_tbl.push_row(&consumers.subst_row(kernel, child, 1));
+                    }
+                    let mult = if root.kind == SubstKind::CloseFVar {
+                        let key = (
+                            root.close_ty.raw(),
+                            root.aux_param,
+                            root.src_term.raw(),
+                            root.dst_term.raw(),
+                        );
+                        consumers.closes.remove(&key).unwrap_or(0)
+                    } else {
+                        subst_consumers.get(&root.subst_id).copied().unwrap_or(0)
+                    };
+                    subst_tbl.push_row(&consumers.subst_row(kernel, root, mult));
                 }
             }
             subst_tbl.pad_to_power_of_two(8);
@@ -846,7 +917,7 @@ impl RelationalIrProgram {
             proof_tbl.pad_to_power_of_two(8);
             tables.push((ChipKind::ProofRuleTable, proof_tbl));
 
-            // 8. ComputeTable (17 cols)
+            // 8. ComputeTable
             let mut comp_tbl = SoaTable::new(
                 format!("seg{seg_idx}_ComputeTable"),
                 ChipKind::ComputeTable.col_names(),
@@ -856,43 +927,34 @@ impl RelationalIrProgram {
             if include_base {
                 for trace in compute_traces {
                     for row in &trace.rows {
-                        let is_cr = u32::from(row.op == CvOp::CallRet);
-                        let bmult = if is_cr == 1 {
-                            *compute_consumers
-                                .get(&(row.trace_id, row.fn_id, row.aux0, row.aux1))
-                                .unwrap_or(&0)
+                        let mult = if row.is_top_bridge {
+                            compute_consumers
+                                .remove(&(row.trace_id, row.fn_id, row.aux0, row.aux1))
+                                .unwrap_or(0)
                         } else {
                             0
                         };
-                        let is_add = u32::from(row.op == CvOp::Add);
-                        let is_sub = u32::from(row.op == CvOp::Sub);
-                        let is_mul = u32::from(row.op == CvOp::Mul);
-                        let is_divmod = u32::from(row.op == CvOp::Div || row.op == CvOp::Mod);
-                        let is_eq = u32::from(row.op == CvOp::Eq);
-                        comp_tbl.push_row(&[
-                            BabyBear::ONE,
-                            BabyBear::from_u64(row.trace_id as u64),
-                            BabyBear::from_u64(row.step as u64),
-                            BabyBear::from_u64(row.fn_id as u64),
-                            BabyBear::new(row.op as u32),
-                            BabyBear::from_u64(row.arg0 as u64),
-                            BabyBear::from_u64(row.arg1 as u64),
-                            BabyBear::from_u64(row.out as u64),
-                            BabyBear::from_u64(row.aux0 as u64),
-                            BabyBear::from_u64(row.aux1 as u64),
-                            BabyBear::new(is_cr),
-                            BabyBear::from_u64(bmult as u64),
-                            BabyBear::new(is_add),
-                            BabyBear::new(is_sub),
-                            BabyBear::new(is_mul),
-                            BabyBear::new(is_divmod),
-                            BabyBear::new(is_eq),
-                        ]);
+                        comp_tbl.push_row(&consumers.compute_row(row, mult));
                     }
                 }
             }
             comp_tbl.pad_to_power_of_two(8);
             tables.push((ChipKind::ComputeTable, comp_tbl));
+
+            // 9. The global byte histogram belongs to the base segment only.
+            let mut bytes = SoaTable::new(
+                format!("seg{seg_idx}_ByteTable"),
+                ChipKind::ByteTable.col_names(),
+                if include_base { 256 } else { 8 },
+                budget.clone(),
+            );
+            if include_base && consumers.bytes.iter().any(|&n| n != 0) {
+                for (value, &mult) in consumers.bytes.iter().enumerate() {
+                    bytes.push_row(&[BabyBear::ONE, BabyBear::from(value), BabyBear::new(mult)]);
+                }
+            }
+            bytes.pad_to_power_of_two(8);
+            tables.push((ChipKind::ByteTable, bytes));
 
             segments.push(IrSegment {
                 segment_id: seg_idx,
@@ -922,7 +984,7 @@ impl RelationalIrProgram {
         }
     }
 
-    /// Sanity-check exact global LogUp bus conservation across ALL 8 tables + ALL segments +
+    /// Sanity-check exact global LogUp bus conservation across ALL 9 tables + ALL segments +
     /// PublicStatement (using the exact `eval_chip_logup_slots` formulas enforced by the STARK AIR!).
     pub fn verify_bus_conservation(&self) -> bool {
         let zeta = Ext4::new(
@@ -1065,7 +1127,7 @@ impl AstDigestLookup {
                 let cid = row[proof_cols::CONCL_ID].as_u32();
                 vec![self.hyp_d(hid), self.term_d(cid)]
             }
-            ChipKind::ComputeTable => Vec::new(),
+            ChipKind::ComputeTable | ChipKind::ByteTable => Vec::new(),
         }
     }
 }

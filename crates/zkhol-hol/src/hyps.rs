@@ -27,6 +27,8 @@ pub struct HypOpWitness {
     pub lhs: HypSetId,
     pub rhs: u32, // HypSetId for Union, TermId for Remove/Singleton, var_name_id for NotFv
     pub result: HypSetId,
+    /// Type of the tested free variable (null outside NotFv).
+    pub var_ty: TypeId,
 }
 
 /// Hash-consed Hypothesis Set DAG.
@@ -64,6 +66,7 @@ impl HypSetDag {
             lhs: self.empty,
             rhs: term.raw(),
             result: res,
+            var_ty: TypeId::NULL,
         });
         res
     }
@@ -88,66 +91,50 @@ impl HypSetDag {
     }
 
     pub fn union(&mut self, a: HypSetId, b: HypSetId) -> HypSetId {
+        self.union_rec(a, b)
+    }
+
+    fn union_rec(&mut self, a: HypSetId, b: HypSetId) -> HypSetId {
         let res = if a == self.empty {
             b
         } else if b == self.empty || a == b {
             a
         } else {
-            self.union_rec(a, b)
+            let (ha, ta) = match *self.dag.get(a) {
+                HypSetKey::Cons { head, tail } => (head, tail),
+                HypSetKey::Empty => unreachable!(),
+            };
+            let (hb, tb) = match *self.dag.get(b) {
+                HypSetKey::Cons { head, tail } => (head, tail),
+                HypSetKey::Empty => unreachable!(),
+            };
+            if ha == hb {
+                let t = self.union_rec(ta, tb);
+                self.dag.intern(HypSetKey::Cons { head: ha, tail: t })
+            } else if ha < hb {
+                let t = self.union_rec(ta, b);
+                self.dag.intern(HypSetKey::Cons { head: ha, tail: t })
+            } else {
+                let t = self.union_rec(a, tb);
+                self.dag.intern(HypSetKey::Cons { head: hb, tail: t })
+            }
         };
         self.ops.push(HypOpWitness {
             kind: HypOpKind::Union,
             lhs: a,
             rhs: b.raw(),
             result: res,
+            var_ty: TypeId::NULL,
         });
         res
-    }
-
-    fn union_rec(&mut self, a: HypSetId, b: HypSetId) -> HypSetId {
-        if a == self.empty {
-            return b;
-        }
-        if b == self.empty || a == b {
-            return a;
-        }
-        let (ha, ta) = match *self.dag.get(a) {
-            HypSetKey::Cons { head, tail } => (head, tail),
-            HypSetKey::Empty => unreachable!(),
-        };
-        let (hb, tb) = match *self.dag.get(b) {
-            HypSetKey::Cons { head, tail } => (head, tail),
-            HypSetKey::Empty => unreachable!(),
-        };
-        if ha == hb {
-            let t = self.union_rec(ta, tb);
-            self.dag.intern(HypSetKey::Cons { head: ha, tail: t })
-        } else if ha < hb {
-            let t = self.union_rec(ta, b);
-            self.dag.intern(HypSetKey::Cons { head: ha, tail: t })
-        } else {
-            let t = self.union_rec(a, tb);
-            self.dag.intern(HypSetKey::Cons { head: hb, tail: t })
-        }
     }
 
     pub fn remove(&mut self, set: HypSetId, target: TermId) -> HypSetId {
-        let res = if set == self.empty {
-            self.empty
-        } else {
-            self.remove_rec(set, target)
-        };
-        self.ops.push(HypOpWitness {
-            kind: HypOpKind::Remove,
-            lhs: set,
-            rhs: target.raw(),
-            result: res,
-        });
-        res
+        self.remove_rec(set, target)
     }
 
     fn remove_rec(&mut self, set: HypSetId, target: TermId) -> HypSetId {
-        match *self.dag.get(set) {
+        let res = match *self.dag.get(set) {
             HypSetKey::Empty => self.empty,
             HypSetKey::Cons { head, tail } => {
                 if head == target {
@@ -163,10 +150,19 @@ impl HypSetDag {
                     }
                 }
             }
-        }
+        };
+        self.ops.push(HypOpWitness {
+            kind: HypOpKind::Remove,
+            lhs: set,
+            rhs: target.raw(),
+            result: res,
+            var_ty: TypeId::NULL,
+        });
+        res
     }
 
-    /// Check that `(var_name_id, var_ty)` does not occur free in any hypothesis of `set`.
+    /// Check that `(var_name_id, var_ty)` does not occur free in any hypothesis of `set`,
+    /// recording every inductive step from `set` down to `Empty`.
     pub fn check_not_fv(
         &mut self,
         set: HypSetId,
@@ -174,19 +170,25 @@ impl HypSetDag {
         var_ty: TypeId,
         terms: &TermDag,
     ) -> bool {
+        let mut chain = Vec::new();
         let mut cur = set;
         while let HypSetKey::Cons { head, tail } = *self.dag.get(cur) {
             if terms.has_free_var(head, var_name_id, var_ty) {
                 return false;
             }
+            chain.push(cur);
             cur = tail;
         }
-        self.ops.push(HypOpWitness {
-            kind: HypOpKind::NotFv,
-            lhs: set,
-            rhs: var_name_id,
-            result: self.empty,
-        });
+        chain.push(self.empty);
+        for s in chain.into_iter().rev() {
+            self.ops.push(HypOpWitness {
+                kind: HypOpKind::NotFv,
+                lhs: s,
+                rhs: var_name_id,
+                result: self.empty,
+                var_ty,
+            });
+        }
         true
     }
 }

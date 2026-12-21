@@ -9,6 +9,8 @@ use zkhol_field::{
 };
 use zkhol_ir::{ChipKind, PublicStatement, RelationalIrProgram};
 
+const PROGRAM_DOMAIN: &[u8] = b"zkHOL::GlobalProgram::v3";
+
 /// Cryptographic proof of a single memory-bounded topological DAG segment.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SegmentProof {
@@ -140,7 +142,7 @@ pub fn prove_zkhol_program(
 
     // Phase 1: Commit to ALL main trace Merkle roots across ALL non-empty chips BEFORE sampling
     // global Fiat-Shamir challenges `(zeta, alpha, beta)`.
-    let mut global_transcript = Transcript::new(b"zkHOL::GlobalProgram::v2");
+    let mut global_transcript = Transcript::new(PROGRAM_DOMAIN);
     absorb_statement(&mut global_transcript, &ir.statement);
 
     for seg in ir.segments.iter_mut() {
@@ -276,7 +278,7 @@ pub fn verify_zkhol_proof(proof: &ZkHolProof) -> Result<(), StarkError> {
     let mut main_roots = Vec::new();
     proof.tree.collect_main_roots(&mut main_roots);
 
-    let mut global_transcript = Transcript::new(b"zkHOL::GlobalProgram::v2");
+    let mut global_transcript = Transcript::new(PROGRAM_DOMAIN);
     absorb_statement(&mut global_transcript, &proof.statement);
     for (seg_id, chip, root) in &main_roots {
         global_transcript.absorb_u64(*seg_id as u64);

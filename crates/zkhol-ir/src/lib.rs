@@ -3,6 +3,7 @@ pub mod bus;
 pub mod lower;
 pub mod slot_specs;
 pub mod tables;
+mod witness;
 
 pub use ast_hash::{
     PublicHypSetAst, PublicTermAst, PublicTypeAst, TAG_ABS, TAG_BVAR, TAG_COMB, TAG_CONST,
@@ -16,7 +17,7 @@ pub use slot_specs::{
     CONST_EQ_ID, EMPTY_HYPS_ID, SlotEval, TY_BOOL_ID, eval_chip_logup_slots,
 };
 pub use tables::{
-    ChipKind, compute_cols, eq_cols, hyp_cols, proof_cols, sort_cols, subst_cols, term_cols,
+    ChipKind, byte_cols, compute_cols, eq_cols, hyp_cols, proof_cols, sort_cols, subst_cols, term_cols,
     type_cols,
 };
 
@@ -28,7 +29,7 @@ mod tests {
     use zkhol_store::MemoryBudget;
 
     #[test]
-    fn test_hardened_relational_ir_and_13_bus_conservation() {
+    fn test_hardened_relational_ir_and_16_bus_conservation() {
         let script = r#"
             (class semigroup)
             (class monoid semigroup)
@@ -62,7 +63,7 @@ mod tests {
         assert_eq!(ir.statement.axioms_used.len(), 1);
         assert!(
             ir.verify_bus_conservation(),
-            "All 13 in-row Lookup Buses + AST hashes + PublicExport + PublicAxiom must balance to 0"
+            "All 16 in-row Lookup Buses + AST hashes + PublicExport + PublicAxiom must balance to 0"
         );
     }
 }

@@ -9,15 +9,17 @@ Formal proofs in Higher-Order Logic (HOL4, HOL Light, Isabelle/HOL) are **pure i
 - Proof checking has no mutable global heap; checking step $k$ depends only on immutable ancestor IDs $< k$.
 
 By compiling HOL+ directly into a **Typed Relational SSA Proof IR**:
-1. Every node class lives in its own narrow, specialized **SoA relational table (chip)** (`TypeTable`, `TermTable`, `EqTable`, `HypSetTable`, `SortClassTable`, `SubstTable`, `ProofRuleTable`, `ComputeTable`).
+1. Every node class lives in its own narrow, specialized **SoA relational table (chip)** (`TypeTable`, `TermTable`, `EqTable`, `HypSetTable`, `SortClassTable`, `SubstTable`, `ProofRuleTable`, `ComputeTable`, `ByteTable`).
 2. Row validation inside every chip is **100% data-parallel** across rows.
-3. Cross-table references across all **13 Lookup Buses** (`TypeDigest`, `FunType`, `TermDigest`, `TermStruct`, `EqTerm`, `HypDigest`, `HypOp`, `Theorem`, `SortCheck`, `SubstRel`, `ComputeBridge`, `PublicExport`, `PublicAxiom`) are **algebraically bound in-row** via Haböck LogUp quotient columns ($q_j(x) \cdot d_j(\text{main}, \text{digs}) = m_j(\text{main})$ and $(1 - \text{gate}_j) \cdot q_j(x) = 0$) over $\mathbb{F}_{p^4}$.
+3. Cross-table references across all **16 Lookup Buses** (`TypeDigest`, `FunType`, `TermDigest`, `TermStruct`, `EqTerm`, `HypDigest`, `HypOp`, `Theorem`, `SortCheck`, `SubstRel`, `ComputeBridge`, `PublicExport`, `PublicAxiom`, `Range8`, `HypStruct`, `ComputeCall`) are **algebraically bound in-row** via Haböck LogUp quotient columns ($q_j(x) \cdot d_j(\text{main}, \text{digs}) = m_j(\text{main})$ and $(1 - \text{gate}_j) \cdot q_j(x) = 0$) over $\mathbb{F}_{p^4}$.
 4. Locally-nameless representation (de Bruijn indices for bound variables + hash-consing) reduces $\alpha$-equivalence to a single BabyBear equality constraint `id_1 == id_2`.
 5. **ID-Independent Canonical Public AST Commitment ($H_\zeta$)**: After committing all main trace roots, Fiat-Shamir samples $\zeta \in \mathbb{F}_{p^4}$. `TypeTable`, `TermTable`, and `HypSetTable` enforce bottom-up Schwartz-Zippel polynomial AST hashing ($H_\zeta$) inside AIR, while the client verifier independently evaluates $H_\zeta$ on `PublicStatement`'s full `PublicHypSetAst` / `PublicTermAst` (for both exported theorems and every `AXIOM` used). Prover cannot spoof theorem text or hide undeclared axioms!
 
 ## 2. HOL+ & arXiv:2002.10212 Consistency
 
 HOL+ combines the classic Q0 / HOL Light / HOL4 kernel with Isabelle/HOL's **typeclasses (sorts)** and **ad-hoc overloading**:
+- **Hypotheses**: `HypStruct` exposes a nonempty set's head and tail. `HypOp` rows describe singleton construction, sorted union, removal, and typed `NotFv`. For `NotFv`, closing the tested variable must leave each head unchanged.
+- **Substitution**: `SubstRel` recurses over application children and abstraction bodies. Opening and closing increment the binder depth under an abstraction. `ABS` checks both closed bodies. The kernel still checks the actual term/type instantiation maps and sort derivations; the structural AIR alone does not certify those maps.
 - **Sorts & Arities**: Every type variable carries a canonical minimized `SortId`. `INST_TYPE` checks `ty :: sort` via `SortAlgebra` and emits explicit `SortWitness` nodes into `SortClassTable`.
 - **Ad-hoc Overloading (`crates/zkhol-hol/src/overload.rs`)**:
   - **Orthogonality**: Robinson unification guarantees no two definitions of the same overloaded constant have unifiable LHS type instances.
@@ -28,7 +30,8 @@ HOL+ combines the classic Q0 / HOL Light / HOL4 kernel with Isabelle/HOL's **typ
 Inspired by *"Fast, Verified Computation for HOL ITPs"* (`cv_compute`), ground equational computations (`fib`, `fact`, `gcd`, arithmetic, pair/list traversal) bypass millions of primitive `BETA`/`TRANS`/`MK_COMB` steps:
 - Values embed into `CvVal = Num(u32) | Pair(CvId, CvId)`.
 - The evaluator executes natively and emits low-degree ($\le 3$) witness rows (`Add`, monus `Sub` with borrow bit, `Mul`, `Div`/`Mod` with `a = q*b + r`, `Eq` with inverse witness `(a-b)*inv + out = 1`).
-- `ProofRuleTable` consumes `BusId::ComputeBridge(trace_id, fn_id)` matched by `ComputeTable`'s `CallRet` row.
+- `ProofRuleTable` consumes `ComputeBridge(trace_id, fn_id, lhs_term_id, rhs_term_id)` from the top-level `CallRet`. Internal `CallRet` and `CallSite` rows match via `ComputeCall(trace_id, call_id, fn_id, arg0, arg1, out)`. This checks the first two numeric arguments and result, not full program execution or the semantics of pair operations.
+- `Range8` reads a fixed `ByteTable` of 0 through 255, with a global multiplicity histogram in the first segment when needed. A 30-bit decomposition checks all four bytes and four times the high byte. The range applies to selected outputs and comparison gaps; arithmetic equations are field equations, not general integer overflow proofs.
 
 ## 4. Lookup-Centric Multi-Table STARK & Recursive Aggregation (`crates/zkhol-zk`)
 
