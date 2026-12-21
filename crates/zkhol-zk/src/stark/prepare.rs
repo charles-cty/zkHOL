@@ -44,7 +44,42 @@ impl Plans {
         backend: &dyn ComputeBackend,
         ssd: Option<&Arc<SsdStreamStore>>,
     ) -> Result<Commitment, SsdError> {
+        self.prepare(coeffs, false, backend, ssd)
+    }
+
+    fn prepare(
+        &self,
+        mut coeffs: Vec<Vec<F>>,
+        interpolate: bool,
+        backend: &dyn ComputeBackend,
+        ssd: Option<&Arc<SsdStreamStore>>,
+    ) -> Result<Commitment, SsdError> {
         let n = self.lde.n;
+        if ssd.is_none()
+            && let Some(result) = backend.try_encode(
+                &mut coeffs,
+                interpolate.then_some(&self.n),
+                &self.lde,
+                &self.powers,
+            )
+        {
+            return Ok(Commitment {
+                coeffs,
+                lde: Matrix::Memory(result.columns),
+                tree: MerkleTree {
+                    num_leaves: n,
+                    nodes: result.nodes,
+                },
+            });
+        }
+        if interpolate {
+            let invert = |c: &mut Vec<F>| self.n.inverse_column(c);
+            if self.n.n >= 256 {
+                coeffs.par_iter_mut().for_each(invert)
+            } else {
+                coeffs.iter_mut().for_each(invert)
+            }
+        }
         let (lde, nodes) = if let Some(store) = ssd {
             // One full column is sufficient for a transform. Hash across
             // columns in bounded row tiles after all transforms complete.
@@ -83,17 +118,11 @@ impl Plans {
 
     pub fn commit(
         &self,
-        mut coeffs: Vec<Vec<F>>,
+        coeffs: Vec<Vec<F>>,
         backend: &dyn ComputeBackend,
         ssd: Option<&Arc<SsdStreamStore>>,
     ) -> Result<Commitment, SsdError> {
-        let invert = |c: &mut Vec<F>| self.n.inverse_column(c);
-        if self.n.n >= 256 {
-            coeffs.par_iter_mut().for_each(invert)
-        } else {
-            coeffs.iter_mut().for_each(invert)
-        }
-        self.encode(coeffs, backend, ssd)
+        self.prepare(coeffs, true, backend, ssd)
     }
 }
 

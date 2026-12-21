@@ -1,6 +1,6 @@
 # zkHOL
 
-**zkHOL** is an experimental transparent STARK prover and verifier for Higher-Order Logic proofs. **The current protocol is not zero-knowledge.** Do not supply secrets. See the [trust model](docs/TRUST_MODEL.md), [HOL profile](docs/HOL_SEMANTICS.md) and [AIR contracts](docs/AIR_SPECIFICATION.md). For CPU performance, see the [tuning guide](docs/CPU.md) and [measurements](docs/BASELINE.md).
+**zkHOL** is an experimental transparent STARK prover and verifier for Higher-Order Logic proofs. **The current protocol is not zero-knowledge.** Do not supply secrets. See the [trust model](docs/TRUST_MODEL.md), [HOL profile](docs/HOL_SEMANTICS.md) and [AIR contracts](docs/AIR_SPECIFICATION.md). For CPU performance, see the [tuning guide](docs/CPU.md) and [measurements](docs/BASELINE.md). See the [CUDA guide](docs/GPU.md) for GPU setup and validation.
 
 Instead of mimicking a von Neumann stack or register CPU, zkHOL compiles **HOL+** proofs directly into a **Typed Relational SSA Proof IR**—a content-addressed, DAG-structured, embarrassingly parallel multi-table relational machine verified via **BabyBear STARKs + Haböck LogUp + FRI + binary-tree commitments**.
 
@@ -34,7 +34,7 @@ Instead of mimicking a von Neumann stack or register CPU, zkHOL compiles **HOL+*
 5. **Hash-Consed DAG + Hybrid AoS/SoA + 3-Tier Heterogeneous Compute (`crates/zkhol-store`, `crates/zkhol-backend`, `crates/zkhol-cuda`)**
    - **Core Storage**: Content-addressed `HashConsDag` (AoS construction) transposed into 64-byte cache-line aligned `SoaTable` columnar matrices.
    - **Adaptive `MemoryBudget` & 3-Tier Hierarchy**:
-     - **Tier 0 (GPU + VRAM)**: CUDA C++ kernels in `crates/zkhol-cuda` (`babybear.cuh`, NTT butterfly, Poseidon2 Merkle layer), strictly gated by `GpuEligibilityPolicy` ($\text{cc} \ge 7.5$ & $\text{VRAM} \ge 6\text{ GiB}$; entry-level GPUs like **GT 1030** are automatically skipped).
+     - **Tier 0 (GPU + VRAM)**: Optional `cuda` feature for batched NTT, coset LDE, Poseidon2 and Merkle commitments. Device selection uses `GpuEligibilityPolicy` ($\text{cc} \ge 7.5$ & $\text{VRAM} \ge 6\text{ GiB}$; entry-level GPUs like **GT 1030** are automatically skipped).
      - **Tier 1 (CPU + RAM + SIMD)**: Runtime dispatch to AVX-512F (16 lanes), AVX2 (8 lanes), or portable scalar kernels. Rayon distributes chips, NTT/LDE columns, LogUp blocks, Poseidon2/Merkle hashes, AIR, OOD and DEEP batches.
      - **Tier 2 (SSD Streaming, Non-Compute)**: CRC32-verified disk-backed `SsdStreamStore` that spills cold tables and streams oversized LDE matrices in checked tiles.
 
@@ -48,6 +48,10 @@ cargo test --workspace
 
 # Inspect detected 3-tier hardware profile & GPU eligibility policy
 cargo run --release -p zkhol-cli -- hardware-info
+
+# Optional NVIDIA build with the CUDA toolkit
+cargo run --release -p zkhol-cli --features cuda -- hardware-info
+cargo run --release -p zkhol-cli --features cuda -- bench --steps 4095 --fib-n 20
 
 # Run end-to-end showcase (Isabelle/HOL typeclasses + overloading + fib(20) coprocessor + segmented STARK)
 cargo run --release -p zkhol-cli -- demo
@@ -77,7 +81,7 @@ cargo run --release -p zkhol-cli -- bench --steps 128 --fib-n 25 --ram-budget-mb
 | `crates/zkhol-hol` | HOL+ kernel, Isabelle/HOL sorts/typeclasses/arities, arXiv:2002.10212 overloading checker, `.holp` & HOLTrace importers |
 | `crates/zkhol-compute` | Verified `cv_compute` coprocessor (`CvVal`, CBV evaluator, arithmetic witnesses, HOL+ bridge) |
 | `crates/zkhol-ir` | Typed Relational SSA Proof IR lowering, Lookup Bus planner, topological DAG segmenter |
-| `crates/zkhol-backend` | 3-tier hardware prober, GT1030 rejection policy, `CpuSimdBackend`, `HeterogeneousRuntime` |
+| `crates/zkhol-backend` | 3-tier hardware prober, GT1030 rejection policy, `CpuSimdBackend`, `CudaBackend`, `HeterogeneousRuntime` |
 | `crates/zkhol-cuda` | Optional CUDA C++ BabyBear / NTT / Poseidon2 Merkle kernels + C ABI header |
 | `crates/zkhol-zk` | Multi-chip AIR, LogUp auxiliary traces, FRI PCS, DEEP-ALI STARK prover/verifier, binary aggregation tree |
 | `crates/zkhol-verifier` | Standalone v5 wire codec and policy verifier (`zkhol-verify`) |

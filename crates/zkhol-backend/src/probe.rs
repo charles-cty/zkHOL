@@ -56,7 +56,7 @@ pub struct HardwarePlan {
 
 impl HardwarePlan {
     /// Probe local CPU, RAM, and NVIDIA GPU (non-intrusively via `nvidia-smi` without creating
-    /// a CUDA context) and choose the optimal heterogeneous tier.
+    /// a CUDA context). The runtime selects the tier after initialization.
     pub fn detect(policy: &GpuEligibilityPolicy) -> Self {
         let cpu_logical_cores = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -72,14 +72,8 @@ impl HardwarePlan {
             Vec::new()
         };
 
-        // Even if a GPU were eligible, local binary runs CPU backend unless CUDA feature is linked
-        // AND an eligible high-performance GPU exists.
-        let has_eligible_gpu = policy.allow_gpu && detected_gpus.iter().any(|g| g.eligible);
-        let selected_compute_tier = if has_eligible_gpu && cfg!(feature = "cuda") {
-            ComputeTier::Tier0GpuCuda
-        } else {
-            ComputeTier::Tier1CpuSimd
-        };
+        // Only a successfully initialized runtime can select Tier 0.
+        let selected_compute_tier = ComputeTier::Tier1CpuSimd;
 
         let recommended_ram_budget_mib = os.safe_headroom().saturating_add(os.rss) >> 20;
 

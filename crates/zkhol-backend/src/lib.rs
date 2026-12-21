@@ -1,7 +1,9 @@
+#[cfg(feature = "cuda")]
+mod cuda;
 pub mod engine;
 pub mod probe;
 
-pub use engine::{ComputeBackend, CpuSimdBackend, HeterogeneousRuntime};
+pub use engine::{ComputeBackend, CpuSimdBackend, EncodedMatrix, GpuStats, HeterogeneousRuntime};
 pub use probe::{
     ComputeTier, GpuDeviceInfo, GpuEligibilityPolicy, HardwarePlan, evaluate_gpu_eligibility,
 };
@@ -27,8 +29,24 @@ mod tests {
     }
 
     #[test]
+    fn runtime_reports_the_active_backend() {
+        let rt = HeterogeneousRuntime::auto(None).unwrap();
+        assert_eq!(rt.plan.selected_compute_tier, rt.backend.tier());
+        #[cfg(not(feature = "cuda"))]
+        assert_eq!(rt.backend.tier(), ComputeTier::Tier1CpuSimd);
+        if rt.backend.tier() == ComputeTier::Tier0GpuCuda {
+            assert!(rt.plan.detected_gpus.iter().any(|device| device.eligible));
+            assert!(rt.budget.max_vram_bytes() > 0);
+        } else {
+            assert_eq!(rt.budget.max_vram_bytes(), 0);
+        }
+        let small = HeterogeneousRuntime::auto(Some(64)).unwrap();
+        assert_eq!(small.backend.tier(), ComputeTier::Tier1CpuSimd);
+    }
+
+    #[test]
     fn test_cpu_simd_backend_lde_and_merkle() {
-        let rt = HeterogeneousRuntime::auto(Some(64)).unwrap();
+        let rt = HeterogeneousRuntime::cpu_with_budget(64 << 20).unwrap();
         assert_eq!(rt.plan.selected_compute_tier, ComputeTier::Tier1CpuSimd);
 
         let col: Vec<BabyBear> = (0..64u32).map(BabyBear::new).collect();

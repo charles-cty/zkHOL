@@ -58,8 +58,8 @@ Inspired by *"Fast, Verified Computation for HOL ITPs"* (`cv_compute`), ground e
 
 ```
   Tier 0: NVIDIA GPU + VRAM (CUDA kernels in crates/zkhol-cuda)
-          └─ Activated ONLY if cc >= 7.5 AND VRAM >= 6 GiB AND not denylisted
-             (GT 1030 sm_61 / 2 GiB is automatically skipped)
+          └─ Requires the cuda feature, an eligible device and successful initialization
+             (cc >= 7.5, VRAM >= 6 GiB, GT 1030 excluded)
                   │
                   ▼ (fallback / default on consumer CPU machines)
   Tier 1: CPU + RAM (AVX-512F / AVX2 / scalar + Rayon + 64B-aligned SoA)
@@ -67,3 +67,5 @@ Inspired by *"Fast, Verified Computation for HOL ITPs"* (`cv_compute`), ground e
                   ▼ (MemoryBudget SoftSpill >= 75% / HardSpill >= 85%)
   Tier 2: SSD Streaming (Non-Compute: CRC32-verified chunked column spill & tiled streaming)
 ```
+
+The [CUDA backend](GPU.md) can combine interpolation, coset extension and commitment in one device batch. The CPU retains the complete output for openings. The runtime can retry from the original inputs if the device fails.

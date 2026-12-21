@@ -4,10 +4,38 @@ use std::sync::Arc;
 use zkhol_field::{BabyBear, Digest, Ext4, NttPlan, coset_lde_fast, poseidon2, simd};
 use zkhol_store::{MemoryBudget, SsdError, SsdStreamStore};
 
+pub struct EncodedMatrix {
+    pub columns: Vec<Vec<BabyBear>>,
+    pub nodes: Vec<Digest>,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct GpuStats {
+    pub batches: u64,
+    pub encodings: u64,
+    pub failures: u64,
+}
+
 /// Unified compute backend interface supporting Tier-0 (CUDA GPU) and Tier-1 (CPU + AVX2 SIMD).
 pub trait ComputeBackend: Send + Sync {
     fn tier(&self) -> ComputeTier;
     fn name(&self) -> &'static str;
+
+    fn gpu_stats(&self) -> GpuStats {
+        GpuStats::default()
+    }
+
+    /// Try to fuse interpolation, coset extension and commitment. On success
+    /// columns contain coefficients. On fallback the input stays unchanged.
+    fn try_encode(
+        &self,
+        _columns: &mut [Vec<BabyBear>],
+        _inverse: Option<&NttPlan>,
+        _forward: &NttPlan,
+        _powers: &[BabyBear],
+    ) -> Option<EncodedMatrix> {
+        None
+    }
 
     fn vec_add(&self, dst: &mut [BabyBear], a: &[BabyBear], b: &[BabyBear]);
     fn vec_sub(&self, dst: &mut [BabyBear], a: &[BabyBear], b: &[BabyBear]);
@@ -147,7 +175,7 @@ impl HeterogeneousRuntime {
     /// Auto-detect hardware and initialize the optimal 3-tier runtime.
     pub fn auto(ram_budget_mib: Option<u64>) -> Result<Self, SsdError> {
         let policy = GpuEligibilityPolicy {
-            allow_gpu: cfg!(feature = "cuda"),
+            allow_gpu: cfg!(feature = "cuda") && std::env::var_os("ZKHOL_CPU_ONLY").is_none(),
             ..Default::default()
         };
         let plan = HardwarePlan::detect(&policy);
@@ -158,9 +186,22 @@ impl HeterogeneousRuntime {
                 "RAM budget overflows byte count",
             )
         })?;
-        let budget = MemoryBudget::process_target(bytes.min(plan.recommended_ram_budget_mib << 20));
+        let bytes = bytes.min(plan.recommended_ram_budget_mib << 20);
+        let cpu = || -> (Arc<dyn ComputeBackend>, Arc<MemoryBudget>) {
+            (
+                Arc::new(CpuSimdBackend::new()),
+                MemoryBudget::process_target(bytes),
+            )
+        };
+        #[cfg(feature = "cuda")]
+        let (backend, budget) = crate::cuda::select(&plan, &policy, bytes).unwrap_or_else(cpu);
+        #[cfg(not(feature = "cuda"))]
+        let (backend, budget) = cpu();
+        let plan = HardwarePlan {
+            selected_compute_tier: backend.tier(),
+            ..plan
+        };
         let ssd = Arc::new(SsdStreamStore::new_temp(budget.clone())?);
-        let backend: Arc<dyn ComputeBackend> = Arc::new(CpuSimdBackend::new());
         Ok(Self {
             plan,
             backend,

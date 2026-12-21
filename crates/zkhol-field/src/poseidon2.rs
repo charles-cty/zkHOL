@@ -18,13 +18,13 @@ pub type Digest = [BabyBear; 8];
 
 pub const ZERO_DIGEST: Digest = [BabyBear::ZERO; 8];
 
-struct Poseidon2Constants {
-    ext_rc: [[BabyBear; WIDTH]; ROUNDS_F],
-    int_rc: [BabyBear; ROUNDS_P],
-    int_diag_m1: [BabyBear; WIDTH],
+pub struct Poseidon2Constants {
+    pub ext_rc: [[BabyBear; WIDTH]; ROUNDS_F],
+    pub int_rc: [BabyBear; ROUNDS_P],
+    pub int_diag_m1: [BabyBear; WIDTH],
 }
 
-fn constants() -> &'static Poseidon2Constants {
+pub fn constants() -> &'static Poseidon2Constants {
     static CONSTS: OnceLock<Poseidon2Constants> = OnceLock::new();
     CONSTS.get_or_init(|| {
         let mut hasher = blake3::Hasher::new();

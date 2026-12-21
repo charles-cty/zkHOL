@@ -9,6 +9,9 @@ description = "Command-line interface and benchmarks for the zkHOL Zero-Knowledg
 name = "zkhol"
 path = "src/main.rs"
 
+[features]
+cuda = ["zkhol-backend/cuda"]
+
 [dependencies]
 anyhow.workspace = true
 zkhol-verifier = { path = "../zkhol-verifier" }

@@ -6,7 +6,11 @@ license.workspace = true
 description = "3-tier heterogeneous compute backend (GPU/VRAM policy -> CPU+AVX2 SIMD -> SSD Streaming) for zkHOL"
 
 [features]
-cuda = []
+cuda = ["dep:cc", "dep:zkhol-field"]
+
+[build-dependencies]
+cc = { version = "1", optional = true }
+zkhol-field = { workspace = true, optional = true }
 
 [dependencies]
 rayon.workspace = true

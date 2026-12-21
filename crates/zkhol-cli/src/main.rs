@@ -2,7 +2,9 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 use std::time::Instant;
-use zkhol_backend::{GpuEligibilityPolicy, HardwarePlan, HeterogeneousRuntime};
+use zkhol_backend::HeterogeneousRuntime;
+#[cfg(not(feature = "cuda"))]
+use zkhol_backend::{GpuEligibilityPolicy, HardwarePlan};
 use zkhol_compute::{CvProgram, eval_and_bridge_to_hol};
 use zkhol_hol::{HolKernel, execute_holp_script, import_holtrace};
 use zkhol_ir::RelationalIrProgram;
@@ -72,7 +74,7 @@ enum Command {
         ram_budget_mb: Option<u64>,
     },
 
-    /// Run CPU+AVX2 SIMD + SSD Streaming throughput & memory benchmark.
+    /// Run prover throughput & memory benchmark.
     Bench {
         /// Number of HOL+ derivation steps to synthesize and prove.
         #[arg(long, default_value_t = 128)]
@@ -105,6 +107,17 @@ fn runtime(requested: Option<u64>) -> Result<HeterogeneousRuntime> {
 fn memory_report(rt: &HeterogeneousRuntime) {
     let stats = rt.budget.stats();
     let mib = |v: u64| v as f64 / 1048576.;
+    if stats.max_vram_bytes != 0 {
+        let gpu = rt.backend.gpu_stats();
+        println!(
+            "CUDA batches: {} | Fused commitments: {} | CUDA errors: {} | VRAM pool: {:.2} / {:.2} MiB",
+            gpu.batches,
+            gpu.encodings,
+            gpu.failures,
+            mib(stats.live_vram_bytes),
+            mib(stats.max_vram_bytes)
+        );
+    }
     println!(
         "Peak RSS: {:.2} MiB | Peak tables: {:.2} MiB | Peak planned: {:.2} MiB | SSD writes: {:.2} MiB | SSD reads: {:.2} MiB",
         mib(stats.peak_rss_bytes),
@@ -119,6 +132,9 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
         Command::HardwareInfo => {
+            #[cfg(feature = "cuda")]
+            let plan = HeterogeneousRuntime::auto(None)?.plan;
+            #[cfg(not(feature = "cuda"))]
             let plan = HardwarePlan::detect(&GpuEligibilityPolicy::default());
             println!("=== zkHOL 3-Tier Heterogeneous Hardware Profile ===");
             println!("{}", plan.summary());

@@ -105,6 +105,16 @@ impl MemoryBudget {
         Self::create(max_ram_bytes, 0, true)
     }
 
+    pub fn process_target_with_vram(max_ram_bytes: u64, max_vram_bytes: u64) -> Arc<Self> {
+        Self::create(max_ram_bytes, max_vram_bytes, true)
+    }
+
+    /// The runtime owns a single reusable device pool.
+    pub fn set_live_vram(&self, bytes: u64) {
+        assert!(bytes <= self.max_vram_bytes);
+        self.live_vram_bytes.store(bytes, Ordering::Relaxed);
+    }
+
     fn create(max_ram_bytes: u64, max_vram_bytes: u64, process_target: bool) -> Arc<Self> {
         Arc::new(Self {
             max_ram_bytes,

@@ -9,6 +9,7 @@ pub const W: BabyBear = BabyBear::new_checked(11);
 
 /// Quartic extension field F_{p^4} = F_p[X] / (X^4 - 11), providing ~124-bit security.
 #[derive(Copy, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(transparent)]
 pub struct Ext4(pub [BabyBear; 4]);
 
 impl Ext4 {
