@@ -49,7 +49,7 @@ pub enum HolError {
     #[error("overloading dependency cycle detected (arXiv:2002.10212): {cycle}")]
     OverloadingCycle { cycle: String },
 
-    #[error("invalid constant definition: RHS contains free variables or extra type variables not on LHS")]
+    #[error("invalid definition: {0}")]
     InvalidDefinition(String),
 
     #[error("parse error: {0}")]

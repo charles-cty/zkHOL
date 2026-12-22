@@ -1,6 +1,6 @@
 #![cfg(feature = "prover")]
 use zkhol_backend::HeterogeneousRuntime;
-use zkhol_hol::{HolKernel, execute_holp_script};
+use zkhol_hol::{HolKernel, execute_holp_script, import_holtrace};
 use zkhol_ir::{ChipKind, PublicStatement, RelationalIrProgram, proof_cols};
 use zkhol_zk::{FriConfig, prove_zkhol_program, verify_zkhol_proof_against};
 
@@ -37,6 +37,68 @@ fn typedef_is_bound_to_an_earlier_closed_judgement() {
         .1;
     table.col_slice_mut(proof_cols::GAP1).unwrap()[0] = zkhol_field::BabyBear::ONE;
     assert!(prove_zkhol_program(&mut ir, FriConfig::default(), &rt).is_err());
+}
+
+#[test]
+fn both_typedef_equations_share_one_definition() {
+    let mut k = HolKernel::new();
+    let script = include_str!("../../../examples/typedef.holp");
+    let res = execute_holp_script(&mut k, script).unwrap();
+    let expected = PublicStatement::from_kernel(&k, &[], &res.exported_theorems);
+    assert!(expected.validate());
+    assert_eq!(expected.exported_theorems.len(), 2);
+    assert_eq!(expected.theory.definitions.len(), 2);
+    assert!(expected.axioms_used.is_empty());
+    assert_eq!(k.overloading.type_defs().len(), 1);
+
+    let mut trace = HolKernel::new();
+    let trace_res = import_holtrace(
+        &mut trace,
+        "
+        n = TYAPP num
+        zero = CONST 0 n
+        nonempty = REFL zero
+        abs_rep = TYPEDEF rep_abs zero_set abs_zero rep_zero nonempty
+        EXPORT abs_rep
+        EXPORT rep_abs
+    ",
+    )
+    .unwrap();
+    assert_eq!(
+        expected,
+        PublicStatement::from_kernel(&trace, &[], &trace_res.exported_theorems)
+    );
+
+    let mut bad = expected.clone();
+    bad.theory.definitions[1].equation = bad.theory.definitions[0].equation.clone();
+    assert!(!bad.validate());
+    let mut bad = expected;
+    bad.theory.definitions[1].nonempty = Some(bad.theory.definitions[0].equation.clone());
+    assert!(!bad.validate());
+}
+
+#[test]
+fn rep_abs_can_be_instantiated_and_used_as_a_premise() {
+    let mut k = HolKernel::new();
+    let script = concat!(
+        include_str!("../../../examples/typedef.holp"),
+        "
+        (inst at_zero ((r num (const 0 num))) rep_abs)
+        (eq_mp fixed at_zero nonempty)
+        (refl check (app (const rep_zero (-> zero_set num))
+                         (app (const abs_zero (-> num zero_set)) (const 0 num))))
+        (trans result check fixed)
+        (export result)
+    "
+    );
+    let res = execute_holp_script(&mut k, script).unwrap();
+    let expected = PublicStatement::from_kernel(&k, &[], &res.exported_theorems);
+    assert!(expected.validate());
+    let rt = HeterogeneousRuntime::cpu_with_budget(64 << 20).unwrap();
+    let mut ir = RelationalIrProgram::lower(&k, &[], &res.exported_theorems, 1, rt.budget.clone());
+    assert!(ir.verify_bus_conservation());
+    let proof = prove_zkhol_program(&mut ir, FriConfig::default(), &rt).unwrap();
+    verify_zkhol_proof_against(&proof, &expected).unwrap();
 }
 
 #[test]

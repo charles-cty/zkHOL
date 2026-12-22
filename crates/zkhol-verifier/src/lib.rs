@@ -15,6 +15,10 @@ use zkhol_zk::{
     verify_zkhol_proof, verify_zkhol_proof_against,
 };
 
+mod axioms;
+mod hol_light;
+pub use axioms::print_axioms;
+
 const MAGIC: &[u8] = b"zkHOL\x05TRANSPARENT\0";
 const MAX_FILE: usize = 256 << 20;
 const MAX_STATEMENT: usize = 16 << 20;
@@ -118,9 +122,15 @@ pub struct VerifyArgs {
     /// Consistency check only: do not approve the embedded theory or theorem.
     #[arg(long)]
     pub embedded: bool,
-    /// Permit the exact axioms in the approved statement. Denied by default.
-    #[arg(long)]
+    /// Require an empty axiom list.
+    #[arg(long, conflicts_with_all = ["allow_axioms", "hol_light_axioms"])]
+    pub deny_axioms: bool,
+    // Compatibility with scripts that explicitly selected the current default.
+    #[arg(long, hide = true)]
     pub allow_axioms: bool,
+    /// Permit only the exact ETA_AX, SELECT_AX and INFINITY_AX in a pinned statement.
+    #[arg(long, requires = "statement", conflicts_with_all = ["allow_axioms", "embedded"])]
+    pub hol_light_axioms: bool,
     /// Do not admit any CV computations.
     #[arg(long)]
     pub deny_compute: bool,
@@ -148,9 +158,17 @@ impl VerifyArgs {
             "proof does not meet the local FRI query floor"
         );
         ensure!(
-            self.allow_axioms || proof.statement.axioms_used.is_empty(),
-            "axioms denied by policy; review the statement before allowing them"
+            !self.deny_axioms || proof.statement.axioms_used.is_empty(),
+            "--deny-axioms requires an empty axiom list"
         );
+        if self.hol_light_axioms {
+            ensure!(
+                self.statement.is_some()
+                    && !self.allow_axioms
+                    && hol_light::allowed(&proof.statement.axioms_used),
+                "HOL Light policy requires a pinned statement and only approved HOL Light axioms"
+            );
+        }
         ensure!(
             !self.deny_compute || proof.statement.semantics.calls.is_empty(),
             "CV computations denied by policy"
@@ -175,6 +193,11 @@ impl VerifyArgs {
             statement.total_proof_steps,
             statement.axioms_used.len(),
             statement.semantics.calls.len()
+        );
+        print_axioms(&statement.axioms_used);
+        println!(
+            "[zkHOL] Exported theorems ({})",
+            statement.exported_theorems.len()
         );
         // Do not render prover-supplied pretty text as a verified conclusion.
         for t in &statement.exported_theorems {

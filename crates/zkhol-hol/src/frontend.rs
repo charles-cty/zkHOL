@@ -109,6 +109,32 @@ pub struct ScriptResult {
     pub named_theorems: HashMap<String, ThmId>,
 }
 
+fn define_type(
+    kernel: &mut HolKernel,
+    thms: &mut HashMap<String, ThmId>,
+    first: &str,
+    args: &[&str],
+) -> Result<(), HolError> {
+    match args {
+        [ty, abs, rep, nonempty] => {
+            let premise = lookup_thm(thms, nonempty)?;
+            let (_, tid) = kernel.rule_define_type(ty, abs, rep, premise)?;
+            thms.insert(first.into(), tid);
+        }
+        [second, ty, abs, rep, nonempty] if first != *second => {
+            let premise = lookup_thm(thms, nonempty)?;
+            let (_, a, r) = kernel.rule_define_type_pair(ty, abs, rep, premise)?;
+            thms.insert(first.into(), a);
+            thms.insert((*second).into(), r);
+        }
+        _ => return Err(HolError::ParseError(
+            "expected typedef abs_rep [rep_abs] type abs rep nonempty with distinct theorem names"
+                .into(),
+        )),
+    }
+    Ok(())
+}
+
 /// Execute a `.holp` HOL+ script into `kernel`.
 pub fn execute_holp_script(kernel: &mut HolKernel, src: &str) -> Result<ScriptResult, HolError> {
     let forms = parse_sexprs(src)?;
@@ -200,19 +226,16 @@ pub fn execute_holp_script(kernel: &mut HolKernel, src: &str) -> Result<ScriptRe
                 thms.insert(bind.to_string(), tid);
             }
             "typedef" => {
-                let [_, bind, ty, abs, rep, nonempty] = list else {
+                let [_, bind, args @ ..] = list else {
                     return Err(HolError::ParseError(
-                        "expected (typedef theorem type abs rep nonempty)".into(),
+                        "typedef expects a theorem name".into(),
                     ));
                 };
-                let premise = lookup_thm(&thms, expect_atom(nonempty)?)?;
-                let (_, tid) = kernel.rule_define_type(
-                    expect_atom(ty)?,
-                    expect_atom(abs)?,
-                    expect_atom(rep)?,
-                    premise,
-                )?;
-                thms.insert(expect_atom(bind)?.to_owned(), tid);
+                let args = args
+                    .iter()
+                    .map(expect_atom)
+                    .collect::<Result<Vec<_>, _>>()?;
+                define_type(kernel, &mut thms, expect_atom(bind)?, &args)?;
             }
             "axiom" => {
                 // (axiom BindName Label PropTerm)
@@ -448,198 +471,5 @@ fn parse_term(kernel: &mut HolKernel, expr: &SExpr) -> Result<TermId, HolError> 
     }
 }
 
-/// Importer for HOLTrace / HOL Light line-oriented proof traces.
-///
-/// Format (one SSA instruction per line, `#` comments ignored):
-///   `t1 = TYVAR A`
-///   `t2 = TYAPP bool`
-///   `t3 = TYAPP fun t1 t2`
-///   `m1 = VAR x t1`
-///   `m2 = CONST = t3`
-///   `m3 = COMB m2 m1`
-///   `m4 = ABS x t1 m1`
-///   `p1 = REFL m1`
-///   `p2 = TRANS p1 p1`
-///   `p3 = MK_COMB p1 p2`
-///   `p4 = ABS_THM x t1 p1`
-///   `p5 = BETA m_redex`
-///   `p6 = ASSUME m_bool`
-///   `p7 = EQ_MP p_eq p_p`
-///   `p8 = DEDUCT_ANTISYM p_a p_b`
-///   `p9 = AXIOM label m_bool`
-///   `EXPORT p9`
-pub fn import_holtrace(kernel: &mut HolKernel, trace_src: &str) -> Result<ScriptResult, HolError> {
-    let mut ty_env: HashMap<String, TypeId> = HashMap::new();
-    let mut tm_env: HashMap<String, TermId> = HashMap::new();
-    let mut thm_env: HashMap<String, ThmId> = HashMap::new();
-    let mut exported = Vec::new();
-
-    for (line_no, raw) in trace_src.lines().enumerate() {
-        let line = raw.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts[0] == "EXPORT" {
-            let name = parts.get(1).ok_or_else(|| {
-                HolError::ParseError(format!("line {}: EXPORT missing theorem id", line_no + 1))
-            })?;
-            let tid = lookup_thm(&thm_env, name)?;
-            exported.push(((*name).to_string(), tid));
-            continue;
-        }
-        if parts.len() < 3 || parts[1] != "=" {
-            return Err(HolError::ParseError(format!(
-                "line {}: expected `id = OP args...`",
-                line_no + 1
-            )));
-        }
-        let lhs = parts[0].to_string();
-        let op = parts[2];
-        let args = &parts[3..];
-
-        match op {
-            "TYVAR" => {
-                let id = kernel.types.mk_tvar(args[0], kernel.sorts.top_sort);
-                ty_env.insert(lhs, id);
-            }
-            "TYAPP" => {
-                let con_name = args[0];
-                let con = kernel
-                    .types
-                    .lookup_tcon(con_name)
-                    .ok_or_else(|| HolError::UnknownSymbol(con_name.into()))?;
-                let mut targs = SmallVec::new();
-                for &a in &args[1..] {
-                    let tid = *ty_env
-                        .get(a)
-                        .ok_or_else(|| HolError::UnknownSymbol(a.into()))?;
-                    targs.push(tid);
-                }
-                let id = kernel.types.mk_tcon(con, targs)?;
-                ty_env.insert(lhs, id);
-            }
-            "VAR" => {
-                let ty = *ty_env
-                    .get(args[1])
-                    .ok_or_else(|| HolError::UnknownSymbol(args[1].into()))?;
-                let id = kernel.terms.mk_fvar(args[0], ty);
-                tm_env.insert(lhs, id);
-            }
-            "CONST" => {
-                let ty = *ty_env
-                    .get(args[1])
-                    .ok_or_else(|| HolError::UnknownSymbol(args[1].into()))?;
-                let cid = kernel
-                    .terms
-                    .lookup_const(args[0])
-                    .ok_or_else(|| HolError::UnknownSymbol(args[0].into()))?;
-                let id = kernel.terms.mk_const(cid, ty);
-                tm_env.insert(lhs, id);
-            }
-            "COMB" => {
-                let f = *tm_env
-                    .get(args[0])
-                    .ok_or_else(|| HolError::UnknownSymbol(args[0].into()))?;
-                let x = *tm_env
-                    .get(args[1])
-                    .ok_or_else(|| HolError::UnknownSymbol(args[1].into()))?;
-                let id = kernel.terms.mk_comb(f, x, &kernel.types, &kernel.sorts)?;
-                tm_env.insert(lhs, id);
-            }
-            "EQ" => {
-                let l = *tm_env
-                    .get(args[0])
-                    .ok_or_else(|| HolError::UnknownSymbol(args[0].into()))?;
-                let r = *tm_env
-                    .get(args[1])
-                    .ok_or_else(|| HolError::UnknownSymbol(args[1].into()))?;
-                let id = kernel.terms.mk_eq(l, r, &mut kernel.types, &kernel.sorts)?;
-                tm_env.insert(lhs, id);
-            }
-            "ABS" => {
-                let vty = *ty_env
-                    .get(args[1])
-                    .ok_or_else(|| HolError::UnknownSymbol(args[1].into()))?;
-                let body = *tm_env
-                    .get(args[2])
-                    .ok_or_else(|| HolError::UnknownSymbol(args[2].into()))?;
-                let vid = kernel.terms.intern_var_name(args[0]);
-                let id = kernel.terms.mk_abs_var(vid, vty, body, &mut kernel.types);
-                tm_env.insert(lhs, id);
-            }
-            "REFL" => {
-                let t = *tm_env
-                    .get(args[0])
-                    .ok_or_else(|| HolError::UnknownSymbol(args[0].into()))?;
-                let id = kernel.rule_refl(t)?;
-                thm_env.insert(lhs, id);
-            }
-            "TRANS" => {
-                let p1 = lookup_thm(&thm_env, args[0])?;
-                let p2 = lookup_thm(&thm_env, args[1])?;
-                let id = kernel.rule_trans(p1, p2)?;
-                thm_env.insert(lhs, id);
-            }
-            "MK_COMB" => {
-                let p1 = lookup_thm(&thm_env, args[0])?;
-                let p2 = lookup_thm(&thm_env, args[1])?;
-                let id = kernel.rule_mk_comb(p1, p2)?;
-                thm_env.insert(lhs, id);
-            }
-            "ABS_THM" => {
-                let vty = *ty_env
-                    .get(args[1])
-                    .ok_or_else(|| HolError::UnknownSymbol(args[1].into()))?;
-                let p = lookup_thm(&thm_env, args[2])?;
-                let vid = kernel.terms.intern_var_name(args[0]);
-                let id = kernel.rule_abs(vid, vty, p)?;
-                thm_env.insert(lhs, id);
-            }
-            "BETA" => {
-                let redex = *tm_env
-                    .get(args[0])
-                    .ok_or_else(|| HolError::UnknownSymbol(args[0].into()))?;
-                let id = kernel.rule_beta(redex)?;
-                thm_env.insert(lhs, id);
-            }
-            "ASSUME" => {
-                let p = *tm_env
-                    .get(args[0])
-                    .ok_or_else(|| HolError::UnknownSymbol(args[0].into()))?;
-                let id = kernel.rule_assume(p)?;
-                thm_env.insert(lhs, id);
-            }
-            "EQ_MP" => {
-                let p1 = lookup_thm(&thm_env, args[0])?;
-                let p2 = lookup_thm(&thm_env, args[1])?;
-                let id = kernel.rule_eq_mp(p1, p2)?;
-                thm_env.insert(lhs, id);
-            }
-            "DEDUCT_ANTISYM" => {
-                let p1 = lookup_thm(&thm_env, args[0])?;
-                let p2 = lookup_thm(&thm_env, args[1])?;
-                let id = kernel.rule_deduct_antisym(p1, p2)?;
-                thm_env.insert(lhs, id);
-            }
-            "AXIOM" => {
-                let prop = *tm_env
-                    .get(args[1])
-                    .ok_or_else(|| HolError::UnknownSymbol(args[1].into()))?;
-                let id = kernel.rule_axiom(args[0], prop)?;
-                thm_env.insert(lhs, id);
-            }
-            other => {
-                return Err(HolError::ParseError(format!(
-                    "line {}: unknown HOLTrace opcode '{other}'",
-                    line_no + 1
-                )));
-            }
-        }
-    }
-
-    Ok(ScriptResult {
-        exported_theorems: exported,
-        named_theorems: thm_env,
-    })
-}
+mod trace;
+pub use trace::import_holtrace;

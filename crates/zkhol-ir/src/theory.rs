@@ -222,7 +222,7 @@ impl Replay {
         }
         Some(())
     }
-    fn definition(&mut self, d: &Definition) -> Option<()> {
+    fn definition(&mut self, d: &Definition, rep_abs: Option<&Term>) -> Option<()> {
         let eq = self.proposition(&d.equation)?;
         let (lhs, rhs) = self.k.terms.dest_eq(eq)?;
         let Some(nonempty) = &d.nonempty else {
@@ -299,6 +299,12 @@ impl Replay {
             };
             self.reserve(const_id)?;
             if self.k.terms.const_info(const_id).poly_ty != ty {
+                return None;
+            }
+        }
+        if let Some(second) = rep_abs {
+            let expected = self.k.mk_rep_abs_equation(eq, premise).ok()?;
+            if self.proposition(second)? != expected {
                 return None;
             }
         }
@@ -395,12 +401,26 @@ impl PublicStatement {
             replay.instance(ConstId(*symbol), ty)?;
         }
         let mut prev = 0;
-        for def in &sig.definitions {
+        let mut definitions = sig.definitions.iter().peekable();
+        while let Some(def) = definitions.next() {
             if def.step <= prev || def.step as usize > self.total_proof_steps {
                 return None;
             }
-            replay.definition(def)?;
             prev = def.step;
+            // A second equation shares the first declaration and nonempty judgement.
+            let second = definitions.next_if(|next| {
+                def.nonempty.is_some() && next.nonempty.is_some() && next.symbol == def.symbol
+            });
+            if let Some(next) = second {
+                if next.step != def.step + 1
+                    || next.step as usize > self.total_proof_steps
+                    || next.nonempty != def.nonempty
+                {
+                    return None;
+                }
+                prev = next.step;
+            }
+            replay.definition(def, second.map(|d| &d.equation))?;
         }
         if replay.defined_types.len() != sig.types.iter().filter(|d| d.defined).count() {
             return None;

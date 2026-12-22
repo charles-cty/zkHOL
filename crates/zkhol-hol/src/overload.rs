@@ -108,6 +108,9 @@ impl OverloadingChecker {
             deps,
         });
 
+        if !self.dependencies().any(|d| matches!(d, DepNode::Const(c, _) if c == const_id)) {
+            return Ok(());
+        }
         if let Err(e) = self.check_acyclicity(types, terms, sorts) {
             self.const_defs.pop();
             return Err(e);
@@ -141,11 +144,25 @@ impl OverloadingChecker {
         }
 
         self.type_defs.push(TypeDefRecord { tcon, deps });
+        if !self.dependencies().any(|d| d == DepNode::TCon(tcon)) {
+            return Ok(());
+        }
         if let Err(e) = self.check_acyclicity(types, terms, sorts) {
             self.type_defs.pop();
             return Err(e);
         }
         Ok(())
+    }
+
+    // Each new cycle must enter the symbol just defined. Check all edges,
+    // including its own, before skipping the full search. Type substitution
+    // preserves the head symbol of each dependency in this graph.
+    fn dependencies(&self) -> impl Iterator<Item = DepNode> + '_ {
+        self.const_defs
+            .iter()
+            .flat_map(|d| &d.deps)
+            .chain(self.type_defs.iter().flat_map(|d| &d.deps))
+            .copied()
     }
 
     /// Check the full dependency graph for non-descending substitutive cycles.

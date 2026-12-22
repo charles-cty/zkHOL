@@ -48,8 +48,8 @@ pub struct ProofStep {
     pub label: Option<String>,
 }
 
-/// Complete HOL+ Logical Kernel:
-/// - Compatible with HOL4, HOL Light, and Isabelle/HOL (typeclasses + arXiv:2002.10212 overloading)
+/// HOL+ logical kernel. See docs/ITP_COMPATIBILITY.md for source system coverage.
+/// - HOL equality rules, typeclasses and arXiv:2002.10212 overloading
 /// - Locally-nameless hash-consed Term & Type DAGs (alpha-equivalence = O(1) ID equality)
 /// - Immutable SSA proof DAG ready for lowering to zkHOL Typed Relational SSA Proof IR
 #[derive(Clone, Debug)]
@@ -579,7 +579,8 @@ impl HolKernel {
         let mut tvars = HashSet::new();
         self.terms.collect_tvars(pred, &self.types, &mut tvars);
         let mut sorted_tvars: Vec<(u32, SortId)> = tvars.into_iter().collect();
-        sorted_tvars.sort_unstable();
+        // HOL Light orders type parameters by name, independent of interning order.
+        sorted_tvars.sort_unstable_by_key(|&(name, sort)| (self.types.tvar_name(name), sort));
 
         let tcon = self.types.declare_tcon(name, sorted_tvars.len(), true);
         self.overloading.check_and_register_type_def(
@@ -626,6 +627,56 @@ impl HolKernel {
             Some(name.to_string()),
         );
         Ok((tcon, thm))
+    }
+
+    /// Define the type once and return both HOL Light type definition theorems.
+    pub fn rule_define_type_pair(
+        &mut self,
+        name: &str,
+        abs_name: &str,
+        rep_name: &str,
+        nonempty: ThmId,
+    ) -> Result<(TConId, ThmId, ThmId), HolError> {
+        let (tcon, first) = self.rule_define_type(name, abs_name, rep_name, nonempty)?;
+        let concl =
+            self.mk_rep_abs_equation(self.get_thm(first).concl, self.get_thm(nonempty).concl)?;
+        let second = self.push_step(
+            RuleTag::DefineType,
+            self.hyps.empty,
+            concl,
+            nonempty,
+            NodeId::NULL,
+            tcon.0,
+            self.get_thm(first).aux2,
+            Some(name.to_string()),
+        );
+        Ok((tcon, first, second))
+    }
+
+    /// Build `P r = (rep (abs r) = r)` from the checked first equation and premise.
+    pub fn mk_rep_abs_equation(
+        &mut self,
+        abs_rep: TermId,
+        nonempty: TermId,
+    ) -> Result<TermId, HolError> {
+        let (lhs, _) = self.terms.dest_eq(abs_rep).ok_or(HolError::NotAnEquality)?;
+        let comb = |tm| match *self.terms.get(tm) {
+            TermKey::Comb { func, arg, .. } => Ok((func, arg)),
+            _ => Err(HolError::InvalidDefinition(
+                "expected an application".into(),
+            )),
+        };
+        let (abs, rep_a) = comb(lhs)?;
+        let (rep, _) = comb(rep_a)?;
+        let (pred, witness) = comb(nonempty)?;
+        let r = self.terms.mk_fvar("r", self.terms.type_of(witness));
+        let pr = self.terms.mk_comb(pred, r, &self.types, &self.sorts)?;
+        let abs_r = self.terms.mk_comb(abs, r, &self.types, &self.sorts)?;
+        let rep_abs_r = self.terms.mk_comb(rep, abs_r, &self.types, &self.sorts)?;
+        let fixed = self
+            .terms
+            .mk_eq(rep_abs_r, r, &mut self.types, &self.sorts)?;
+        self.terms.mk_eq(pr, fixed, &mut self.types, &self.sorts)
     }
 
     /// AXIOM: introduces a named axiom (tracked explicitly in the public statement of the zkVM proof!).

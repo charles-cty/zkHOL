@@ -34,7 +34,7 @@ fn pinned_verification_is_explicit_and_fails_closed() {
         false,
     );
     assert!(!d.join("private.zkhol").exists());
-    run(
+    let review = run(
         d,
         &[
             "prove",
@@ -45,11 +45,40 @@ fn pinned_verification_is_explicit_and_fails_closed() {
         ],
         true,
     );
-    run(d, &["prove", "local.holp", "-o", "out.zkhol"], true);
+    let proof = run(d, &["prove", "local.holp", "-o", "out.zkhol"], true);
     run(d, &["verify", "out.zkhol"], false);
-    run(
+    let verify = run(
         d,
         &["verify", "out.zkhol", "--statement", "expected.json"],
+        true,
+    );
+    for output in [review, proof, verify] {
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains("Axioms (1)"));
+        assert!(text.contains(r#"[1] "A"  ⊢ (T :: bool)"#));
+    }
+    run(
+        d,
+        &[
+            "verify",
+            "out.zkhol",
+            "--statement",
+            "expected.json",
+            "--deny-axioms",
+        ],
+        false,
+    );
+    let mut changed: serde_json::Value =
+        serde_json::from_slice(&fs::read(d.join("expected.json")).unwrap()).unwrap();
+    changed["axioms_used"][0]["label"] = "different".into();
+    fs::write(
+        d.join("changed.json"),
+        serde_json::to_vec(&changed).unwrap(),
+    )
+    .unwrap();
+    run(
+        d,
+        &["verify", "out.zkhol", "--statement", "changed.json"],
         false,
     );
     run(
@@ -88,12 +117,9 @@ fn pinned_verification_is_explicit_and_fails_closed() {
         ],
         false,
     );
-    let embedded = run(
-        d,
-        &["verify", "out.zkhol", "--embedded", "--allow-axioms"],
-        true,
-    );
+    let embedded = run(d, &["verify", "out.zkhol", "--embedded"], true);
     assert!(String::from_utf8_lossy(&embedded.stdout).contains("CONSISTENT ONLY"));
+    assert!(String::from_utf8_lossy(&embedded.stdout).contains("Axioms (1)"));
     fs::write(d.join("local.holp"), "(refl a (const T bool)) (export a)").unwrap();
     run(
         d,
@@ -147,5 +173,90 @@ fn budget_failure_preserves_an_existing_output() {
         assert!(result.status.code().is_some());
         assert!(String::from_utf8_lossy(&result.stderr).contains("Error:"));
         assert_eq!(fs::read(d.path().join("out.zkhol")).unwrap(), b"keep");
+    }
+}
+
+#[test]
+fn hol_light_policy_checks_axiom_statements_and_names() {
+    let dir = tempdir().unwrap();
+    let d = dir.path();
+    let trace = include_str!("../../../examples/hol_light_axioms.trace");
+    for (source, allowed) in [
+        (trace.to_owned(), true),
+        (trace.replace("AXIOM ETA_AX", "AXIOM OTHER"), false),
+        (
+            "b = TYAPP bool\nt = CONST T b\np = AXIOM ETA_AX t\nEXPORT p".into(),
+            false,
+        ),
+    ] {
+        fs::write(d.join("input.trace"), source).unwrap();
+        run(
+            d,
+            &[
+                "prove",
+                "input.trace",
+                "--statement-only",
+                "-o",
+                "statement.json",
+            ],
+            true,
+        );
+        run(d, &["prove", "input.trace", "-o", "proof.zkhol"], true);
+        let verified = run(
+            d,
+            &["verify", "proof.zkhol", "--statement", "statement.json"],
+            true,
+        );
+        let text = String::from_utf8(verified.stdout).unwrap();
+        assert_eq!(text.contains("!t:A->B."), allowed);
+        if allowed {
+            assert!(text.contains("Axioms (3)"));
+            assert!(text.contains("SELECT_AX"));
+            assert!(text.contains("INFINITY_AX"));
+        }
+        run(
+            d,
+            &[
+                "verify",
+                "proof.zkhol",
+                "--statement",
+                "statement.json",
+                "--hol-light-axioms",
+            ],
+            allowed,
+        );
+        run(
+            d,
+            &["verify", "proof.zkhol", "--embedded", "--hol-light-axioms"],
+            false,
+        );
+        run(
+            d,
+            &[
+                "verify",
+                "proof.zkhol",
+                "--statement",
+                "statement.json",
+                "--hol-light-axioms",
+                "--allow-axioms",
+            ],
+            false,
+        );
+    }
+}
+
+#[test]
+fn empty_axiom_list_is_explicit() {
+    let dir = tempdir().unwrap();
+    let d = dir.path();
+    fs::write(d.join("empty.holp"), "(refl t (var x bool)) (export t)").unwrap();
+    let proof = run(d, &["prove", "empty.holp", "-o", "empty.zkhol"], true);
+    let verified = run(
+        d,
+        &["verify", "empty.zkhol", "--embedded", "--deny-axioms"],
+        true,
+    );
+    for output in [proof, verified] {
+        assert!(String::from_utf8_lossy(&output.stdout).contains("Axioms (0)"));
     }
 }

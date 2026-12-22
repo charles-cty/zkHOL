@@ -1,4 +1,5 @@
-; The premise is |- (= 0) 0. Neither statement uses an axiom.
+; The predicate is P r = (0 = r). Reflexivity supplies the witness 0.
 (refl nonempty (const 0 num))
-(typedef abs_rep zero_set abs_zero rep_zero nonempty)
+(typedef abs_rep rep_abs zero_set abs_zero rep_zero nonempty)
 (export abs_rep)
+(export rep_abs)

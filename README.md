@@ -7,13 +7,13 @@ Instead of mimicking a von Neumann stack or register CPU, zkHOL compiles **HOL+*
 ## Core Pillars
 
 1. **HOL+ Logical Core (`crates/zkhol-hol`)**
-   - Unifies the core logic of **HOL4**, **HOL Light**, and **Isabelle/HOL**.
-   - Full primitive rule set: `REFL`, `TRANS`, `MK_COMB`, `ABS`, `BETA`, `ASSUME`, `EQ_MP`, `DEDUCT_ANTISYM`, `INST_TYPE`, `INST`, `DefineConst`, `DefineType`, `Axiom`, and `ComputeEval`.
+   - Shares one logical kernel across the supported HOL rules. See the [ITP compatibility review](docs/ITP_COMPATIBILITY.md) for HOL Light, HOL4 and Isabelle/HOL coverage.
+   - Implemented rules include `REFL`, `TRANS`, `MK_COMB`, `ABS`, `BETA`, `ASSUME`, `EQ_MP`, `DEDUCT_ANTISYM`, `INST_TYPE`, `INST`, `DefineConst`, `DefineType`, `Axiom`, and `ComputeEval`.
    - **Isabelle/HOL Typeclasses & Ad-hoc Overloading** following Kunčar & Popescu (*arXiv:2002.10212*):
      - Minimized canonical sorts, class hierarchy DAG, type-constructor arities, and explicit `SortWitness` recording on every `INST_TYPE`.
      - **Orthogonality** check (Robinson unification across definitions of the same overloaded constant) + **Substitutive Dependency Acyclicity** check (rejecting direct, mutual, and cross-type Kunčar–Popescu paradoxes while allowing structurally descending type recursion).
    - **Locally-Nameless Hash-Consing**: bound variables use de Bruijn indices so $\alpha$-equivalence reduces to $O(1)$ `TermId` integer equality in the IR.
-   - Frontends: native `.holp` S-expression proof scripts and **HOLTrace / HOL Light** SSA trace importer.
+   - Reads native `.holp` scripts and SSA traces. The [HOL Light exporter](docs/HOL_LIGHT.md) records proof steps and source judgements during library loading.
 
 2. **Verified Computation Coprocessor (`crates/zkhol-compute`)**
    - Inspired by *"Fast, Verified Computation for HOL ITPs"* (`cv_compute`).
@@ -40,7 +40,7 @@ Instead of mimicking a von Neumann stack or register CPU, zkHOL compiles **HOL+*
 
 ## Quick Start
 
-The **transparent v5** statement publishes the theory, definition equations, constant specializations and CV programs, inputs, outputs and branch decisions. Regenerate earlier artifacts. `--require-zk` refuses transparent proving and verification. Use an independently reviewed statement, not one shipped by an untrusted prover. `--embedded` checks internal consistency only. The default CLI policy rejects axioms unless `--allow-axioms` is explicit and requires at least 24 FRI queries.
+The **transparent v5** statement publishes the theory, definition equations, constant specializations and CV programs, inputs, outputs and branch decisions. Regenerate earlier artifacts. `--require-zk` refuses transparent proving and verification. Use an independently reviewed statement, not one shipped by an untrusted prover. `--embedded` checks internal consistency only. The CLI lists the axioms for each proof. Verification uses the exact list in the approved statement and requires at least 24 FRI queries by default. Use `--deny-axioms` to require an empty list.
 
 ```bash
 # Run full workspace test suite (field, store, HOL+, overloading paradoxes, compute, IR, STARK + tamper tests)
@@ -71,6 +71,18 @@ RAYON_NUM_THREADS=1 cargo run -p zkhol-field --release --example bench_packed
 # Run the end-to-end throughput and memory benchmark
 cargo run --release -p zkhol-cli -- bench --steps 128 --fib-n 25 --ram-budget-mb 64 --segment-rows 32
 ```
+
+### HOL Light
+
+Use a trusted HOL Light checkout with the [exporter prerequisites](docs/HOL_LIGHT.md). The live test records standard library proofs, replays the trace and checks the proof with the standalone verifier.
+
+```bash
+export HOLLIGHT_DIR=/path/to/hol-light
+make -C "$HOLLIGHT_DIR" pa_j.cmo bignum.cmo hol_loader.cmo
+python3 scripts/check_hol_light.py
+```
+
+For an optional restriction to HOL Light's standard axioms of extensionality, choice and infinity, add `--hol-light-axioms` to verification with `--statement`.
 
 ## Workspace Structure
 

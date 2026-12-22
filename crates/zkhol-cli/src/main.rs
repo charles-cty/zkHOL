@@ -224,6 +224,7 @@ fn main() -> Result<()> {
                 );
                 anyhow::ensure!(statement.validate(), "invalid public theory or CV program");
                 std::fs::write(&output, serde_json::to_vec_pretty(&statement)?)?;
+                zkhol_verifier::print_axioms(&statement.axioms_used);
                 println!(
                     "[zkHOL] Review and pin {} independently of proof files",
                     output.display()
@@ -288,6 +289,7 @@ fn main() -> Result<()> {
                 output.display(),
                 bytes as f64 / 1024.
             );
+            zkhol_verifier::print_axioms(&proof.statement.axioms_used);
             for thm in &proof.statement.exported_theorems {
                 println!("  Exported theorem [{}]: {}", thm.name, thm.pretty);
             }
@@ -408,17 +410,11 @@ fn run_demo(fib_n: u32, ram_budget_mb: Option<u64>) -> Result<()> {
         proof_bytes as f64 / 1024.0,
         proof.tree.num_leaves()
     );
+    zkhol_verifier::print_axioms(&proof.statement.axioms_used);
     println!("Exported verified theorems:");
     for thm in &proof.statement.exported_theorems {
         println!("  * {}: {}", thm.name, thm.pretty);
     }
-    let ax_labels: Vec<&str> = proof
-        .statement
-        .axioms_used
-        .iter()
-        .map(|a| a.label.as_str())
-        .collect();
-    println!("Axioms relied upon: {:?}", ax_labels);
     Ok(())
 }
 

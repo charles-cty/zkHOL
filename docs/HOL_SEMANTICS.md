@@ -15,7 +15,7 @@ A judgement is `Γ ⊢ p` where `p` and each member of Γ have type bool. Bound 
 | INST | simultaneous typed free-variable replacement | one ordered map for conclusion and set image |
 | INST_TYPE | simultaneous type substitution | type images including binders and sort obligations |
 | DefineConst | `⊢ c[τ] = rhs` | public definition, signature, closure, no hidden type variables and overload replay |
-| DefineType | `⊢ P w` yields `⊢ abs (rep a) = a` | earlier empty-hypothesis premise, public shape and dependency replay |
+| DefineType | `⊢ P w` yields `⊢ abs (rep a) = a` and optionally `⊢ P r = (rep (abs r) = r)` | earlier empty-hypothesis premise, public equations and dependency replay |
 | AXIOM | `⊢ p` | exact public proposition and local acceptance policy |
 | ComputeEval | `⊢ f n₁ … nₖ = r` | public program and numeric application, gate and arithmetic traces |
 
@@ -23,6 +23,10 @@ A judgement is `Γ ⊢ p` where `p` and each member of Γ have type bool. Bound 
 
 `crates/zkhol-ir/src/theory.rs` reconstructs types and constants in declaration order. It checks built-in signatures, type constructors and arities, type scheme specialization, sorts, application types and binder scopes. Definition records reference a proof step and a symbol. Constant equations are replayed through `HolKernel::rule_define_const` and the existing orthogonality/acyclicity checker. The checker is a bounded native algorithm, not a formalization of the whole overloading metatheory.
 
-`(typedef theorem type abs rep nonempty)` introduces a fresh type and two distinct fresh constants. See `examples/typedef.holp`. The predicate must be closed, and the abstract type parameters correspond to its type variables. Replay checks the abstraction/representation shape and representation domain. The premise is a proof obligation, **not** an axiom supplied to replay. The only generated typedef theorem is the `abs (rep a)` equation, not the full set of Isabelle typedef lemmas.
+A type definition introduces a fresh type and two distinct fresh constants. The premise must prove `⊢ P w` with no hypotheses. The predicate must be closed. Its type variables determine the parameters of the new type.
+
+Use `(typedef abs_rep rep_abs type abs rep nonempty)` in a HOL+ script or `abs_rep = TYPEDEF rep_abs type abs rep nonempty` in a trace. Omit `rep_abs` to generate only the first theorem. See [the example](../examples/typedef.holp).
+
+When both theorems are requested, two consecutive proof steps use the same type and nonempty judgement. Replay registers the type once and checks the second equation against the predicate and both functions from the first step.
 
 The trusted source defines the accepted theory. Consult [TRUST_MODEL.md](TRUST_MODEL.md) before relying on an artifact. Regression fixtures: `crates/zkhol-zk/tests/{relations,semantics,theory}.rs` and `crates/zkhol-cli/tests/policy.rs`.

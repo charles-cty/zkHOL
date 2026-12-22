@@ -4,7 +4,21 @@
 
 The verification target is an exact `PublicStatement`, not a string rendered by a prover. Obtain it from a trusted source and keep it separate from the proof. `zkhol prove --statement-only` executes the local HOL script and optional CV evaluation without producing a STARK. This is a convenience for deriving a review document, **not** independent endorsement. Review and distribute those bytes via a trusted channel. A prover handing the verifier both files is not a trust anchor.
 
-`zkhol-verify proof.zkhol --statement expected.json` compares the entire decoded statement and verifies the STARK. The CLI defaults to no axioms and a minimum of 24 FRI queries. `--allow-axioms` admits the pinned list; `--deny-compute` excludes CV; `--min-queries` controls the local query floor. `--embedded` requests consistency only and is not evidence that the local user approved the proposition, definitions, functions or axioms. The CLI prints typed ASTs instead of interpreting the untrusted `pretty` strings as theorems. The lower-level `verify_zkhol_proof` is also relative to the embedded statement. `verify_zkhol_proof_against` checks equality with a caller-provided statement but does not enforce the CLI's extra policy.
+`zkhol-verify proof.zkhol --statement expected.json` compares the entire decoded statement and verifies the STARK. By default, the verifier accepts the exact axiom list in the pinned statement. A changed label, changed proposition or missing entry causes a mismatch. The default minimum is 24 FRI queries.
+
+## Review the axioms
+
+The statement field `axioms_used` lists the axiom steps in the proof DAG in order. It can include steps outside the dependencies of a particular exported theorem. Each entry contains a label, a typed proposition (`prop_ast`) and a display string. Review the proposition and the definitions of its symbols. A proof establishes its results relative to these axioms.
+
+The CLI prints the list when it writes a statement or proof and after successful verification. It prints `Axioms (0)` for an empty list. It renders the typed proposition directly. For exact HOL Light matches it uses the corresponding source notation. The verifier ignores the prover's display string when rendering the proposition.
+
+- `--deny-axioms` requires an empty list.
+- `--hol-light-axioms` requires `--statement` and restricts the list to the three [standard HOL Light axioms](HOL_LIGHT.md). The verifier checks both the labels and the typed propositions.
+- Older scripts can still pass `--allow-axioms` for the default behavior.
+- `--embedded` checks consistency with the embedded theory only. The caller still needs to approve the statement independently.
+- `--deny-compute` excludes CV. `--min-queries` controls the local query floor.
+
+The lower-level `verify_zkhol_proof` checks the embedded statement. `verify_zkhol_proof_against` checks equality with a caller-provided statement. The CLI adds the optional policy checks.
 
 The trusted computing base includes the HOL type and definition checker, static theory ROM and CV wiring compiler, field/hash implementations, and the verification code. Native replay of definitions is part of verification, not a claim that dependency unification is itself proved in AIR. Class closure and effective arities are public theory assumptions. CV semantics are relative to approved function bodies, not an independently proved equivalence to a separate library definition.
 
