@@ -2,11 +2,11 @@ mod relations;
 
 use zkhol_field::{AirField, BabyBear, Ext4};
 use zkhol_ir::{
-    ChipKind, EMPTY_HYPS_ID, TAG_ABS, TAG_BVAR, TAG_COMB, TAG_CONST, TAG_FVAR, TY_BOOL_ID,
-    byte_cols, compute_cols, eq_cols, eval_chip_logup_slots, hash_abs_fields, hash_bvar_fields,
-    hash_comb_fields, hash_const_fields, hash_fvar_fields, hash_hyp_cons_fields, hash_hyp_empty,
-    hash_tcon_fields, hash_tvar_fields, hyp_cols, proof_cols, sort_cols, subst_cols,
-    symbol_fingerprint, term_cols, type_cols,
+    ChipKind, EMPTY_HYPS_ID, SlotEval, TAG_ABS, TAG_BVAR, TAG_COMB, TAG_CONST, TAG_FVAR,
+    TY_BOOL_ID, byte_cols, compute_cols, eq_cols, eval_chip_logup_slots_into, hash_abs_fields,
+    hash_bvar_fields, hash_comb_fields, hash_const_fields, hash_fvar_fields, hash_hyp_cons_fields,
+    hash_hyp_empty, hash_tcon_fields, hash_tvar_fields, hyp_cols, proof_cols, sort_cols,
+    subst_cols, symbol_fingerprint, term_cols, type_cols,
 };
 
 /// Maximum quotient polynomial degree multiple: Q(X) = Q_0(X) + X^n Q_1(X) + X^{2n} Q_2(X).
@@ -125,7 +125,8 @@ pub fn eval_chip_full_air(
         .map(|i| pack_ext4(cur_aux, i))
         .collect();
     let next_phi = pack_ext4(next_aux, chip.num_aux_cols() - 4);
-    eval_air(
+    let mut slots = Vec::with_capacity(chip.num_logup_slots());
+    eval_air_with_buf(
         chip,
         cur_main,
         next_main,
@@ -136,13 +137,15 @@ pub fn eval_chip_full_air(
         alpha,
         beta,
         f,
+        &mut slots,
     );
 }
 
 /// Shared by the scalar verifier and SIMD prover. The auxiliary columns have
 /// already been assembled into extension elements in digest/slot/phi order.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn eval_air<E: AirField>(
+#[inline(always)]
+pub(crate) fn eval_air_with_buf<E: AirField>(
     chip: ChipKind,
     cur_main: &[E],
     next_main: &[E],
@@ -153,6 +156,7 @@ pub(crate) fn eval_air<E: AirField>(
     alpha: E,
     beta: E,
     f: &mut ConstraintFolder<E>,
+    slots: &mut Vec<SlotEval<E>>,
 ) {
     let num_digs = chip.num_aux_digests();
     let num_slots = chip.num_logup_slots();
@@ -167,7 +171,7 @@ pub(crate) fn eval_air<E: AirField>(
     //      - First row: phi(1) == 0
     //      - Transition rows: phi(g*x) - phi(x) - sum_j q_j(x) == 0
     //      - Last row: claimed_sum - phi(g^{n-1}) - sum_j q_j(g^{n-1}) == 0
-    let slots = eval_chip_logup_slots(chip, cur_main, cur_digs, alpha, beta);
+    eval_chip_logup_slots_into(chip, cur_main, cur_digs, alpha, beta, slots);
     debug_assert_eq!(slots.len(), num_slots);
 
     let one = E::from_u32(1);
@@ -186,6 +190,7 @@ pub(crate) fn eval_air<E: AirField>(
     f.assert_zero_last_row(claimed_sum - phi - row_q_sum);
 }
 
+#[inline(always)]
 fn eval_chip_main_and_ast_air<E: AirField>(
     chip: ChipKind,
     cur: &[E],

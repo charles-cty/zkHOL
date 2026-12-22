@@ -34,6 +34,22 @@ pub fn eval_chip_logup_slots<E: AirField>(
     alpha: E,
     beta: E,
 ) -> Vec<SlotEval<E>> {
+    let mut slots = Vec::with_capacity(chip.num_logup_slots());
+    eval_chip_logup_slots_into(chip, main, digs, alpha, beta, &mut slots);
+    slots
+}
+
+/// Allocation-free variant of `eval_chip_logup_slots` writing into a caller-reused buffer.
+#[inline(always)]
+pub fn eval_chip_logup_slots_into<E: AirField>(
+    chip: ChipKind,
+    main: &[E],
+    digs: &[E],
+    alpha: E,
+    beta: E,
+    slots: &mut Vec<SlotEval<E>>,
+) {
+    slots.clear();
     let z = E::from_u32(0);
     let one = E::from_u32(1);
     let byte = |value, gate: E| SlotEval {
@@ -42,7 +58,7 @@ pub fn eval_chip_logup_slots<E: AirField>(
         mult: -gate,
         gate,
     };
-    let mut slots = match chip {
+    match chip {
         ChipKind::TypeTable => {
             let active = main[type_cols::ACTIVE];
             let tid = main[type_cols::TYPE_ID];
@@ -53,7 +69,7 @@ pub fn eval_chip_logup_slots<E: AirField>(
             let has1 = main[type_cols::HAS_ARG1];
             let bmult = main[type_cols::BUS_MULT];
             let fmult = main[type_cols::FUN_MULT];
-            vec![
+            slots.extend([
                 SlotEval {
                     bus: BusId::TypeDigest,
                     denom: rlc_tuple(BusId::TypeDigest, &[tid, digs[0]], alpha, beta),
@@ -78,7 +94,7 @@ pub fn eval_chip_logup_slots<E: AirField>(
                     mult: -has1,
                     gate: has1,
                 },
-            ]
+            ]);
         }
         ChipKind::TermTable => {
             let active = main[term_cols::ACTIVE];
@@ -99,7 +115,7 @@ pub fn eval_chip_logup_slots<E: AirField>(
             let ft_dom = is_comb * arg_ty + is_abs * a0;
             let ft_cod = is_comb * ty + is_abs * arg_ty;
 
-            vec![
+            slots.extend([
                 SlotEval {
                     bus: BusId::TermDigest,
                     denom: rlc_tuple(BusId::TermDigest, &[tid, digs[0], ty], alpha, beta),
@@ -142,7 +158,7 @@ pub fn eval_chip_logup_slots<E: AirField>(
                     mult: -is_comb_or_abs,
                     gate: is_comb_or_abs,
                 },
-            ]
+            ]);
         }
         ChipKind::EqTable => {
             let active = main[eq_cols::ACTIVE];
@@ -152,7 +168,7 @@ pub fn eval_chip_logup_slots<E: AirField>(
             let lhs = main[eq_cols::LHS_ID];
             let rhs = main[eq_cols::RHS_ID];
             let emult = main[eq_cols::EQ_MULT];
-            vec![
+            slots.extend([
                 SlotEval {
                     bus: BusId::EqTerm,
                     denom: rlc_tuple(BusId::EqTerm, &[eq_id, lhs, rhs], alpha, beta),
@@ -192,7 +208,7 @@ pub fn eval_chip_logup_slots<E: AirField>(
                     mult: -active,
                     gate: active,
                 },
-            ]
+            ]);
         }
         ChipKind::HypSetTable => {
             let is_empty = main[hyp_cols::IS_EMPTY];
@@ -243,7 +259,7 @@ pub fn eval_chip_logup_slots<E: AirField>(
             let sub_rhs = (c_u_eq + c_u_gt) * tb + (c_u_lt + c_r_rec + c_nfv_cons) * rhs;
             let sub_res_arg = (c_u_eq + c_u_lt + c_u_gt + c_r_rec) * sub_res + c_nfv_cons * empty_e;
 
-            vec![
+            slots.extend([
                 // 0: PROVIDE HypDigest(set_id, d_self)
                 SlotEval {
                     bus: BusId::HypDigest,
@@ -334,7 +350,7 @@ pub fn eval_chip_logup_slots<E: AirField>(
                     mult: -c_nfv_cons,
                     gate: c_nfv_cons,
                 },
-            ]
+            ]);
         }
         ChipKind::SortClassTable => {
             let active = main[sort_cols::ACTIVE];
@@ -342,7 +358,7 @@ pub fn eval_chip_logup_slots<E: AirField>(
             let ty = main[sort_cols::TYPE_ID];
             let sid = main[sort_cols::SORT_ID];
             let bmult = main[sort_cols::BUS_MULT];
-            vec![
+            slots.extend([
                 SlotEval {
                     bus: BusId::TypeDigest,
                     denom: rlc_tuple(BusId::TypeDigest, &[ty, digs[0]], alpha, beta),
@@ -355,7 +371,7 @@ pub fn eval_chip_logup_slots<E: AirField>(
                     mult: bmult,
                     gate: active,
                 },
-            ]
+            ]);
         }
         ChipKind::SubstTable => {
             let active = main[subst_cols::ACTIVE];
@@ -390,7 +406,7 @@ pub fn eval_chip_logup_slots<E: AirField>(
             let sub0_dst = s_comb * dst_a0 + s_abs * dst_a1;
             let sub0_depth = depth + s_abs * (k_open + k_close);
 
-            vec![
+            slots.extend([
                 // 0: PROVIDE SubstRel(subst_id, kind_tag, src_term, dst_term, aux_param, depth)
                 SlotEval {
                     bus: BusId::SubstRel,
@@ -467,7 +483,7 @@ pub fn eval_chip_logup_slots<E: AirField>(
                 },
                 byte(main[subst_cols::DIFF_B0], main[subst_cols::HAS_DIFF]),
                 byte(main[subst_cols::DIFF_B1], main[subst_cols::HAS_DIFF]),
-            ]
+            ]);
         }
         ChipKind::ComputeTable => {
             let tr = main[compute_cols::TRACE_ID];
@@ -489,7 +505,7 @@ pub fn eval_chip_logup_slots<E: AirField>(
             let rb3 = main[compute_cols::RB3];
 
             let call_gate = is_iret + is_csite;
-            vec![
+            slots.extend([
                 // 0: PROVIDE ComputeBridge(trace_id, fn_id, aux0=lhs_term, aux1=rhs_term)
                 SlotEval {
                     bus: BusId::ComputeBridge,
@@ -515,18 +531,18 @@ pub fn eval_chip_logup_slots<E: AirField>(
                 byte(rb2, has_rng),
                 byte(rb3, has_rng),
                 byte(rb3 * E::from_u32(4), has_rng),
-            ]
+            ]);
         }
         ChipKind::ByteTable => {
             let active = main[byte_cols::ACTIVE];
             let val = main[byte_cols::VAL];
             let mult = main[byte_cols::MULT];
-            vec![SlotEval {
+            slots.push(SlotEval {
                 bus: BusId::Range8,
                 denom: rlc_tuple(BusId::Range8, &[val], alpha, beta),
                 mult,
                 gate: active,
-            }]
+            });
         }
         ChipKind::ProofRuleTable => {
             let active = main[proof_cols::ACTIVE];
@@ -599,7 +615,7 @@ pub fn eval_chip_logup_slots<E: AirField>(
             let sub_dst = r_beta * eq_rhs + (r_inst_type + r_inst) * concl_id;
             let sub_aux = r_beta * aux4 + (r_inst_type + r_inst) * aux3;
 
-            vec![
+            slots.extend([
                 SlotEval {
                     bus: BusId::Theorem,
                     denom: rlc_tuple(BusId::Theorem, &[thm_id, hyps_id, concl_id], alpha, beta),
@@ -766,10 +782,10 @@ pub fn eval_chip_logup_slots<E: AirField>(
                     mult: -r_abs,
                     gate: r_abs,
                 },
-            ]
+            ]);
         }
-        _ => Vec::new(),
-    };
+        _ => {}
+    }
     // These boundaries include challenge-dependent AST digests, unlike the
     // main-trace-only lookups used by the multiplicity planner.
     match chip {
@@ -829,6 +845,5 @@ pub fn eval_chip_logup_slots<E: AirField>(
         }
         _ => {}
     }
-    crate::semantics::append(chip, main, digs, alpha, beta, &mut slots);
-    slots
+    crate::semantics::append(chip, main, digs, alpha, beta, slots);
 }

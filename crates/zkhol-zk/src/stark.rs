@@ -13,6 +13,8 @@ use crate::fri::{FriConfig, FriProof, fri_verify};
 use crate::logup::ChipAuxTrace;
 use crate::merkle::{MerkleProof, MerkleTree};
 #[cfg(feature = "prover")]
+use rayon::prelude::*;
+#[cfg(feature = "prover")]
 use coset::{Challenges, Coset, Deep};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -81,6 +83,14 @@ pub struct ChipStarkProof {
     pub fri: FriProof,
 }
 
+#[cfg(feature = "prover")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StreamMode {
+    None,
+    AuxOnly,
+    All,
+}
+
 /// Prove one chip's main SoA columns + in-row algebraically bound AST digests & LogUp slots
 /// under global Fiat-Shamir challenges `(zeta, alpha, beta)`.
 #[allow(clippy::too_many_arguments)]
@@ -103,7 +113,20 @@ pub fn prove_chip_stark(
     }
     let slices: Vec<_> = padded.iter().map(Vec::as_slice).collect();
     prove_prepared(
-        chip, &slices, digests, zeta, alpha, beta, fri_cfg, backend, &plans, None, true, None,
+        chip,
+        &slices,
+        digests,
+        zeta,
+        alpha,
+        beta,
+        fri_cfg,
+        backend,
+        &plans,
+        None,
+        true,
+        StreamMode::None,
+        None,
+        1,
     )
 }
 
@@ -121,7 +144,9 @@ pub(crate) fn prove_prepared(
     plans: &Plans,
     prepared: Option<Commitment>,
     parallel: bool,
+    stream_mode: StreamMode,
     ssd: Option<&std::sync::Arc<zkhol_store::SsdStreamStore>>,
+    stream_batch_cols: usize,
 ) -> Result<ChipStarkProof, StarkError> {
     let num_main_cols = main_cols.len();
     assert_eq!(num_main_cols, chip.num_cols());
@@ -133,13 +158,25 @@ pub(crate) fn prove_prepared(
     let log_n = plans.n.log_n;
     let log_lde = plan_lde.log_n;
     let shift = BabyBear::new(GENERATOR);
+    let ssd_main = match stream_mode {
+        StreamMode::All => ssd,
+        StreamMode::None | StreamMode::AuxOnly => None,
+    };
+    let ssd_aux = match stream_mode {
+        StreamMode::None => None,
+        StreamMode::AuxOnly | StreamMode::All => ssd,
+    };
+    let ssd_quot = match stream_mode {
+        StreamMode::All => ssd,
+        StreamMode::None | StreamMode::AuxOnly => None,
+    };
     let Commitment {
         coeffs: main_coeffs,
         lde: main_lde,
         tree: main_tree,
     } = match prepared {
         Some(data) => data,
-        None => plans.commit(main_cols.iter().map(|c| c.to_vec()).collect(), backend, ssd)?,
+        None => plans.commit_slices(main_cols, backend, ssd_main, stream_batch_cols)?,
     };
     let main_root = main_tree.root();
 
@@ -159,7 +196,7 @@ pub(crate) fn prove_prepared(
         coeffs: aux_coeffs,
         lde: aux_lde,
         tree: aux_tree,
-    } = plans.commit(aux.cols, backend, ssd)?;
+    } = plans.commit(aux.cols, backend, ssd_aux, stream_batch_cols)?;
     let aux_root = aux_tree.root();
 
     transcript.absorb_digest(&aux_root);
@@ -171,7 +208,6 @@ pub(crate) fn prove_prepared(
     let g_last = g.pow((domain_size - 1) as u64);
     let omega_lde = BabyBear::two_adic_generator(log_lde);
 
-    let stride = main_lde.stride(lde_size);
     let challenges = Challenges {
         claimed_sum: aux.claimed_sum,
         zeta,
@@ -189,16 +225,22 @@ pub(crate) fn prove_prepared(
         at_gz: &'a [Ext4],
     }
     let traverse = |deep: Option<Composition<'_>>| -> Result<Vec<Ext4>, StarkError> {
+        let mut stride = main_lde.stride(lde_size).min(aux_lde.stride(lde_size));
+        if let Some(d) = &deep {
+            stride = stride.min(d.quotient.stride(lde_size));
+        }
         let mut out = Vec::new();
         for start in (0..lde_size).step_by(stride) {
             let halo = if deep.is_none() { blowup } else { 0 };
             let main = main_lde.window(start, stride, halo)?;
             let aux = aux_lde.window(start, stride, halo)?;
+            let main_slices = main.as_slices();
+            let aux_slices = aux.as_slices();
             let first = shift * omega_lde.pow(start as u64);
             let coset = Coset {
                 chip,
-                main: &main,
-                aux: &aux,
+                main: &main_slices,
+                aux: &aux_slices,
                 domain_size,
                 blowup,
                 g_last,
@@ -208,8 +250,9 @@ pub(crate) fn prove_prepared(
             };
             let tile = if let Some(d) = &deep {
                 let quotient = d.quotient.window(start, stride, 0)?;
+                let quot_slices = quotient.as_slices();
                 coset.deep(&Deep {
-                    quotient: &quotient,
+                    quotient: &quot_slices,
                     z: d.z,
                     gz: d.gz,
                     eta: d.eta,
@@ -233,17 +276,23 @@ pub(crate) fn prove_prepared(
 
     // 4. Interpolate quotient Q(X) on coset D -> verify degree < 3*N -> split into 3 degree-<N chunks
     let inv_shift = shift.inv();
-    let mut quot_chunk_coeffs: Vec<Vec<BabyBear>> = Vec::with_capacity(NUM_QUOTIENT_CHUNKS * 4);
-    let mut per_coord_coeffs = Vec::with_capacity(4);
-    for coord in 0..4 {
+    let inv_shift_powers: Vec<BabyBear> =
+        std::iter::successors(Some(BabyBear::ONE), |&p| Some(p * inv_shift))
+            .take(lde_size)
+            .collect();
+    let mut quot_chunk_coeffs: Vec<Vec<BabyBear>> =
+        (0..NUM_QUOTIENT_CHUNKS * 4).map(|_| Vec::new()).collect();
+    let interp_coord = |coord: usize| -> Result<Vec<BabyBear>, StarkError> {
         let mut buf: Vec<BabyBear> = quot_evals_ext4.iter().map(|e| e.0[coord]).collect();
-        plan_lde.inverse(&mut buf);
-        let mut inv_s_pow = BabyBear::ONE;
-        for c in buf.iter_mut() {
-            *c *= inv_s_pow;
-            inv_s_pow *= inv_shift;
+        if parallel && lde_size >= 1024 {
+            plan_lde.inverse_column(&mut buf);
+        } else {
+            plan_lde.inverse(&mut buf);
         }
-        for (j, value) in buf
+        let mut scaled = vec![BabyBear::ZERO; lde_size];
+        zkhol_field::simd::mul_slice(&mut scaled, &buf, &inv_shift_powers);
+        drop(buf);
+        for (j, value) in scaled
             .iter()
             .enumerate()
             .skip(NUM_QUOTIENT_CHUNKS * domain_size)
@@ -252,24 +301,36 @@ pub(crate) fn prove_prepared(
                 return Err(StarkError::ConstraintViolation { chip, bad_idx: j });
             }
         }
-        per_coord_coeffs.push(buf);
-    }
-
-    for chunk in 0..NUM_QUOTIENT_CHUNKS {
-        let start = chunk * domain_size;
-        let end = start + domain_size;
-        for coeffs in &per_coord_coeffs {
-            quot_chunk_coeffs.push(coeffs[start..end].to_vec());
+        Ok(scaled)
+    };
+    if parallel && lde_size >= 1024 && stream_mode == StreamMode::None {
+        let per_coord: Vec<Vec<BabyBear>> = (0..4)
+            .into_par_iter()
+            .map(interp_coord)
+            .collect::<Result<_, _>>()?;
+        for (coord, coeffs) in per_coord.into_iter().enumerate() {
+            for chunk in 0..NUM_QUOTIENT_CHUNKS {
+                let start = chunk * domain_size;
+                quot_chunk_coeffs[chunk * 4 + coord] = coeffs[start..start + domain_size].to_vec();
+            }
+        }
+    } else {
+        for coord in 0..4 {
+            let coeffs = interp_coord(coord)?;
+            for chunk in 0..NUM_QUOTIENT_CHUNKS {
+                let start = chunk * domain_size;
+                quot_chunk_coeffs[chunk * 4 + coord] = coeffs[start..start + domain_size].to_vec();
+            }
         }
     }
-
+    drop(inv_shift_powers);
     drop(quot_evals_ext4);
-    drop(per_coord_coeffs);
+
     let Commitment {
         coeffs: quot_chunk_coeffs,
         lde: quot_lde,
         tree: quot_tree,
-    } = plans.encode(quot_chunk_coeffs, backend, ssd)?;
+    } = plans.encode(quot_chunk_coeffs, backend, ssd_quot, stream_batch_cols)?;
     let quotient_root = quot_tree.root();
 
     transcript.absorb_digest(&quotient_root);
@@ -312,21 +373,25 @@ pub(crate) fn prove_prepared(
     // 7. Run FRI on DEEP composition polynomial D(X)
     let (fri, query_indices) = fri_prove(deep_evals, shift, fri_cfg, &mut transcript, backend);
 
-    // 8. Open main, aux, and quotient Merkle trees at every FRI query index
+    // 8. Open main, aux, and quotient Merkle trees at every FRI query index (batched for SSD)
+    let main_rows = main_lde.rows(&query_indices)?;
+    let aux_rows = aux_lde.rows(&query_indices)?;
+    let quot_rows = quot_lde.rows(&query_indices)?;
     let openings: Vec<StarkQueryOpening> = query_indices
         .into_iter()
-        .map(|idx| {
-            Ok::<_, StarkError>(StarkQueryOpening {
-                query_idx: idx,
-                main_row: main_lde.row(idx)?,
-                main_proof: main_tree.open(idx),
-                aux_row: aux_lde.row(idx)?,
-                aux_proof: aux_tree.open(idx),
-                quot_row: quot_lde.row(idx)?,
-                quot_proof: quot_tree.open(idx),
-            })
+        .zip(main_rows)
+        .zip(aux_rows)
+        .zip(quot_rows)
+        .map(|(((idx, main_row), aux_row), quot_row)| StarkQueryOpening {
+            query_idx: idx,
+            main_row,
+            main_proof: main_tree.open(idx),
+            aux_row,
+            aux_proof: aux_tree.open(idx),
+            quot_row,
+            quot_proof: quot_tree.open(idx),
         })
-        .collect::<Result<_, _>>()?;
+        .collect();
 
     Ok(ChipStarkProof {
         chip,

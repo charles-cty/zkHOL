@@ -1,4 +1,6 @@
 use crate::merkle::{MerkleProof, MerkleTree};
+#[cfg(feature = "prover")]
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "prover")]
 use zkhol_backend::ComputeBackend;
@@ -99,14 +101,36 @@ pub fn fri_prove(
         let omega = BabyBear::two_adic_generator(log_m);
 
         // Consecutive inverse points form a geometric progression.
-        let mut inv_x = cur_shift.inv() * inv_two;
+        let base_inv_x = cur_shift.inv() * inv_two;
         let step = omega.inv();
-        let mut next = Vec::with_capacity(half);
-        for (&pos, &neg) in cur[..half].iter().zip(&cur[half..]) {
-            let even = (pos + neg).mul_base(inv_two);
-            let odd = (pos - neg).mul_base(inv_x);
-            next.push(even + gamma * odd);
-            inv_x *= step;
+        let mut next = vec![Ext4::ZERO; half];
+        if half >= 2048 {
+            const CHUNK: usize = 512;
+            let (left, right) = cur.split_at(half);
+            next.par_chunks_mut(CHUNK)
+                .enumerate()
+                .for_each(|(chunk_idx, dst)| {
+                    let start = chunk_idx * CHUNK;
+                    let len = dst.len();
+                    let mut inv_x = base_inv_x * step.pow(start as u64);
+                    for (out, (&pos, &neg)) in dst
+                        .iter_mut()
+                        .zip(left[start..start + len].iter().zip(&right[start..start + len]))
+                    {
+                        let even = (pos + neg).mul_base(inv_two);
+                        let odd = (pos - neg).mul_base(inv_x);
+                        *out = even + gamma * odd;
+                        inv_x *= step;
+                    }
+                });
+        } else {
+            let mut inv_x = base_inv_x;
+            for (out, (&pos, &neg)) in next.iter_mut().zip(cur[..half].iter().zip(&cur[half..])) {
+                let even = (pos + neg).mul_base(inv_two);
+                let odd = (pos - neg).mul_base(inv_x);
+                *out = even + gamma * odd;
+                inv_x *= step;
+            }
         }
 
         layers.push(cur);

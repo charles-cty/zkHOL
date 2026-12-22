@@ -8,10 +8,11 @@ use zkhol_store::{BudgetError, MemoryBudget};
 pub(crate) struct Cost {
     pub plan: u64,
     pub main: u64,
+    pub root_only: u64,
     pub workspace: u64,
+    pub aux_streamed: u64,
     pub proof: u64,
     pub streamed: u64,
-    pub streamed_main: u64,
 }
 
 impl Cost {
@@ -46,16 +47,30 @@ impl Cost {
         let auxiliary = main + 4 * a * n + active * slots * 112;
         let workspace = late.max(auxiliary) + 65536 + workers.min(n) * 32768;
         let tile = (n * 4).min(4096);
-        let streamed_main = n * (4 * m + 416) + tile * (4 * m + 64) + 65536;
-        // Coefficients, three resident trees, quotient and FRI buffers.
-        let streamed = (n * (4 * (m + a + 12) + 1152) + tile * (4 * (m + a + 12) + 128))
+        // Phase-1 zero-SSD column-streaming root: SoA sponge state (256*n)
+        // plus bounded working column batch (up to 4 columns = 80*n).
+        let root_only = n * 336 + 65536;
+        // Hybrid mode: keep main and quotient LDE in RAM, stream only the wide aux LDE.
+        // Coefficients are dropped before DEEP/FRI, so compute the true phase-wise peak:
+        //   - step 3 (quotient eval): main_lde + main/aux coeffs + 2 trees + quot_evals + aux tile
+        //   - step 4-5 (OOD): main_lde + quot_lde + 3 coeffs + 3 trees
+        //   - step 7 (FRI): main_lde + quot_lde + 3 trees + FRI layers/trees (coeffs already dropped)
+        let aux_streamed = (n * (20 * (m + 12) + 4 * a + 896))
+            .max(n * (20 * m + 4 * a + 704) + tile * (4 * a + 128))
+            .max(n * (16 * (m + 12) + 1408))
+            .max(main + 4 * a * n + active * slots * 112)
+            + 65536
+            + workers.min(n) * 32768;
+        // Coefficients, three resident trees, RowHashState during commit, quotient and FRI buffers.
+        let streamed = (n * (4 * (m + a + 12) + 1216) + tile * (4 * (m + a + 12) + 128))
             .max(n * 1408)
             .max(n * (4 * (m + a) + 256) + slots * BLOCK as u64 * 112)
             + 65536
             + workers.min(n) * 32768;
         Ok(Self {
             streamed,
-            streamed_main,
+            aux_streamed,
+            root_only,
             plan,
             main,
             workspace,

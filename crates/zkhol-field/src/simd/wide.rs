@@ -31,6 +31,22 @@ pub(crate) unsafe fn monty(a: V, b: V) -> V {
     _mm512_min_epu32(both, _mm512_sub_epi32(both, p))
 }
 
+#[target_feature(enable = "avx512f")]
+pub(super) unsafe fn add_assign(dst: &mut [BabyBear], rhs: &[BabyBear]) {
+    let end = dst.len() / 16 * 16;
+    unsafe {
+        for i in (0..end).step_by(16) {
+            let p = dst.as_mut_ptr().add(i).cast();
+            let x = _mm512_loadu_si512(p);
+            let y = _mm512_loadu_si512(rhs.as_ptr().add(i).cast());
+            _mm512_storeu_si512(p, add(x, y));
+        }
+    }
+    for i in end..dst.len() {
+        dst[i] += rhs[i];
+    }
+}
+
 // Callers check AVX-512F and equal slice lengths. Each vector accesses exactly
 // 16 words, and the scalar tail never reads past the last full vector.
 #[target_feature(enable = "avx512f")]

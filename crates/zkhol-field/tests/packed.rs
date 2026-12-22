@@ -73,5 +73,40 @@ fn fused_ntt_matches_scalar_stages_in_both_directions() {
             }
             assert_eq!(actual, expected, "log_n={log_n}, inverse={inverse}");
         }
+        let src: Vec<_> = (0..plan.n).map(sample).collect();
+        let mut expected = src.clone();
+        plan.inverse_column(&mut expected);
+        assert_eq!(plan.inverse_column_from_slice(&src), expected);
+    }
+}
+
+#[test]
+fn streaming_row_hash_state_matches_batch_and_merkle_root() {
+    for n in [1, 8, 16, 64, 512, 2048] {
+        for cols in [1, 7, 8, 9, 17, 59] {
+            let matrix: Vec<Vec<_>> = (0..cols)
+                .map(|c| (0..n).map(|r| sample(c * n + r)).collect())
+                .collect();
+            let want_leaves = poseidon2::hash_matrix_rows(&matrix);
+            let mut state = poseidon2::RowHashState::new(n, cols);
+            state.absorb_columns(&matrix);
+            let mut got_leaves = vec![ZERO_DIGEST; n];
+            state.finish_into(&mut got_leaves);
+            assert_eq!(got_leaves, want_leaves, "leaves n={n}, cols={cols}");
+
+            let mut state2 = poseidon2::RowHashState::new(n, cols);
+            for col in &matrix {
+                state2.absorb_column(col);
+            }
+            let got_root = state2.finish_root();
+            let mut layer = want_leaves;
+            while layer.len() > 1 {
+                layer = layer
+                    .chunks_exact(2)
+                    .map(|p| poseidon2_compress(&p[0], &p[1]))
+                    .collect();
+            }
+            assert_eq!(got_root, layer[0], "root n={n}, cols={cols}");
+        }
     }
 }

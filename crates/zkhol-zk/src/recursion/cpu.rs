@@ -1,14 +1,14 @@
 use super::*;
 use crate::{
     schedule::Cost,
-    stark::{Commitment, Plans, prove_prepared},
+    stark::{Commitment, Plans, StreamMode, prove_prepared},
 };
 use rayon::prelude::*;
 use std::{collections::BTreeMap, sync::Arc};
 use zkhol_store::{MemoryPressure, Reservation, SoaTable};
 
 type Task<'a> = (usize, ChipKind, &'a mut SoaTable, &'a mut Entry);
-type Admission = (Arc<Plans>, Reservation, bool);
+type Admission = (Arc<Plans>, Reservation, StreamMode, usize);
 type PlanCache = BTreeMap<usize, (Arc<Plans>, Reservation)>;
 
 fn plan(
@@ -36,6 +36,81 @@ struct Entry {
     proof: Reservation,
 }
 
+fn stream_batch_cols(pressure: MemoryPressure) -> usize {
+    match pressure {
+        MemoryPressure::Normal | MemoryPressure::LimitCache => 4,
+        MemoryPressure::SoftSpill => 4,
+        MemoryPressure::HardSpill => 2,
+        MemoryPressure::Critical => 1,
+    }
+}
+
+/// Evict cached commitments selectively (largest/farthest first) and only drop
+/// unused NTT plans if still short of `need` bytes.
+fn evict_for(
+    entries: &mut [Option<Entry>],
+    plans: &mut PlanCache,
+    rt: &HeterogeneousRuntime,
+    need: u64,
+    keep_plan_n: Option<usize>,
+) {
+    if rt.budget.available() >= need {
+        return;
+    }
+    // Evict farthest-in-future cached commitments first (reverse canonical order)
+    // so early Phase-2 chips keep their cached main commitments hot.
+    for entry in entries.iter_mut().rev().flatten() {
+        if entry.cached.take().is_some() && rt.budget.available() >= need {
+            return;
+        }
+    }
+    if rt.budget.available() >= need {
+        return;
+    }
+    let stale: Vec<usize> = plans
+        .keys()
+        .copied()
+        .filter(|&k| Some(k) != keep_plan_n)
+        .collect();
+    for k in stale {
+        plans.remove(&k);
+        if rt.budget.available() >= need {
+            return;
+        }
+    }
+}
+
+fn evict_tasks_for(
+    tasks: &mut [Task<'_>],
+    plans: &mut PlanCache,
+    rt: &HeterogeneousRuntime,
+    need: u64,
+    keep_plan_n: Option<usize>,
+) {
+    if rt.budget.available() >= need {
+        return;
+    }
+    for (_, _, _, entry) in tasks.iter_mut().rev() {
+        if entry.cached.take().is_some() && rt.budget.available() >= need {
+            return;
+        }
+    }
+    if rt.budget.available() >= need {
+        return;
+    }
+    let stale: Vec<usize> = plans
+        .keys()
+        .copied()
+        .filter(|&k| Some(k) != keep_plan_n)
+        .collect();
+    for k in stale {
+        plans.remove(&k);
+        if rt.budget.available() >= need {
+            return;
+        }
+    }
+}
+
 pub(super) fn prove(
     ir: &mut RelationalIrProgram,
     cfg: &FriConfig,
@@ -49,14 +124,14 @@ pub(super) fn prove(
     let digest_bytes = ir.digest_bytes();
     let mut largest = 0;
     // Commit in canonical order. Keep only optional state that leaves room
-    // for a full proof. Spilled tables can be reused after a previous run.
+    // for a full proof. When a commitment will not be cached, use the zero-SSD
+    // streaming root path so we never write and immediately delete LDE files.
     for seg in &mut ir.segments {
         for (chip, tbl) in &mut seg.tables {
             let was_spilled = tbl.is_spilled();
             if was_spilled {
-                if rt.budget.available() < tbl.reload_bytes() + largest {
-                    evict(&mut entries, &mut plans);
-                }
+                let need = tbl.reload_bytes() + largest;
+                evict_for(&mut entries, &mut plans, rt, need, None);
                 tbl.reload_from_ssd(&rt.ssd)?;
             }
             if !tbl.col_slice(0).unwrap().iter().any(|x| !x.is_zero()) {
@@ -66,44 +141,51 @@ pub(super) fn prove(
             let n = tbl.num_rows();
             let cost = Cost::new(*chip, n, cfg)?;
             largest = largest.max(cost.workspace);
-            let need = cost.main + cost.proof + cost.plan + digest_bytes + largest;
-            if rt.budget.available() < need {
-                evict(&mut entries, &mut plans);
-            }
+            let plan_need = if plans.contains_key(&n) { 0 } else { cost.plan };
+            let min_need = cost.root_only + cost.proof + plan_need + digest_bytes;
+            evict_for(&mut entries, &mut plans, rt, min_need, Some(n));
             let proof = rt.budget.try_reserve(cost.proof, "retained chip proof")?;
             let p = plan(&mut plans, rt, n, cost, cfg)?;
-            let (permit, stream) = match rt.budget.try_reserve(cost.main, chip.name()) {
-                Ok(permit) => (permit, false),
-                Err(_) if cost.streamed_main < cost.main => (
-                    rt.budget.try_reserve(cost.streamed_main, chip.name())?,
-                    true,
-                ),
-                Err(e) => return Err(e.into()),
+            let pressure = rt.budget.pressure();
+            let want_cache = !was_spilled
+                && matches!(pressure, MemoryPressure::Normal | MemoryPressure::LimitCache)
+                && rt.budget.available() >= cost.main + largest + digest_bytes;
+            let cols = tbl.all_col_slices().unwrap();
+            let (root, cached) = if want_cache {
+                match rt.budget.try_reserve(cost.main, chip.name()) {
+                    Ok(permit) => {
+                        let main = p.commit_slices(&cols, rt.backend.as_ref(), None, 1)?;
+                        let root = main.tree.root();
+                        let keep = matches!(
+                            rt.budget.pressure(),
+                            MemoryPressure::Normal | MemoryPressure::LimitCache
+                        ) && rt.budget.available() > largest + digest_bytes;
+                        (root, keep.then_some((main, permit)))
+                    }
+                    Err(_) => {
+                        let _permit = rt.budget.try_reserve(cost.root_only, chip.name())?;
+                        let batch = stream_batch_cols(rt.budget.pressure());
+                        (p.commit_root_only(&cols, batch), None)
+                    }
+                }
+            } else {
+                let batch = stream_batch_cols(pressure);
+                let _permit = rt.budget.try_reserve(cost.root_only, chip.name())?;
+                (p.commit_root_only(&cols, batch), None)
             };
-            let main = p.commit(
-                tbl.all_col_slices()
-                    .unwrap()
-                    .into_iter()
-                    .map(<[_]>::to_vec)
-                    .collect(),
-                rt.backend.as_ref(),
-                stream.then_some(&rt.ssd),
-            )?;
-            let root = main.tree.root();
             transcript.absorb_u64(seg.segment_id as u64);
             transcript.absorb_u64(*chip as u64);
             transcript.absorb_digest(&root);
-            let cache = !stream
-                && !was_spilled
-                && rt.budget.pressure() == MemoryPressure::Normal
-                && rt.budget.available() > largest + digest_bytes;
-            let cached = cache.then_some((main, permit));
             entries.push(Some(Entry {
                 root,
                 cost,
                 cached,
                 proof,
             }));
+            // Evict optional cached commitments before spilling an active table to SSD.
+            if !was_spilled && rt.budget.available() < largest + digest_bytes {
+                evict_for(&mut entries, &mut plans, rt, largest + digest_bytes, Some(n));
+            }
             if was_spilled
                 || rt.budget.available() < largest + digest_bytes
                 || matches!(
@@ -131,9 +213,7 @@ pub(super) fn prove(
     let zeta = transcript.challenge_ext4();
     let alpha = transcript.challenge_ext4();
     let beta = transcript.challenge_ext4();
-    if rt.budget.available() < largest + digest_bytes {
-        evict(&mut entries, &mut plans);
-    }
+    evict_for(&mut entries, &mut plans, rt, largest + digest_bytes, None);
     let _digests = rt.budget.try_reserve(digest_bytes, "DAG digests")?;
     let digests = ir.compute_ast_digests(zeta);
     let mut results: Vec<Vec<ChipStarkProof>> =
@@ -155,31 +235,40 @@ pub(super) fn prove(
     let mut tasks = tasks.as_mut_slice();
     while !tasks.is_empty() {
         let mut batch = Vec::new();
-        let serial = matches!(
-            rt.budget.pressure(),
-            MemoryPressure::HardSpill | MemoryPressure::Critical
-        );
+        let pressure = rt.budget.pressure();
+        let parallel_inner = pressure != MemoryPressure::Critical;
         let limit = if matches!(
-            rt.budget.pressure(),
+            pressure,
             MemoryPressure::Normal | MemoryPressure::LimitCache
         ) {
             rayon::current_num_threads().min(16)
         } else {
             1
         };
-        let (_, _, table, e) = &tasks[0];
-        if rt.budget.available() < e.cost.workspace + e.cost.plan + table.reload_bytes() {
-            plans.clear();
-            for (_, _, _, e) in tasks.iter_mut() {
-                e.cached = None;
+        let first_n = tasks[0].2.num_rows();
+        let first_need = tasks[0].3.cost.workspace
+            - if tasks[0].3.cached.is_some() {
+                tasks[0].3.cost.main
+            } else {
+                0
             }
+            + if plans.contains_key(&first_n) {
+                0
+            } else {
+                tasks[0].3.cost.plan
+            }
+            + tasks[0].2.reload_bytes();
+        // Evict only later tasks if the head task needs more headroom.
+        if rt.budget.available() < first_need && tasks.len() > 1 {
+            evict_tasks_for(&mut tasks[1..], &mut plans, rt, first_need, Some(first_n));
         }
         for (_, kind, table, entry) in tasks.iter_mut().take(limit) {
             let n = table.num_rows();
             let cost = entry.cost;
+            let plan_need = if plans.contains_key(&n) { 0 } else { cost.plan };
+            let need = cost.workspace - if entry.cached.is_some() { cost.main } else { 0 };
             if !batch.is_empty()
-                && (n >= 2048
-                    || rt.budget.available() < cost.workspace + cost.plan + table.reload_bytes())
+                && (n >= 2048 || rt.budget.available() < need + plan_need + table.reload_bytes())
             {
                 break;
             }
@@ -187,23 +276,41 @@ pub(super) fn prove(
                 table.reload_from_ssd(&rt.ssd)?;
             }
             let p = plan(&mut plans, rt, n, cost, cfg)?;
-            let need = cost.workspace - if entry.cached.is_some() { cost.main } else { 0 };
-            let (permit, stream) = match rt.budget.try_reserve(need, kind.name()) {
-                Ok(permit) => (permit, false),
+            let aux_need = cost.aux_streamed - if entry.cached.is_some() { cost.main } else { 0 };
+            let stream_cols = stream_batch_cols(rt.budget.pressure());
+            let (permit, mode) = match rt.budget.try_reserve(need, kind.name()) {
+                Ok(permit) => (permit, StreamMode::None),
                 Err(_) if !batch.is_empty() => break,
+                Err(_) if aux_need < need => match rt.budget.try_reserve(aux_need, kind.name()) {
+                    Ok(permit) => (permit, StreamMode::AuxOnly),
+                    Err(_) if cost.streamed < aux_need => {
+                        entry.cached = None;
+                        (
+                            rt.budget.try_reserve(cost.streamed, kind.name())?,
+                            StreamMode::All,
+                        )
+                    }
+                    Err(e) => return Err(e.into()),
+                },
                 Err(_) if cost.streamed < need => {
                     entry.cached = None;
-                    (rt.budget.try_reserve(cost.streamed, kind.name())?, true)
+                    (
+                        rt.budget.try_reserve(cost.streamed, kind.name())?,
+                        StreamMode::All,
+                    )
                 }
                 Err(e) => return Err(e.into()),
             };
-            batch.push((p, permit, stream));
+            batch.push((p, permit, mode, stream_cols));
             if n >= 2048 {
                 break;
             }
         }
         let count = batch.len();
-        let work = |((_, kind, table, entry), (p, _permit, stream)): (&mut Task<'_>, Admission)| {
+        let work = |((_, kind, table, entry), (p, _permit, mode, stream_cols)): (
+            &mut Task<'_>,
+            Admission,
+        )| {
             let began = std::time::Instant::now();
             let (main, _cached_permit) = entry.cached.take().unzip();
             let cols = table.all_col_slices().unwrap();
@@ -218,8 +325,10 @@ pub(super) fn prove(
                 rt.backend.as_ref(),
                 &p,
                 main,
-                !serial && !stream,
-                stream.then_some(&rt.ssd),
+                parallel_inner,
+                mode,
+                (mode != StreamMode::None).then_some(&rt.ssd),
+                stream_cols,
             )?;
             if proof.main_root != entry.root {
                 return Err(StarkError::VerificationFailed(
@@ -228,11 +337,11 @@ pub(super) fn prove(
             }
             if profile {
                 eprintln!(
-                    "CPU {} rows={} cached={} streamed={} {:.2} ms",
+                    "CPU {} rows={} cached={} mode={:?} {:.2} ms",
                     kind.name(),
                     table.num_rows(),
                     _cached_permit.is_some(),
-                    stream,
+                    mode,
                     began.elapsed().as_secs_f64() * 1000.
                 );
             }
@@ -280,11 +389,4 @@ pub(super) fn prove(
         ));
     }
     Ok(leaves)
-}
-
-fn evict(entries: &mut [Option<Entry>], plans: &mut PlanCache) {
-    plans.clear();
-    for entry in entries.iter_mut().flatten() {
-        entry.cached = None;
-    }
 }

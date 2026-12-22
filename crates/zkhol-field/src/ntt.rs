@@ -24,6 +24,23 @@ pub fn bit_reverse_in_place<T>(buf: &mut [T]) {
     }
 }
 
+/// Copy `src` into `dst` in bit-reversed order (fuses clone + bit-reversal).
+#[inline]
+pub fn bit_reverse_copy<T: Copy>(src: &[T], dst: &mut [T]) {
+    let n = src.len();
+    assert_eq!(n, dst.len());
+    debug_assert!(n.is_power_of_two());
+    let log_n = n.trailing_zeros();
+    if log_n <= 1 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let shift = usize::BITS - log_n;
+    for (i, &val) in src.iter().enumerate() {
+        dst[i.reverse_bits() >> shift] = val;
+    }
+}
+
 /// Precomputed twiddle factors in Montgomery form for radix-2 DIT NTT.
 #[derive(Clone, Debug)]
 pub struct NttPlan {
@@ -96,8 +113,27 @@ impl NttPlan {
         scale_slice_in_place(buf, self.inv_n);
     }
 
+    /// Interpolate a borrowed evaluation slice directly into a fresh coefficient vector,
+    /// fusing the copy and initial bit-reversal permutation into a single pass.
+    pub fn inverse_column_from_slice(&self, src: &[BabyBear]) -> Vec<BabyBear> {
+        assert_eq!(self.n, src.len());
+        let mut buf = vec![BabyBear::ZERO; self.n];
+        if self.n <= 1 {
+            buf.copy_from_slice(src);
+            return buf;
+        }
+        bit_reverse_copy(src, &mut buf);
+        self.transform_bit_reversed(&mut buf, &self.inv_twiddles, false);
+        scale_slice_in_place(&mut buf, self.inv_n);
+        buf
+    }
+
     fn transform(&self, buf: &mut [BabyBear], twiddles: &[Vec<u32>], parallel: bool) {
         bit_reverse_in_place(buf);
+        self.transform_bit_reversed(buf, twiddles, parallel);
+    }
+
+    fn transform_bit_reversed(&self, buf: &mut [BabyBear], twiddles: &[Vec<u32>], parallel: bool) {
         let skip = early::fused_stages(buf, twiddles);
         for (s, tw) in twiddles.iter().enumerate().skip(skip) {
             let half = 1usize << s;

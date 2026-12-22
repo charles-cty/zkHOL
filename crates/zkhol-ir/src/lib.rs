@@ -18,7 +18,10 @@ pub use ast_hash::{
 pub use bus::{BusId, ExportedTheorem, PublicAxiom, PublicStatement, rlc_tuple};
 #[cfg(feature = "lowering")]
 pub use lower::{AstDigestLookup, IrSegment, RelationalIrProgram};
-pub use slot_specs::{CONST_EQ_ID, EMPTY_HYPS_ID, SlotEval, TY_BOOL_ID, eval_chip_logup_slots};
+pub use slot_specs::{
+    CONST_EQ_ID, EMPTY_HYPS_ID, SlotEval, TY_BOOL_ID, eval_chip_logup_slots,
+    eval_chip_logup_slots_into,
+};
 pub use tables::{
     ChipKind, byte_cols, compute_cols, eq_cols, hyp_cols, proof_cols, sort_cols, subst_cols,
     term_cols, type_cols,

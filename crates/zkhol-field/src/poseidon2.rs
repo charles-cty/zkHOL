@@ -5,7 +5,10 @@ use std::ops::{Add, Mul};
 use std::sync::OnceLock;
 
 mod batch;
-pub use batch::{compress_pairs, hash_matrix_into, hash_ext4_into, hash_ext4_rows, hash_matrix_rows};
+pub use batch::{
+    RowHashState, compress_pairs, hash_ext4_into, hash_ext4_rows, hash_matrix_into,
+    hash_matrix_rows,
+};
 
 /// Poseidon2 width t = 16 (rate = 8, capacity = 8).
 pub const WIDTH: usize = 16;
@@ -22,6 +25,9 @@ pub struct Poseidon2Constants {
     pub ext_rc: [[BabyBear; WIDTH]; ROUNDS_F],
     pub int_rc: [BabyBear; ROUNDS_P],
     pub int_diag_m1: [BabyBear; WIDTH],
+    pub ext_rc_monty: [[u32; WIDTH]; ROUNDS_F],
+    pub int_rc_monty: [u32; ROUNDS_P],
+    pub int_diag_m1_monty: [u32; WIDTH],
 }
 
 pub fn constants() -> &'static Poseidon2Constants {
@@ -59,10 +65,28 @@ pub fn constants() -> &'static Poseidon2Constants {
             *d = BabyBear::new_checked(if i == 0 { P - 2 } else { 1u32 << (i.min(26)) });
         }
 
+        let mut ext_rc_monty = [[0u32; WIDTH]; ROUNDS_F];
+        for (dst, src) in ext_rc_monty.iter_mut().zip(&ext_rc) {
+            for (d, s) in dst.iter_mut().zip(src) {
+                *d = s.to_monty();
+            }
+        }
+        let mut int_rc_monty = [0u32; ROUNDS_P];
+        for (d, s) in int_rc_monty.iter_mut().zip(&int_rc) {
+            *d = s.to_monty();
+        }
+        let mut int_diag_m1_monty = [0u32; WIDTH];
+        for (d, s) in int_diag_m1_monty.iter_mut().zip(&int_diag_m1) {
+            *d = s.to_monty();
+        }
+
         Poseidon2Constants {
             ext_rc,
             int_rc,
             int_diag_m1,
+            ext_rc_monty,
+            int_rc_monty,
+            int_diag_m1_monty,
         }
     })
 }
@@ -151,6 +175,44 @@ fn permute<F: Copy + Add<Output = F> + Mul<Output = F>>(
         }
         for (word, &rc) in state.iter_mut().zip(round) {
             *word = sbox(*word + broadcast(rc));
+        }
+        external_linear_layer(state);
+    }
+}
+
+/// Packed SIMD permutation using precomputed Montgomery constants and
+/// multiplication-free handling of small power-of-two internal diagonals.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn permute_packed<V: crate::packed::PackedBabyBear>(state: &mut [V; WIDTH], witness: V) {
+    let c = constants();
+    let half_f = ROUNDS_F / 2;
+    external_linear_layer(state);
+    for (r, round) in c.ext_rc_monty.iter().enumerate() {
+        if r == half_f {
+            for &rc in &c.int_rc_monty {
+                state[0] = sbox(state[0] + witness.broadcast_monty(rc));
+                let mut sum = state[0];
+                for &x in &state[1..] {
+                    sum = sum + x;
+                }
+                // diag_m1[0] = P - 2 = -2; diag_m1[1..4] = 2, 4, 8
+                let d0 = state[0] + state[0];
+                state[0] = sum - d0;
+                let d1 = state[1] + state[1];
+                state[1] = sum + d1;
+                let d2 = state[2] + state[2];
+                state[2] = sum + (d2 + d2);
+                let d3 = state[3] + state[3];
+                let d3 = d3 + d3;
+                state[3] = sum + (d3 + d3);
+                for (word, &diag) in state[4..].iter_mut().zip(&c.int_diag_m1_monty[4..]) {
+                    *word = sum + *word * witness.broadcast_monty(diag);
+                }
+            }
+        }
+        for (word, &rc) in state.iter_mut().zip(round) {
+            *word = sbox(*word + witness.broadcast_monty(rc));
         }
         external_linear_layer(state);
     }

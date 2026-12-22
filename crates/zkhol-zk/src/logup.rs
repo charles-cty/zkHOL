@@ -1,7 +1,7 @@
 use rayon::prelude::*;
 use zkhol_backend::ComputeBackend;
 use zkhol_field::{BabyBear as F, Ext4};
-use zkhol_ir::{AstDigestLookup, ChipKind, eval_chip_logup_slots};
+use zkhol_ir::{AstDigestLookup, ChipKind, eval_chip_logup_slots_into};
 
 pub(crate) const BLOCK: usize = 256;
 
@@ -53,6 +53,7 @@ impl ChipAuxTrace {
             let mut ext = vec![Ext4::ZERO; main.len()];
             let mut denominators = Vec::new();
             let mut entries = Vec::new();
+            let mut slots = Vec::with_capacity(chip.num_logup_slots());
             for i in 0..len {
                 for (c, col) in main.iter().enumerate() {
                     row[c] = col[block * BLOCK + i];
@@ -64,10 +65,8 @@ impl ChipAuxTrace {
                         dst[4 * j + k][i] = digest.0[k];
                     }
                 }
-                for (j, slot) in eval_chip_logup_slots(chip, &ext, &digs, alpha, beta)
-                    .into_iter()
-                    .enumerate()
-                {
+                eval_chip_logup_slots_into(chip, &ext, &digs, alpha, beta, &mut slots);
+                for (j, slot) in slots.iter().enumerate() {
                     if !slot.gate.is_zero() && !slot.mult.is_zero() {
                         denominators.push(slot.denom);
                         entries.push((i, 4 * (d + j), slot.mult));

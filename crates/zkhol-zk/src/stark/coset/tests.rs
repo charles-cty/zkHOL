@@ -32,11 +32,14 @@ fn all_chips_match_scalar_ood_and_deep_formulas() {
         let main = matrix(chip.num_cols(), 0);
         let aux = matrix(chip.num_aux_cols(), 3000);
         let quotient = matrix(12, 6000);
+        let main_slices: Vec<&[F]> = main.iter().map(Vec::as_slice).collect();
+        let aux_slices: Vec<&[F]> = aux.iter().map(Vec::as_slice).collect();
+        let quot_slices: Vec<&[F]> = quotient.iter().map(Vec::as_slice).collect();
         let coset = Coset {
             domain_size: n,
             chip,
-            main: &main,
-            aux: &aux,
+            main: &main_slices,
+            aux: &aux_slices,
             blowup,
             g_last,
             points: (0..size)
@@ -45,7 +48,7 @@ fn all_chips_match_scalar_ood_and_deep_formulas() {
         };
         let common = main.len() + aux.len();
         let d = Deep {
-            quotient: &quotient,
+            quotient: &quot_slices,
             z: ext(7),
             gz: ext(7).mul_base(g_last.inv()),
             eta: ext(8),
@@ -89,25 +92,49 @@ fn all_chips_match_scalar_ood_and_deep_formulas() {
             }
             deep.push(a / (x - d.z) + b / (x - d.gz));
         }
-        assert_eq!(coset.quotient_for::<F>(&challenges), reference, "{chip:?}");
-        assert_eq!(coset.deep_for::<F>(&d), deep, "{chip:?}");
+        assert_eq!(
+            coset.quotient_for::<F>(&challenges, quotient_block_generic::<F>),
+            reference,
+            "{chip:?}"
+        );
+        assert_eq!(
+            coset.deep_for::<F>(&d, deep_tile_generic::<F>),
+            deep,
+            "{chip:?}"
+        );
         #[cfg(target_arch = "x86_64")]
         if simd::has_avx2() {
             assert_eq!(
-                coset.quotient_for::<Packed8>(&challenges),
+                coset.quotient_for::<Packed8>(&challenges, |ctx, sc, b, dst| unsafe {
+                    quotient_block_avx2(ctx, sc, b, dst)
+                }),
                 reference,
                 "{chip:?}"
             );
-            assert_eq!(coset.deep_for::<Packed8>(&d), deep, "{chip:?}");
+            assert_eq!(
+                coset.deep_for::<Packed8>(&d, |ctx, den, start, dst| unsafe {
+                    deep_tile_avx2(ctx, den, start, dst)
+                }),
+                deep,
+                "{chip:?}"
+            );
         }
         #[cfg(target_arch = "x86_64")]
         if simd::has_avx512() {
             assert_eq!(
-                coset.quotient_for::<Packed16>(&challenges),
+                coset.quotient_for::<Packed16>(&challenges, |ctx, sc, b, dst| unsafe {
+                    quotient_block_avx512(ctx, sc, b, dst)
+                }),
                 reference,
                 "{chip:?}"
             );
-            assert_eq!(coset.deep_for::<Packed16>(&d), deep, "{chip:?}");
+            assert_eq!(
+                coset.deep_for::<Packed16>(&d, |ctx, den, start, dst| unsafe {
+                    deep_tile_avx512(ctx, den, start, dst)
+                }),
+                deep,
+                "{chip:?}"
+            );
         }
     }
 }

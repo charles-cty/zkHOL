@@ -1,10 +1,10 @@
-use std::{borrow::Cow, sync::Arc};
-use zkhol_store::{DiskHandle, SsdError, SsdStreamStore};
+use std::sync::Arc;
+use zkhol_store::{SpilledMatrix, SsdError, SsdStreamStore};
 
 use crate::merkle::MerkleTree;
 use rayon::prelude::*;
-use zkhol_backend::ComputeBackend;
-use zkhol_field::{BabyBear as F, GENERATOR, NttPlan};
+use zkhol_backend::{ComputeBackend, ComputeTier};
+use zkhol_field::{BabyBear as F, Digest, GENERATOR, NttPlan, poseidon2::RowHashState};
 
 pub(crate) struct Plans {
     pub n: NttPlan,
@@ -38,13 +38,76 @@ impl Plans {
         }
     }
 
+    /// Compute only the Merkle root of the main LDE matrix using bounded in-memory
+    /// column streaming (`RowHashState`) with zero SSD I/O and no retained coefficients
+    /// or full Merkle tree.
+    pub fn commit_root_only(&self, cols: &[&[F]], max_batch_cols: usize) -> Digest {
+        let lde_n = self.lde.n;
+        let batch_cols = max_batch_cols.clamp(1, 8);
+        let mut hasher = RowHashState::new(lde_n, cols.len());
+        let transform_one = |src: &&[F], parallel_inner: bool| {
+            let coeffs = self.n.inverse_column_from_slice(src);
+            let mut out = vec![F::ZERO; lde_n];
+            zkhol_field::simd::mul_slice(&mut out[..self.n.n], &coeffs, &self.powers);
+            if parallel_inner {
+                self.lde.forward(&mut out);
+            } else {
+                self.lde.forward_column(&mut out);
+            }
+            out
+        };
+        for chunk in cols.chunks(batch_cols) {
+            if chunk.len() > 1 && self.n.n >= 64 {
+                let batch: Vec<Vec<F>> = chunk
+                    .par_iter()
+                    .map(|c| transform_one(c, false))
+                    .collect();
+                hasher.absorb_columns(&batch);
+            } else {
+                for c in chunk {
+                    let col = transform_one(c, true);
+                    hasher.absorb_column(&col);
+                }
+            }
+        }
+        hasher.finish_root()
+    }
+
     pub fn encode(
         &self,
         coeffs: Vec<Vec<F>>,
         backend: &dyn ComputeBackend,
         ssd: Option<&Arc<SsdStreamStore>>,
+        stream_batch_cols: usize,
     ) -> Result<Commitment, SsdError> {
-        self.prepare(coeffs, false, backend, ssd)
+        self.prepare(coeffs, false, backend, ssd, stream_batch_cols)
+    }
+
+    /// Commit directly from borrowed evaluation slices, fusing the initial copy
+    /// and bit-reversal permutation on CPU.
+    pub fn commit_slices(
+        &self,
+        eval_slices: &[&[F]],
+        backend: &dyn ComputeBackend,
+        ssd: Option<&Arc<SsdStreamStore>>,
+        stream_batch_cols: usize,
+    ) -> Result<Commitment, SsdError> {
+        if ssd.is_none() && backend.tier() == ComputeTier::Tier0GpuCuda {
+            let owned = eval_slices.iter().map(|c| c.to_vec()).collect();
+            return self.prepare(owned, true, backend, ssd, stream_batch_cols);
+        }
+        let coeffs: Vec<Vec<F>> = if self.n.n >= 256 {
+            eval_slices
+                .par_iter()
+                .map(|c| self.n.inverse_column_from_slice(c))
+                .collect()
+        } else {
+            eval_slices
+                .iter()
+                .map(|c| self.n.inverse_column_from_slice(c))
+                .collect()
+        };
+        self.prepare(coeffs, false, backend, ssd, stream_batch_cols)
     }
 
     fn prepare(
@@ -53,6 +116,7 @@ impl Plans {
         interpolate: bool,
         backend: &dyn ComputeBackend,
         ssd: Option<&Arc<SsdStreamStore>>,
+        stream_batch_cols: usize,
     ) -> Result<Commitment, SsdError> {
         let n = self.lde.n;
         if ssd.is_none()
@@ -81,25 +145,43 @@ impl Plans {
             }
         }
         let (lde, nodes) = if let Some(store) = ssd {
-            // One full column is sufficient for a transform. Hash across
-            // columns in bounded row tiles after all transforms complete.
-            let mut file = Spilled {
-                store: store.clone(),
-                handles: Vec::with_capacity(coeffs.len()),
-            };
-            let mut col = vec![F::ZERO; n];
-            for c in &coeffs {
-                col[self.n.n..].fill(F::ZERO);
+            // Transform bounded column batches in parallel, spill to a single
+            // backing file, and update Poseidon2 row states on the fly so no
+            // post-write SSD read pass is needed for leaf hashing.
+            let mut writer = store.create_matrix("lde", coeffs.len(), n)?;
+            let mut hasher = RowHashState::new(n, coeffs.len());
+            let batch_cols = stream_batch_cols.clamp(1, 8);
+            let extend_col = |c: &Vec<F>, parallel_inner: bool| {
+                let mut col = vec![F::ZERO; n];
                 zkhol_field::simd::mul_slice(&mut col[..self.n.n], c, &self.powers);
-                self.lde.forward(&mut col);
-                file.handles.push(store.write_column("lde", &col)?);
+                if parallel_inner {
+                    self.lde.forward(&mut col);
+                } else {
+                    self.lde.forward_column(&mut col);
+                }
+                col
+            };
+            for chunk in coeffs.chunks(batch_cols) {
+                if chunk.len() > 1 && self.n.n >= 64 {
+                    let cols: Vec<Vec<F>> = chunk
+                        .par_iter()
+                        .map(|c| extend_col(c, false))
+                        .collect();
+                    for col in &cols {
+                        writer.push_column(col)?;
+                    }
+                    hasher.absorb_columns(&cols);
+                } else {
+                    for c in chunk {
+                        let col = extend_col(c, true);
+                        writer.push_column(&col)?;
+                        hasher.absorb_column(&col);
+                    }
+                }
             }
-            let matrix = Matrix::File(file);
-            let mut leaves = Vec::with_capacity(n);
-            for i in (0..n).step_by(TILE) {
-                let tile = matrix.window(i, (n - i).min(TILE), 0)?;
-                leaves.extend(backend.hash_matrix_rows(&tile));
-            }
+            let matrix = Matrix::File(writer.finish()?);
+            let mut leaves = vec![zkhol_field::ZERO_DIGEST; n];
+            hasher.finish_into(&mut leaves);
             (matrix, backend.build_merkle_tree(&leaves))
         } else {
             let data = self.extend(&coeffs);
@@ -121,8 +203,9 @@ impl Plans {
         coeffs: Vec<Vec<F>>,
         backend: &dyn ComputeBackend,
         ssd: Option<&Arc<SsdStreamStore>>,
+        stream_batch_cols: usize,
     ) -> Result<Commitment, SsdError> {
-        self.prepare(coeffs, true, backend, ssd)
+        self.prepare(coeffs, true, backend, ssd, stream_batch_cols)
     }
 }
 
@@ -136,19 +219,19 @@ pub(crate) const TILE: usize = 4096;
 
 pub(crate) enum Matrix {
     Memory(Vec<Vec<F>>),
-    File(Spilled),
+    File(SpilledMatrix),
 }
 
-pub(crate) struct Spilled {
-    store: Arc<SsdStreamStore>,
-    handles: Vec<DiskHandle>,
+pub(crate) enum MatrixWindow<'a> {
+    Borrowed(Vec<&'a [F]>),
+    Owned(Vec<Vec<F>>),
 }
 
-impl Drop for Spilled {
-    fn drop(&mut self) {
-        for h in &self.handles {
-            // The temporary store also removes any files left on error.
-            let _ = self.store.delete_column(h);
+impl MatrixWindow<'_> {
+    pub fn as_slices(&self) -> Vec<&[F]> {
+        match self {
+            Self::Borrowed(s) => s.clone(),
+            Self::Owned(v) => v.iter().map(Vec::as_slice).collect(),
         }
     }
 }
@@ -160,46 +243,89 @@ impl Matrix {
             Self::File(_) => TILE.min(n),
         }
     }
-    /// An AIR tile needs the first blowup rows of the following tile.
+
+    /// An AIR tile needs the first `blowup` rows of the following tile.
     /// At the end of the domain these rows come from the first tile.
+    /// Supports zero-copy slicing on resident matrices when paired with a
+    /// streamed sibling matrix.
     pub fn window(
         &self,
         start: usize,
         len: usize,
         halo: usize,
-    ) -> Result<Cow<'_, [Vec<F>]>, SsdError> {
+    ) -> Result<MatrixWindow<'_>, SsdError> {
         match self {
             Self::Memory(cols) => {
-                debug_assert_eq!((start, len), (0, cols[0].len()));
-                Ok(Cow::Borrowed(cols))
+                let n = cols[0].len();
+                if start == 0 && len == n {
+                    return Ok(MatrixWindow::Borrowed(
+                        cols.iter().map(Vec::as_slice).collect(),
+                    ));
+                }
+                let end = start + len + halo;
+                if end <= n {
+                    return Ok(MatrixWindow::Borrowed(
+                        cols.iter().map(|c| &c[start..end]).collect(),
+                    ));
+                }
+                let total = len + halo;
+                let first = (n - start).min(total);
+                let out = cols
+                    .iter()
+                    .map(|c| {
+                        let mut buf = Vec::with_capacity(total);
+                        buf.extend_from_slice(&c[start..start + first]);
+                        buf.extend_from_slice(&c[..total - first]);
+                        buf
+                    })
+                    .collect();
+                Ok(MatrixWindow::Owned(out))
             }
             Self::File(file) => {
-                let mut out = Vec::with_capacity(file.handles.len());
-                for h in &file.handles {
-                    let mut col = vec![F::ZERO; len + halo];
-                    let first = (h.num_elems - start).min(col.len());
-                    file.store.read_into(h, start, &mut col[..first])?;
-                    if first < col.len() {
-                        file.store.read_into(h, 0, &mut col[first..])?;
-                    }
-                    out.push(col);
-                }
-                Ok(Cow::Owned(out))
+                let out: Vec<Vec<F>> = if file.num_cols() >= 8 {
+                    (0..file.num_cols())
+                        .into_par_iter()
+                        .map(|c| file.read_col_window(c, start, len, halo))
+                        .collect::<Result<_, _>>()?
+                } else {
+                    file.read_window(start, len, halo)?
+                };
+                Ok(MatrixWindow::Owned(out))
             }
         }
     }
-    pub fn row(&self, i: usize) -> Result<Vec<F>, SsdError> {
+
+    /// Batch-read multiple rows (used for FRI query openings). For spilled
+    /// matrices each touched 16 KiB block is read and CRC-verified at most once.
+    pub fn rows(&self, indices: &[usize]) -> Result<Vec<Vec<F>>, SsdError> {
         match self {
-            Self::Memory(cols) => Ok(cols.iter().map(|col| col[i]).collect()),
-            Self::File(file) => file
-                .handles
+            Self::Memory(cols) => Ok(indices
                 .iter()
-                .map(|h| {
-                    let mut one = [F::ZERO];
-                    file.store.read_into(h, i, &mut one)?;
-                    Ok(one[0])
-                })
-                .collect(),
+                .map(|&idx| cols.iter().map(|col| col[idx]).collect())
+                .collect()),
+            Self::File(file) => {
+                if indices.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let by_block = file.plan_row_batch(indices)?;
+                let per_col: Vec<Vec<F>> = if file.num_cols() >= 8 {
+                    (0..file.num_cols())
+                        .into_par_iter()
+                        .map(|c| file.read_col_batched(c, &by_block, indices.len()))
+                        .collect::<Result<_, _>>()?
+                } else {
+                    (0..file.num_cols())
+                        .map(|c| file.read_col_batched(c, &by_block, indices.len()))
+                        .collect::<Result<_, _>>()?
+                };
+                let mut rows = vec![vec![F::ZERO; file.num_cols()]; indices.len()];
+                for (c, col_vals) in per_col.into_iter().enumerate() {
+                    for (q, val) in col_vals.into_iter().enumerate() {
+                        rows[q][c] = val;
+                    }
+                }
+                Ok(rows)
+            }
         }
     }
 }

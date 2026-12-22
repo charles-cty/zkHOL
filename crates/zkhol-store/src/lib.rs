@@ -16,7 +16,7 @@ pub use dag::{DagStats, HashConsDag, NodeId};
 #[cfg(feature = "storage")]
 pub use soa::{AlignedColumn, ColumnResidency, SoaTable};
 #[cfg(feature = "storage")]
-pub use ssd::{DiskHandle, SsdError, SsdStreamStore};
+pub use ssd::{DiskHandle, MatrixWriter, SpilledMatrix, SsdError, SsdStreamStore};
 
 #[cfg(all(test, feature = "storage"))]
 mod tests {

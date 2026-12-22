@@ -43,6 +43,9 @@ pub trait PackedBabyBear:
     fn splat(x: BabyBear) -> Self;
     /// Reuse an already checked ISA witness for constants in hot loops.
     fn broadcast(self, x: BabyBear) -> Self;
+    /// Broadcast a precomputed Montgomery-form constant (`x * R mod P`),
+    /// avoiding runtime `to_monty()` conversions inside hot loops.
+    fn broadcast_monty(self, monty: u32) -> Self;
     fn load(xs: &[BabyBear]) -> Self;
     fn store(self, xs: &mut [BabyBear]);
     fn ext_add(a: [Self; 4], b: [Self; 4]) -> [Self; 4];
@@ -58,6 +61,9 @@ impl PackedBabyBear for BabyBear {
     }
     fn broadcast(self, x: BabyBear) -> Self {
         x
+    }
+    fn broadcast_monty(self, monty: u32) -> Self {
+        BabyBear::from_monty(monty)
     }
     fn load(xs: &[BabyBear]) -> Self {
         xs[0]
@@ -204,6 +210,10 @@ mod x86 {
                     unsafe { Self($set(x.to_monty() as i32)) }
                 }
                 #[inline(always)]
+                fn broadcast_monty(self, monty: u32) -> Self {
+                    unsafe { Self($set(monty as i32)) }
+                }
+                #[inline(always)]
                 fn load(xs: &[BabyBear]) -> Self {
                     assert!($check() && xs.len() >= $n);
                     unsafe { Self($mul($load(xs.as_ptr().cast()), $set(MONTY_R2 as i32))) }
@@ -213,30 +223,34 @@ mod x86 {
                     assert!(xs.len() >= $n);
                     unsafe { $store(xs.as_mut_ptr().cast(), $mul(self.0, $set(1))) }
                 }
-                #[inline]
+                #[inline(always)]
                 fn ext_add(a: [Self; 4], b: [Self; 4]) -> [Self; 4] {
                     #[target_feature(enable=$isa)]
+                    #[inline]
                     unsafe fn run(a: [$name; 4], b: [$name; 4]) -> [$name; 4] {
                         [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]]
                     }
                     unsafe { run(a, b) }
                 }
-                #[inline]
+                #[inline(always)]
                 fn ext_sub(a: [Self; 4], b: [Self; 4]) -> [Self; 4] {
                     #[target_feature(enable=$isa)]
+                    #[inline]
                     unsafe fn run(a: [$name; 4], b: [$name; 4]) -> [$name; 4] {
                         [a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3]]
                     }
                     unsafe { run(a, b) }
                 }
-                #[inline]
+                #[inline(always)]
                 fn ext_mul(a: [Self; 4], b: [Self; 4]) -> [Self; 4] {
                     #[target_feature(enable=$isa)]
+                    #[inline]
                     unsafe fn run(
                         [a, b, c, d]: [$name; 4],
                         [e, f, g, h]: [$name; 4],
                     ) -> [$name; 4] {
-                        let w = $name($set(W.to_monty() as i32));
+                        const W_MONTY: i32 = W.to_monty() as i32;
+                        let w = $name($set(W_MONTY));
                         [
                             a * e + w * (b * h + c * g + d * f),
                             a * f + b * e + w * (c * h + d * g),

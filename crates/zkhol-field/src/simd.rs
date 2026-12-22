@@ -28,6 +28,24 @@ pub fn has_avx2() -> bool {
     }
 }
 
+/// In-place elementwise addition: dst[i] += rhs[i] (mod P).
+pub fn add_assign_slice(dst: &mut [BabyBear], rhs: &[BabyBear]) {
+    assert_eq!(dst.len(), rhs.len());
+    #[cfg(target_arch = "x86_64")]
+    if has_avx512() && dst.len() >= 16 {
+        unsafe { wide::add_assign(dst, rhs) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2() && dst.len() >= 8 {
+        unsafe { add_assign_slice_avx2(dst, rhs) };
+        return;
+    }
+    for (d, &r) in dst.iter_mut().zip(rhs) {
+        *d += r;
+    }
+}
+
 /// Elementwise addition: dst[i] = a[i] + b[i] (mod P).
 pub fn add_slice(dst: &mut [BabyBear], a: &[BabyBear], b: &[BabyBear]) {
     assert_eq!(dst.len(), a.len());
@@ -182,6 +200,28 @@ pub(crate) unsafe fn monty_mul_avx2(
 
     let reduced = _mm256_sub_epi32(merged, v_p);
     _mm256_min_epu32(merged, reduced)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn add_assign_slice_avx2(dst: &mut [BabyBear], rhs: &[BabyBear]) {
+    let v_p = _mm256_set1_epi32(P as i32);
+    let n = dst.len();
+    let chunks = n / 8;
+    let dst_ptr = dst.as_mut_ptr() as *mut __m256i;
+    let rhs_ptr = rhs.as_ptr() as *const __m256i;
+
+    unsafe {
+        for i in 0..chunks {
+            let va = _mm256_loadu_si256(dst_ptr.add(i));
+            let vb = _mm256_loadu_si256(rhs_ptr.add(i));
+            let vr = add_avx2(va, vb, v_p);
+            _mm256_storeu_si256(dst_ptr.add(i), vr);
+        }
+    }
+    for i in (chunks * 8)..n {
+        dst[i] += rhs[i];
+    }
 }
 
 #[cfg(target_arch = "x86_64")]

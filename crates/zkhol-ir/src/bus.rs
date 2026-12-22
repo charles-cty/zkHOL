@@ -78,7 +78,7 @@ impl BusId {
 ///   3. Verifier's `PublicStatement::public_logup_sum()`
 ///
 ///   rlc(bus, [v0, v1, ...]) = alpha + beta*bus + beta^2*v0 + beta^3*v1 + ...
-#[inline]
+#[inline(always)]
 pub fn rlc_tuple<E: AirField>(bus: BusId, vals: &[E], alpha: E, beta: E) -> E {
     let mut acc = alpha + beta * E::from_base(bus.as_fe());
     let mut bp = beta * beta;

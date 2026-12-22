@@ -235,6 +235,37 @@ fn build_tree(n: usize, fill: impl FnOnce(&mut [Digest])) -> Vec<Digest> {
     fill(&mut nodes[n..]);
 
     let mut layer_size = n >> 1;
+    // Subtree-first reduction keeps 128-leaf subtrees hot in L1d cache and
+    // fuses 7 tree levels into a single Rayon parallel pass.
+    if n >= 1024 {
+        let (top, l0) = nodes.split_at_mut(n);
+        let (top, l1) = top.split_at_mut(n >> 1);
+        let (top, l2) = top.split_at_mut(n >> 2);
+        let (top, l3) = top.split_at_mut(n >> 3);
+        let (top, l4) = top.split_at_mut(n >> 4);
+        let (top, l5) = top.split_at_mut(n >> 5);
+        let (top, l6) = top.split_at_mut(n >> 6);
+        let (_, l7) = top.split_at_mut(n >> 7);
+        l0.par_chunks_exact(128)
+            .zip(l1.par_chunks_exact_mut(64))
+            .zip(l2.par_chunks_exact_mut(32))
+            .zip(l3.par_chunks_exact_mut(16))
+            .zip(l4.par_chunks_exact_mut(8))
+            .zip(l5.par_chunks_exact_mut(4))
+            .zip(l6.par_chunks_exact_mut(2))
+            .zip(l7.par_chunks_exact_mut(1))
+            .for_each(|(((((((c0, c1), c2), c3), c4), c5), c6), c7)| {
+                poseidon2::compress_pairs(c0, c1);
+                poseidon2::compress_pairs(c1, c2);
+                poseidon2::compress_pairs(c2, c3);
+                poseidon2::compress_pairs(c3, c4);
+                poseidon2::compress_pairs(c4, c5);
+                poseidon2::compress_pairs(c5, c6);
+                poseidon2::compress_pairs(c6, c7);
+            });
+        layer_size = n >> 8;
+    }
+
     while layer_size > 0 {
         let child_start = layer_size << 1;
         let (prefix, children) = nodes.split_at_mut(child_start);
