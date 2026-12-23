@@ -28,8 +28,11 @@ def kernel_group(name):
     return stem
 
 
-def summarize(path):
+def summarize(path, *, include_kernels=False):
     kernels = Counter()
+    kernel_times = Counter()
+    kernel_counts = Counter()
+    registers = {}
     copies = Counter()
     sizes = Counter()
     launches = 0
@@ -55,6 +58,12 @@ def summarize(path):
             if row["Grid X"]:
                 launches += 1
                 kernels[kernel_group(name)] += duration
+                if include_kernels:
+                    kernel_times[name] += duration
+                    kernel_counts[name] += 1
+                    count = row.get("Registers Per Thread", "")
+                    if count and count.isdecimal():
+                        registers[name] = max(registers.get(name, 0), int(count))
             elif name.startswith("[CUDA") and row["Size"]:
                 copies[name] += duration
                 sizes[name] += float(row["Size"]) * size_scale
@@ -70,15 +79,24 @@ def summarize(path):
     def rounded(values):
         return {k: round(v, 3) for k, v in sorted(values.items())}
 
-    return dict(device=devices.pop(), launches=launches,
-                kernel_total_ms=round(sum(kernels.values()), 3), kernel_ms=rounded(kernels),
-                copy_ms=rounded(copies), copy_mib=rounded(sizes),
-                span_ms=round(end - first, 3), gpu_gap_ms=round(gap, 3),
-                stream_sync_ms=round(sync, 3) if sync else None)
+    result = dict(device=devices.pop(), launches=launches,
+                  kernel_total_ms=round(sum(kernels.values()), 3), kernel_ms=rounded(kernels),
+                  copy_ms=rounded(copies), copy_mib=rounded(sizes),
+                  span_ms=round(end - first, 3), gpu_gap_ms=round(gap, 3),
+                  stream_sync_ms=round(sync, 3) if sync else None)
+    if include_kernels:
+        result["kernels"] = {
+            name: dict(ms=round(duration, 3), launches=kernel_counts[name],
+                       max_registers_per_thread=registers.get(name))
+            for name, duration in kernel_times.most_common()
+        }
+    return result
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--kernels", action="store_true",
+                        help="List kernel variants by total time with launch and register counts")
     parser.add_argument("traces", nargs="+", type=Path)
     args = parser.parse_args()
-    print(json.dumps({str(p): summarize(p) for p in args.traces}, indent=2))
+    print(json.dumps({str(p): summarize(p, include_kernels=args.kernels) for p in args.traces}, indent=2))
