@@ -19,6 +19,20 @@ use zkhol_hol::{
 };
 use zkhol_store::{MemoryBudget, SoaTable, SsdError, SsdStreamStore};
 
+/// Split the last partial proof table at most once. A separate STARK
+/// costs openings and verification, so require at least 8192 saved rows.
+/// The scheduler uses this same count to budget the additional proof.
+pub fn proof_segment_count(steps: usize, cap: usize) -> usize {
+    let cap = cap.max(1);
+    let count = steps.div_ceil(cap).max(1);
+    let tail = steps % cap;
+    if tail <= 16384 || !cap.is_power_of_two() {
+        return count;
+    }
+    let domain = tail.next_power_of_two();
+    count + usize::from(tail <= domain / 2 + domain / 4)
+}
+
 /// Self-contained Relational SSA IR segment bounded in proof-rule row count.
 #[derive(Debug)]
 pub struct IrSegment {
@@ -164,8 +178,14 @@ impl RelationalIrProgram {
         let statement = PublicStatement::from_kernel(kernel, compute_traces, exported);
         let normalized = statement.semantics.binary_kernel(kernel);
         let kernel = normalized.as_ref().unwrap_or(kernel);
-        let mut extra =
-            crate::semantics::Lowering::new(kernel, &statement, compute_traces, budget.clone())?;
+        let sharing = kernel.terms.inst_sharing();
+        let mut extra = crate::semantics::Lowering::new(
+            kernel,
+            &sharing,
+            &statement,
+            compute_traces,
+            budget.clone(),
+        )?;
 
         // ---------------------------------------------------------------------
         // Pass 1: Collect ALL cross-table consumers so every provider table gets
@@ -457,7 +477,8 @@ impl RelationalIrProgram {
                 *count += consumers.closes.remove(&key).unwrap_or(0);
             }
         }
-        kernel.terms.propagate_subst_reads(&mut extra.subst_reads);
+        sharing.propagate_subst_reads(&mut extra.subst_reads);
+        drop(sharing);
         let mut subst_rows = 0;
         for (w, &count) in witnesses.iter().zip(&extra.subst_reads) {
             if count == 0 {
@@ -474,11 +495,7 @@ impl RelationalIrProgram {
         // ---------------------------------------------------------------------
         let total_steps = kernel.steps().len();
         let seg_cap = max_segment_rows.max(1);
-        let num_segments = if total_steps == 0 {
-            1
-        } else {
-            total_steps.div_ceil(seg_cap)
-        };
+        let num_segments = proof_segment_count(total_steps, seg_cap);
 
         let _metadata = budget.try_reserve(
             (num_segments as u64).saturating_mul(8192),
@@ -488,9 +505,17 @@ impl RelationalIrProgram {
         let mut reads = crate::semantics::Reads::new();
         let mut spilling = false;
 
+        let mut cursor = 0;
         for seg_idx in 0..num_segments {
-            let step_start = seg_idx * seg_cap;
-            let step_end = step_start.saturating_add(seg_cap).min(total_steps);
+            let step_start = cursor;
+            let remaining = total_steps - cursor;
+            let length = if remaining < seg_cap && seg_idx + 1 < num_segments {
+                remaining.next_power_of_two() / 2
+            } else {
+                remaining.min(seg_cap)
+            };
+            cursor += length;
+            let step_end = cursor;
             let include_base = seg_idx == 0;
 
             let mut tables: Vec<(ChipKind, SoaTable)> = Vec::new();
@@ -723,7 +748,8 @@ impl RelationalIrProgram {
                     }
                     let mut row = consumers.subst_row(kernel, w, count);
                     if matches!(w.kind, SubstKind::TermSubst | SubstKind::TypeInst) {
-                        row[subst_cols::SUBST_ID] = BabyBear::new(extra.addr[w.subst_id as usize]);
+                        (row[subst_cols::SUBST_ID], row[subst_cols::AUX_PARAM]) =
+                            extra.binding(w.subst_id);
                     }
                     subst_tbl.try_push_row(&row)?;
                 }

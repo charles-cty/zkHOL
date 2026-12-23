@@ -207,3 +207,54 @@ fn shared_substitutions_charge_edges_once_and_all_root_reads() {
     assert!(!ir.verify_bus_conservation());
     assert!(prove_zkhol_program(&mut ir, FriConfig::default(), &runtime).is_err());
 }
+
+#[test]
+fn proof_maps_can_extend_only_outside_the_premise() {
+    let runtime = HeterogeneousRuntime::cpu_with_budget(64 << 20).unwrap();
+    for reverse in [false, true] {
+        let mut k = HolKernel::new();
+        // q in the image of p must remain q. Both hypotheses and conclusions
+        // read p. The two typed maps must stay distinct in the source DAG.
+        let a = "(inst a ((p bool (var q bool))) base)";
+        let b = "(inst b ((q bool (var r bool)) (p bool (var q bool))) base)";
+        let (first, second) = if reverse { (b, a) } else { (a, b) };
+        let script = format!(
+            "(assume base (var p bool)) {first} {second}
+             (refl eq (var p bool))
+             (inst c ((p bool (var q bool))) eq)
+             (export a) (export b) (export c)"
+        );
+        let result = execute_holp_script(&mut k, &script).unwrap();
+        assert_ne!(k.steps()[1].aux1, k.steps()[2].aux1);
+        assert_eq!(k.steps()[1].concl, k.steps()[2].concl);
+        let lower = || {
+            RelationalIrProgram::lower(
+                &k,
+                &[],
+                &result.exported_theorems,
+                2,
+                runtime.budget.clone(),
+            )
+        };
+        let mut ir = lower();
+        let table = ir.segments[0]
+            .tables
+            .iter_mut()
+            .find(|(c, _)| *c == ChipKind::SubstTable)
+            .unwrap();
+        let i = table
+            .1
+            .col_slice(subst_cols::SRC_TERM)
+            .unwrap()
+            .iter()
+            .position(|v| v.as_u32() == k.steps()[0].concl.raw())
+            .unwrap();
+        let row = table.1.get_row(i);
+        assert_eq!(row[subst_cols::BUS_MULT].as_u32(), 6);
+        assert_eq!(row[subst_cols::AUX_PARAM].as_u32(), 2);
+        table.1.col_slice_mut(subst_cols::AUX_PARAM).unwrap()[i] = BabyBear::ONE;
+        assert!(!ir.verify_bus_conservation());
+        assert!(prove_zkhol_program(&mut ir, FriConfig::default(), &runtime).is_err());
+        round_trip(&mut lower(), &runtime);
+    }
+}

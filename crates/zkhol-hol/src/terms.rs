@@ -129,6 +129,28 @@ enum Operation {
     Map(u32),
 }
 
+/// Disjoint pairs of term maps that can use one binding table in a proof.
+/// The kernel keeps the exact source maps and replayed judgements.
+pub struct InstSharing<'a> {
+    terms: &'a TermDag,
+    partner: Vec<u32>,
+}
+
+impl InstSharing<'_> {
+    pub fn binding_id(&self, id: u32) -> u32 {
+        let other = self.partner[id as usize];
+        if other != 0 && self.terms.inst_maps[id as usize - 1].entries.len() == 1 {
+            other
+        } else {
+            id
+        }
+    }
+
+    pub fn propagate_subst_reads(&self, reads: &mut [u32]) {
+        self.terms.propagate(reads, &self.partner);
+    }
+}
+
 /// Hash-consed locally-nameless Term DAG.
 #[derive(Clone, Debug)]
 pub struct TermDag {
@@ -899,13 +921,87 @@ impl TermDag {
         self.subst_index[&(Operation::Open(replacement), body, 0)] as usize
     }
 
+    /// Match a singleton {x -> t} to a pair {x -> t, y -> u}. Only the
+    /// typed variable x may occur free in ANY source of the singleton.
+    /// Substitution is simultaneous, so occurrences of y inside t are safe.
+    /// Both maps must already visit x. This also avoids extra Resolve rows.
+    pub fn inst_sharing(&self) -> InstSharing<'_> {
+        let mut partner = vec![0; self.inst_maps.len() + 1];
+        let mut singles = HashMap::new();
+        for map in &self.inst_maps {
+            if map.kind == SubstKind::TermSubst
+                && let [entry] = &*map.entries
+            {
+                singles.insert(*entry, map.id);
+            }
+        }
+        // The DAG traversal visits every free leaf, also below binders
+        // and in hypotheses. Bound variables have a separate term tag.
+        for w in &self.subst_witnesses {
+            if w.kind == SubstKind::TermSubst
+                && w.aux_param == 1
+                && matches!(self.get(w.src_term), TermKey::FVar { .. })
+            {
+                let entry = self.inst_maps[w.subst_id as usize - 1].entries[0];
+                if entry.0 != w.src_term {
+                    singles.remove(&entry);
+                }
+            }
+        }
+        for map in &self.inst_maps {
+            if map.kind != SubstKind::TermSubst || map.entries.len() != 2 {
+                continue;
+            }
+            for entry in &*map.entries {
+                let Some(&id) = singles.get(entry) else {
+                    continue;
+                };
+                if [id, map.id].iter().all(|&m| {
+                    self.subst_index
+                        .contains_key(&(Operation::Map(m), entry.0, 0))
+                }) {
+                    partner[id as usize] = map.id;
+                    partner[map.id as usize] = id;
+                    singles.remove(entry);
+                    break;
+                }
+            }
+        }
+        InstSharing {
+            terms: self,
+            partner,
+        }
+    }
+
     /// Nodes are in postorder. Count each edge from a live row once, even
     /// when many lookups consume that row. Ignore unused subgraphs.
     pub fn propagate_subst_reads(&self, reads: &mut [u32]) {
+        self.propagate(reads, &[]);
+    }
+
+    fn propagate(&self, reads: &mut [u32], partner: &[u32]) {
         assert_eq!(reads.len(), self.subst_witnesses.len());
         for (i, w) in self.subst_witnesses.iter().enumerate().rev() {
             if reads[i] == 0 {
                 continue;
+            }
+            // Redirect to the earlier provider before following its edges.
+            // Both original subtrees are in postorder. Redirecting only to
+            // smaller indices preserves that order even for interleaved maps.
+            if w.kind == SubstKind::TermSubst && !partner.is_empty() {
+                let other = partner[w.subst_id as usize];
+                if other != 0
+                    && let Some(&j) = self
+                        .subst_index
+                        .get(&(Operation::Map(other), w.src_term, 0))
+                    && (j as usize) < i
+                {
+                    let j = j as usize;
+                    assert_eq!(self.subst_witnesses[j].dst_term, w.dst_term);
+                    reads[j] += reads[i];
+                    reads[i] = 0;
+                    continue;
+                }
             }
             let op = match w.kind {
                 SubstKind::CloseFVar => Operation::Close(w.aux_param, w.close_ty),

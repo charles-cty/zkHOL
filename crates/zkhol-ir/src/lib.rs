@@ -73,4 +73,50 @@ mod tests {
             "All lookup buses, public ASTs, theory facts and CV wiring must balance to 0"
         );
     }
+
+    #[test]
+    fn proof_tail_saves_a_domain_only_when_large_enough() {
+        use lower::proof_segment_count as count;
+        assert_eq!(count(0, 1), 1);
+        assert_eq!(count(29932, 16384), 2);
+        assert_eq!(count(100000, 65536), 3);
+        assert_eq!(count(65536 + 16384, 65536), 2);
+        assert_eq!(count(65536 + 16385, 65536), 3);
+        assert_eq!(count(65536 + 24576, 65536), 3);
+        assert_eq!(count(65536 + 24577, 65536), 2);
+        assert_eq!(count(65536 + 32768, 65536), 2);
+        assert_eq!(count(2 * 65536, 65536), 2);
+        assert_eq!(count(40000 + 18000, 40000), 2);
+    }
+
+    #[test]
+    fn extra_binding_must_not_change_a_hypothesis() {
+        let mut k = HolKernel::new();
+        let res = execute_holp_script(
+            &mut k,
+            r#"
+            (assume p (var p bool))
+            (assume q (var q bool))
+            (deduct_antisym pq p q)
+            (eq_mp q_with_p pq p)
+            (inst single ((q bool (var s bool))) q_with_p)
+            (inst pair ((p bool (var r bool)) (q bool (var s bool))) q_with_p)
+            (export single) (export pair)
+        "#,
+        )
+        .unwrap();
+        let [a, b] = &k.steps()[4..] else { panic!() };
+        assert_eq!(a.concl, b.concl);
+        assert_ne!(a.hyps, b.hyps);
+        let plan = k.terms.inst_sharing();
+        assert_ne!(plan.binding_id(a.aux1), plan.binding_id(b.aux1));
+        let ir = RelationalIrProgram::lower(
+            &k,
+            &[],
+            &res.exported_theorems,
+            2,
+            MemoryBudget::default_cpu(),
+        );
+        assert!(ir.verify_bus_conservation());
+    }
 }

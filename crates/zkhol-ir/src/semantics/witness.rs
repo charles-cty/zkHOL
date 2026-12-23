@@ -9,7 +9,7 @@ use zkhol_store::{MemoryBudget, NodeId as Id, SoaTable};
 
 pub(crate) struct Lowering {
     pub tables: Vec<(K, SoaTable)>,
-    pub addr: Vec<u32>,
+    bindings: Vec<(F, F)>,
     pub subst_reads: Vec<u32>,
     rules: Vec<super::spine::Rule>,
     checks: HashMap<(Id, Id), u32>,
@@ -18,6 +18,7 @@ pub(crate) struct Lowering {
 impl Lowering {
     pub fn new(
         k: &HolKernel,
+        sharing: &zkhol_hol::terms::InstSharing<'_>,
         statement: &crate::PublicStatement,
         traces: &[ComputeTrace],
         budget: Arc<MemoryBudget>,
@@ -42,7 +43,7 @@ impl Lowering {
         let mut this = Self {
             rules: public.rules(),
             tables,
-            addr: vec![0; k.terms.inst_maps().len() + 1],
+            bindings: vec![(F::ZERO, F::ZERO); k.terms.inst_maps().len() + 1],
             checks,
             subst_reads: vec![0; k.terms.subst_witnesses().len()],
             seen: HashSet::new(),
@@ -56,6 +57,9 @@ impl Lowering {
             }
         }
         for map in k.terms.inst_maps() {
+            if sharing.binding_id(map.id) != map.id {
+                continue;
+            }
             let (sid, kind, entries) = (&map.id, &map.kind, &map.entries);
             let a = this.table(K::Binding).num_rows() as u32 + 1;
             for pos in 0..=entries.len() {
@@ -89,13 +93,17 @@ impl Lowering {
                 }
                 this.push(K::Binding, &r)?;
             }
-            this.addr[*sid as usize] = a;
+            this.bindings[*sid as usize] = (F::new(a), F::from(entries.len()));
+        }
+        // A matching pair may appear after its singleton in source order.
+        for map in k.terms.inst_maps() {
+            this.bindings[map.id as usize] = this.binding(sharing.binding_id(map.id));
         }
         for w in k.terms.subst_witnesses() {
             if !matches!(w.kind, S::TermSubst | S::TypeInst) {
                 continue;
             }
-            let addr = this.addr[w.subst_id as usize];
+            let addr = this.binding(w.subst_id).0.as_u32();
             if w.kind == S::TypeInst {
                 this.type_image(
                     k,
@@ -132,9 +140,8 @@ impl Lowering {
             }
             let mut row = [F::ZERO; i::WIDTH];
             row[0] = F::ONE;
-            row[i::ADDR] = F::new(this.addr[step.aux1 as usize]);
+            (row[i::ADDR], row[i::LEFT]) = this.binding(step.aux1);
             row[i::KIND] = F::new(root.kind as u32);
-            row[i::LEFT] = F::new(root.aux_param);
             row[i::EMPTY] = F::ONE;
             row[i::SRC] = F::ONE;
             row[i::DST] = F::ONE;
@@ -166,12 +173,9 @@ impl Lowering {
         }
         Ok(this)
     }
-    // The first binding row stores the full length of the shared map.
+    // All consumers use the address and length of the same proof map.
     pub fn binding(&self, id: u32) -> (F, F) {
-        let address = self.addr[id as usize];
-        let table = &self.tables[K::Binding as usize - K::Rom as usize].1;
-        let lengths = table.col_slice(m::LEFT).unwrap();
-        (F::new(address), lengths[address as usize - 1])
+        self.bindings[id as usize]
     }
 
     fn table(&mut self, k: K) -> &mut SoaTable {

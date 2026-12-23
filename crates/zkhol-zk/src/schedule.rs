@@ -98,7 +98,7 @@ pub fn segment_rows(
     let mut minimum = u64::MAX;
     loop {
         let cost = Cost::new(ChipKind::ProofRuleTable, rows.max(8), cfg)?;
-        let count = steps.max(1).div_ceil(rows) as u64;
+        let count = zkhol_ir::lower::proof_segment_count(steps, rows) as u64;
         let output = count.saturating_mul(cost.proof + 8192);
         // Allow for fixed chips, retained proofs, allocator fragmentation
         // and the IR still to be constructed.
