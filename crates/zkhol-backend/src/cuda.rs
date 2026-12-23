@@ -1,7 +1,9 @@
 //! The host keeps the proof state. A device job can fail without changing
 //! the input used by the CPU retry.
 mod ffi;
-use crate::engine::{AuxOpening, LogupBatch, ResidentAux, ResidentQuotient, generation};
+use crate::engine::{
+    AuxOpening, LogupBatch, MainSlot, ResidentAux, ResidentMain, ResidentQuotient, generation,
+};
 use crate::{
     AirBatch, ComputeBackend, ComputeTier, CpuSimdBackend, DeepBatch, EncodedMatrix, FriPrefix,
     FriTail, GpuEligibilityPolicy, GpuStats, HardwarePlan, evaluate_gpu_eligibility,
@@ -41,6 +43,7 @@ enum Job {
     OpenAux,
     Logup,
     Air,
+    AirInterpolate,
     Interpolate,
     Evaluate(u64),
     Deep,
@@ -173,7 +176,15 @@ enum Output {
     Columns,
     Tree,
     Root,
-    Resident { id: u64, offset: usize },
+    Resident {
+        id: u64,
+        offset: usize,
+    },
+    Main {
+        id: u64,
+        offset: usize,
+        pool_words: usize,
+    },
 }
 
 enum Input<'a> {
@@ -278,6 +289,10 @@ impl CudaBackend {
             }
             Job::Logup => dev.stats.logup += 1,
             Job::Air => dev.stats.air += 1,
+            Job::AirInterpolate => {
+                dev.stats.air += 1;
+                dev.stats.interpolations += 1;
+            }
             Job::Interpolate => dev.stats.interpolations += 1,
             Job::Evaluate(count) => dev.stats.evaluations += count,
             Job::Deep => {
@@ -456,7 +471,10 @@ impl CudaBackend {
             return None;
         }
         let src: Vec<*const u32> = input.iter().map(|c| c.as_ptr().cast()).collect();
-        let mut columns = if matches!(output, Output::Root | Output::Resident { .. }) {
+        let mut columns = if matches!(
+            output,
+            Output::Root | Output::Resident { .. } | Output::Main { .. }
+        ) {
             Vec::new()
         } else {
             vec![vec![F::ZERO; rows]; width]
@@ -465,7 +483,7 @@ impl CudaBackend {
         let fwd = twiddles(rows, &forward.fwd_twiddles);
         let mut nodes = match output {
             Output::Tree => vec![ZERO_DIGEST; 2 * rows],
-            Output::Root | Output::Resident { .. } => vec![ZERO_DIGEST],
+            Output::Root | Output::Resident { .. } | Output::Main { .. } => vec![ZERO_DIGEST],
             Output::Columns => Vec::new(),
         };
         let mut batch = Batch {
@@ -487,6 +505,16 @@ impl CudaBackend {
             },
             ..Default::default()
         };
+        if let Output::Main {
+            id,
+            offset,
+            pool_words,
+        } = output
+        {
+            batch.main_id = id;
+            batch.offset = offset;
+            batch.pool_words = pool_words;
+        }
         if let Output::Resident { id, offset } = output {
             batch.aux_id = id;
             batch.offset = offset;
@@ -524,7 +552,7 @@ impl CudaBackend {
         40 * rows + 256 * (1 + 8 * depth * (depth + 2))
     }
 
-    fn aux_offset(&self, chip: ChipKind, n: usize, rows: usize) -> Option<usize> {
+    fn aux_offset(&self, chip: ChipKind, n: usize, rows: usize, cached: bool) -> Option<usize> {
         if rows > 1 << 27 {
             return None;
         }
@@ -537,17 +565,44 @@ impl CudaBackend {
         let fri = Self::fri_words(rows);
         // Keep the quotient across FRI only if the pool fits both trees.
         // Otherwise the conventional quotient path can reuse FRI scratch.
-        let full = main * rows + 28 * rows + fri.max(reduction);
+        let upload = if cached { 0 } else { main * rows };
+        let full = upload + 28 * rows + fri.max(reduction);
         let tail = width * n + (width + 16) * rows;
         if self.fits(rows, (full + tail).div_ceil(rows)) {
             return Some(full);
         }
-        let offset = (main * rows + (28 * rows).max(reduction)).max(fri);
+        let offset = (upload + (28 * rows).max(reduction)).max(fri);
         let words = offset + tail;
         if !self.fits(rows, words.div_ceil(rows)) {
             return None;
         }
         Some(offset)
+    }
+
+    fn evaluate_resident(
+        &self,
+        id: u64,
+        rows: usize,
+        width: usize,
+        points: [Ext4; 2],
+    ) -> Option<(Vec<Ext4>, Vec<Ext4>)> {
+        let mut out = vec![Ext4::ZERO; 2 * width];
+        // SAFETY: The device checks the generation and dimensions. Both
+        // points and the point-major output live until the stream drains.
+        self.submit(rows, Job::Evaluate(2), |ctx| unsafe {
+            zkhol_cuda_aux_evaluate(
+                ctx,
+                id,
+                width,
+                rows / 4,
+                points.as_ptr().cast(),
+                out.as_mut_ptr().cast(),
+            )
+        })
+        .then(|| {
+            let second = out.split_off(width);
+            (out, second)
+        })
     }
 
     fn open_matrix(
@@ -590,13 +645,26 @@ impl CudaBackend {
         })
     }
 
-    fn air(&self, resident: Option<&ResidentAux>, b: &AirBatch<'_>) -> Option<Vec<Ext4>> {
+    fn air(
+        &self,
+        resident: Option<&ResidentAux>,
+        b: &AirBatch<'_>,
+        interpolation: Option<&Batch>,
+    ) -> Option<Vec<Ext4>> {
         let n = b.points.len();
-        let stride = b.main.first()?.len();
+        let main_id = resident.map_or(0, |r| r.main_id);
+        let stride = if main_id == 0 {
+            b.main.first()?.len()
+        } else {
+            n
+        };
         if n < MIN_ROWS || !self.fits(stride, b.main.len() + b.aux.len() + 5) {
             return None;
         }
-        assert_eq!(b.main.len(), b.chip.num_cols());
+        assert_eq!(
+            b.main.len(),
+            if main_id == 0 { b.chip.num_cols() } else { 0 }
+        );
         let aux = b.chip.num_aux_cols();
         if let Some(r) = resident {
             assert!(b.aux.is_empty() && r.chip == b.chip && r.rows == n && stride == n);
@@ -607,11 +675,17 @@ impl CudaBackend {
         assert!(b.main.iter().chain(b.aux).all(|c| c.len() == stride));
         let input = [b.main, b.aux].concat();
         let columns: Vec<_> = input.iter().map(|c| c.as_ptr().cast()).collect();
-        let mut out = vec![Ext4::ZERO; n];
+        let (job, mut out) = if interpolation.is_some() {
+            (Job::AirInterpolate, Vec::new())
+        } else {
+            (Job::Air, vec![Ext4::ZERO; n])
+        };
         let c = b.challenges;
         let batch = Rows {
             chip: b.chip as usize,
-            main: b.main.len(),
+            main: b.chip.num_cols(),
+            main_id,
+            interpolation: interpolation.map_or(ptr::null(), std::ptr::from_ref),
             aux,
             digests: b.chip.num_aux_digests() * 4,
             n,
@@ -629,8 +703,9 @@ impl CudaBackend {
             ..Default::default()
         };
         // SAFETY: The generated kernel checks the chip layout. Each column
-        // spans stride elements, and points and out both have n elements.
-        self.submit(n, Job::Air, |ctx| unsafe { zkhol_cuda_rows(ctx, &batch) })
+        // spans stride elements. The fused job writes to the plan's four
+        // coefficient columns instead of the evaluation output.
+        self.submit(n, job, |ctx| unsafe { zkhol_cuda_rows(ctx, &batch) })
             .then_some(out)
     }
 
@@ -802,8 +877,98 @@ impl ComputeBackend for CudaBackend {
             .then_some(total)
     }
 
+    fn plan_main(&self, tables: &[(ChipKind, usize)]) -> Vec<Option<MainSlot>> {
+        let mut slots: Vec<_> = tables.iter().map(|_| None).collect();
+        let limit = (self.budget.max_vram_bytes() / 4) as usize;
+        // Leave the bottom of the pool free for phase-one transforms.
+        // The scheduler completes large chips in order. A later chip can
+        // reuse every earlier main slot as scratch after query extraction.
+        let mut cursor = tables
+            .iter()
+            .map(|&(chip, n)| n.saturating_mul(4 * (chip.num_cols() + 16)))
+            .max()
+            .unwrap_or(0);
+        let mut selected = 0;
+        let mut pool_words = 0;
+        for (i, &(chip, n)) in tables.iter().enumerate() {
+            if selected == 64 || !(WAIT_ROWS / 4..=1 << 25).contains(&n) || !n.is_power_of_two() {
+                continue;
+            }
+            let rows = 4 * n;
+            let Some(offset) = self.aux_offset(chip, n, rows, true) else {
+                continue;
+            };
+            let scratch = offset + (chip.num_aux_cols() + 16) * rows + chip.num_aux_cols() * n;
+            let words = (chip.num_cols() + 16) * rows + 2 * chip.num_cols() * n;
+            let start = cursor.max(scratch);
+            if start.saturating_add(words) <= limit {
+                slots[i] = Some(MainSlot {
+                    chip,
+                    rows,
+                    offset: start,
+                    pool_words: 0,
+                });
+                cursor = start + words;
+                pool_words = cursor;
+                selected += 1;
+            } else {
+                // A host-backed trace may need another main LDE below aux.
+                cursor = cursor.max(scratch + chip.num_cols() * rows);
+            }
+        }
+        for slot in slots.iter_mut().flatten() {
+            slot.pool_words = pool_words;
+        }
+        slots
+    }
+
+    fn try_commit_main(
+        &self,
+        slot: MainSlot,
+        cols: &[&[F]],
+        inverse: &NttPlan,
+        forward: &NttPlan,
+        powers: &[F],
+    ) -> Option<ResidentMain> {
+        let MainSlot {
+            chip,
+            rows,
+            offset,
+            pool_words,
+        } = slot;
+        if inverse.n != rows / 4
+            || powers.len() != inverse.n
+            || forward.n != rows
+            || cols.len() != chip.num_cols()
+            || cols.iter().any(|c| c.len() != inverse.n)
+            || pool_words > (self.budget.max_vram_bytes() / 4) as usize
+        {
+            return None;
+        }
+        let id = generation();
+        let encoded = self.extend(
+            cols,
+            Some(inverse),
+            forward,
+            powers,
+            None,
+            Output::Main {
+                id,
+                offset,
+                pool_words,
+            },
+        )?;
+        Some(ResidentMain {
+            root: encoded.nodes[0],
+            id,
+            chip,
+            rows,
+        })
+    }
+
     fn try_logup_commit(
         &self,
+        main: Option<&ResidentMain>,
         b: &LogupBatch<'_>,
         inverse: &NttPlan,
         forward: &NttPlan,
@@ -824,7 +989,11 @@ impl ComputeBackend for CudaBackend {
         {
             return None;
         }
-        let offset = self.aux_offset(chip, n, rows)?;
+        if main.is_some_and(|m| m.rows != rows || m.chip != chip) {
+            return None;
+        }
+        let main_id = main.map_or(0, |m| m.id);
+        let offset = self.aux_offset(chip, n, rows, main.is_some())?;
         if offset < n * width {
             return None;
         }
@@ -838,6 +1007,7 @@ impl ComputeBackend for CudaBackend {
             .collect();
         let mut total = Ext4::ZERO;
         let logup = Rows {
+            main_id,
             chip: chip as usize,
             main: b.main.len(),
             aux: width,
@@ -873,6 +1043,7 @@ impl ComputeBackend for CudaBackend {
         })
         .then_some((
             ResidentAux {
+                main_id,
                 root,
                 id,
                 chip,
@@ -897,7 +1068,7 @@ impl ComputeBackend for CudaBackend {
         {
             return None;
         }
-        let offset = self.aux_offset(chip, inverse.n, rows)?;
+        let offset = self.aux_offset(chip, inverse.n, rows, false)?;
         let id = generation();
         let input: Vec<_> = cols.iter().map(Vec::as_slice).collect();
         let encoded = self.extend(
@@ -909,6 +1080,7 @@ impl ComputeBackend for CudaBackend {
             Output::Resident { id, offset },
         )?;
         Some(ResidentAux {
+            main_id: 0,
             root: encoded.nodes[0],
             id,
             chip,
@@ -921,28 +1093,49 @@ impl ComputeBackend for CudaBackend {
         aux: &ResidentAux,
         points: [Ext4; 2],
     ) -> Option<(Vec<Ext4>, Vec<Ext4>)> {
-        let width = aux.chip.num_aux_cols();
-        let mut out = vec![Ext4::ZERO; 2 * width];
-        // SAFETY: The device checks the generation and dimensions. Both
-        // points and the point-major output live until the stream drains.
-        self.submit(aux.rows, Job::Evaluate(2), |ctx| unsafe {
-            zkhol_cuda_aux_evaluate(
-                ctx,
-                aux.id,
-                width,
-                aux.rows / 4,
-                points.as_ptr().cast(),
-                out.as_mut_ptr().cast(),
-            )
-        })
-        .then(|| {
-            let second = out.split_off(width);
-            (out, second)
-        })
+        self.evaluate_resident(aux.id, aux.rows, aux.chip.num_aux_cols(), points)
+    }
+
+    fn try_evaluate_main(
+        &self,
+        main: &ResidentMain,
+        points: [Ext4; 2],
+    ) -> Option<(Vec<Ext4>, Vec<Ext4>)> {
+        self.evaluate_resident(main.id, main.rows, main.chip.num_cols(), points)
+    }
+
+    fn try_open_main(&self, main: &ResidentMain, indices: &[usize]) -> Option<Vec<AuxOpening>> {
+        self.open_matrix(main.id, main.rows, main.chip.num_cols(), indices)
     }
 
     fn try_resident_air(&self, aux: &ResidentAux, b: &AirBatch<'_>) -> Option<Vec<Ext4>> {
-        self.air(Some(aux), b)
+        self.air(Some(aux), b, None)
+    }
+
+    fn try_air_coefficients(
+        &self,
+        aux: &ResidentAux,
+        b: &AirBatch<'_>,
+        plan: &NttPlan,
+        powers: &[F],
+    ) -> Option<Vec<Vec<F>>> {
+        let n = aux.rows;
+        if plan.n != n || powers.len() != n {
+            return None;
+        }
+        let stages = twiddles(n, &plan.inv_twiddles);
+        let mut out = vec![vec![F::ZERO; n]; 4];
+        let dest = output_pointers(&mut out);
+        let interpolation = Batch {
+            n,
+            inverse: stages.as_ptr(),
+            inv_n: plan.inv_n.0,
+            powers: powers.as_ptr().cast(),
+            coefficients: dest.as_ptr(),
+            ..Default::default()
+        };
+        self.air(Some(aux), b, Some(&interpolation))?;
+        Some(out)
     }
     fn try_resident_deep(&self, aux: &ResidentAux, b: &DeepBatch<'_>) -> Option<Vec<Ext4>> {
         self.deep(Some(aux), None, b)
@@ -1015,7 +1208,7 @@ impl ComputeBackend for CudaBackend {
     }
 
     fn try_quotient(&self, b: &AirBatch<'_>) -> Option<Vec<Ext4>> {
-        self.air(None, b)
+        self.air(None, b, None)
     }
     fn try_deep(&self, b: &DeepBatch<'_>) -> Option<Vec<Ext4>> {
         self.deep(None, None, b)

@@ -30,6 +30,8 @@ pub(super) struct Batch {
     pub tree: c_int,
     pub aux_id: u64,
     pub offset: usize,
+    pub main_id: u64,
+    pub pool_words: usize,
 }
 
 pub(super) type Handle = *mut c_void;
@@ -80,8 +82,10 @@ pub(super) struct Rows {
     pub out: *mut u32,
     pub params: [Ext4; 5],
     pub last: u32,
+    pub main_id: u64,
     pub aux_id: u64,
     pub trace_id: u64,
+    pub interpolation: *const Batch,
 }
 
 #[repr(C)]

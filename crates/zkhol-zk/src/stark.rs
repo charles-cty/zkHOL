@@ -5,6 +5,12 @@ mod prepare;
 #[cfg(feature = "prover")]
 pub(crate) use prepare::{Commitment, Plans};
 
+#[cfg(feature = "prover")]
+pub(crate) enum Prepared {
+    Host(Commitment),
+    Device(zkhol_backend::engine::ResidentMain),
+}
+
 use crate::air::{ConstraintFolder, NUM_QUOTIENT_CHUNKS, eval_chip_full_air};
 #[cfg(feature = "prover")]
 use crate::fri::fri_prove;
@@ -32,7 +38,7 @@ const CHIP_DOMAIN: &[u8] = b"zkHOL::TransparentChip::v5";
 #[derive(Error, Debug)]
 pub enum StarkError {
     #[cfg(feature = "prover")]
-    #[error("resident auxiliary commitment unavailable")]
+    #[error("resident commitment unavailable")]
     AuxUnavailable,
     #[cfg(feature = "prover")]
     #[error(transparent)]
@@ -146,7 +152,7 @@ pub(crate) fn prove_prepared(
     fri_cfg: &FriConfig,
     backend: &dyn ComputeBackend,
     plans: &Plans,
-    prepared: Option<Commitment>,
+    prepared: Option<Prepared>,
     prefetched: Option<Vec<Vec<BabyBear>>>,
     parallel: bool,
     stream_mode: StreamMode,
@@ -176,7 +182,10 @@ pub(crate) fn prove_prepared(
     // No chip transcript is published before the openings succeed. Release
     // the failed attempt and reconstruct from the original immutable inputs.
     if std::env::var_os("ZKHOL_PROFILE").is_some() {
-        eprintln!("[stage] {} resident aux lost, retry on CPU", chip.name());
+        eprintln!(
+            "[stage] {} resident commitment lost, retry on CPU",
+            chip.name()
+        );
     }
     prove_attempt(
         chip,
@@ -209,7 +218,7 @@ fn prove_attempt(
     fri_cfg: &FriConfig,
     backend: &dyn ComputeBackend,
     plans: &Plans,
-    prepared: Option<Commitment>,
+    prepared: Option<Prepared>,
     prefetched: Option<Vec<Vec<BabyBear>>>,
     parallel: bool,
     stream_mode: StreamMode,
@@ -251,15 +260,16 @@ fn prove_attempt(
         StreamMode::All => ssd,
         StreamMode::None | StreamMode::AuxOnly => None,
     };
-    let Commitment {
-        coeffs: main_coeffs,
-        lde: main_lde,
-        tree: main_tree,
-    } = match prepared {
+    let mut main = match prepared {
         Some(data) => data,
-        None => plans.commit_slices(main_cols, backend, ssd_main, stream_batch_cols)?,
+        None => {
+            Prepared::Host(plans.commit_slices(main_cols, backend, ssd_main, stream_batch_cols)?)
+        }
     };
-    let main_root = main_tree.root();
+    let (main_root, device_main, main_coeffs) = match &mut main {
+        Prepared::Host(data) => (data.tree.root(), None, std::mem::take(&mut data.coeffs)),
+        Prepared::Device(data) => (data.root, Some(&*data), Vec::new()),
+    };
 
     // Chip Fiat-Shamir transcript bound to chip id, domain size, (zeta, alpha, beta), and main_root
     let mut transcript = Transcript::new(CHIP_DOMAIN);
@@ -281,6 +291,7 @@ fn prove_attempt(
         let columns =
             prefetched.get_or_insert_with(|| ChipAuxTrace::gather(chip, main_cols, digests));
         backend.try_logup_commit(
+            device_main,
             &zkhol_backend::engine::LogupBatch {
                 chip,
                 main: main_cols,
@@ -301,6 +312,9 @@ fn prove_attempt(
         phase("logup_commit");
         (Vec::new(), Aux::Device(resident), root, sum)
     } else {
+        if device_main.is_some() {
+            return Err(StarkError::AuxUnavailable);
+        }
         let aux = ChipAuxTrace::from_slices(
             chip, main_cols, digests, alpha, beta, backend, parallel, prefetched,
         );
@@ -342,63 +356,56 @@ fn prove_attempt(
         at_z: &'a [Ext4],
         at_gz: &'a [Ext4],
     }
-    let lease = match (&main_lde, &aux_data) {
-        (prepare::Matrix::Memory(main), Aux::Host(prepare::Matrix::Memory(aux), _))
-            if backend.gpu_available(domain_size) =>
-        {
-            Some(zkhol_backend::TraceLease::new(main, aux))
-        }
+    let lease = match (&main, &aux_data) {
+        (
+            Prepared::Host(Commitment {
+                lde: prepare::Matrix::Memory(main),
+                ..
+            }),
+            Aux::Host(prepare::Matrix::Memory(aux), _),
+        ) if backend.gpu_available(domain_size) => Some(zkhol_backend::TraceLease::new(main, aux)),
         _ => None,
+    };
+    // Reuse the same coset points for AIR and DEEP on the resident path.
+    let device_points: Vec<_> = if matches!(aux_data, Aux::Device(_)) {
+        std::iter::successors(Some(shift), |&x| Some(x * omega_lde))
+            .take(lde_size)
+            .collect()
+    } else {
+        Vec::new()
     };
     let traverse = |deep: Option<Composition<'_>>| -> Result<Vec<Ext4>, StarkError> {
         let aux_lde = match &aux_data {
             Aux::Host(lde, _) => lde,
             Aux::Device(resident) => {
-                let points: Vec<_> = std::iter::successors(Some(shift), |&x| Some(x * omega_lde))
-                    .take(lde_size)
-                    .collect();
-                let values = if let Some(d) = deep {
-                    let (weights, z_sum, gz_sum) =
-                        Deep::weights(d.eta, d.at_z, d.at_gz, NUM_QUOTIENT_CHUNKS * 4);
-                    let mut batch = zkhol_backend::DeepBatch {
-                        lease: None,
-                        columns: &[],
-                        common: num_main_cols + num_aux_cols,
-                        points: &points,
-                        weights: &weights,
-                        z: d.z,
-                        gz: d.gz,
-                        z_sum,
-                        gz_sum,
-                    };
-                    match d.quotient {
-                        Quotient::Device(q) => backend.try_device_deep(resident, q, &batch),
-                        Quotient::Host(lde, _) => {
-                            let window = lde.window(0, lde_size, 0)?;
-                            let slices = window.as_slices();
-                            batch.columns = &slices;
-                            backend.try_resident_deep(resident, &batch)
-                        }
-                    }
-                } else {
-                    let main = main_lde.window(0, lde_size, 0)?;
-                    backend.try_resident_air(
-                        resident,
-                        &zkhol_backend::AirBatch {
-                            lease: None,
-                            chip,
-                            main: &main.as_slices(),
-                            aux: &[],
-                            points: &points,
-                            domain_size,
-                            blowup,
-                            g_last,
-                            challenges: &challenges,
-                        },
-                    )
+                let d = deep.ok_or(StarkError::AuxUnavailable)?;
+                let (weights, z_sum, gz_sum) =
+                    Deep::weights(d.eta, d.at_z, d.at_gz, NUM_QUOTIENT_CHUNKS * 4);
+                let mut batch = zkhol_backend::DeepBatch {
+                    lease: None,
+                    columns: &[],
+                    common: num_main_cols + num_aux_cols,
+                    points: &device_points,
+                    weights: &weights,
+                    z: d.z,
+                    gz: d.gz,
+                    z_sum,
+                    gz_sum,
                 };
-                return values.ok_or(StarkError::AuxUnavailable);
+                return match d.quotient {
+                    Quotient::Device(q) => backend.try_device_deep(resident, q, &batch),
+                    Quotient::Host(lde, _) => {
+                        let window = lde.window(0, lde_size, 0)?;
+                        let slices = window.as_slices();
+                        batch.columns = &slices;
+                        backend.try_resident_deep(resident, &batch)
+                    }
+                }
+                .ok_or(StarkError::AuxUnavailable);
             }
+        };
+        let Prepared::Host(Commitment { lde: main_lde, .. }) = &main else {
+            return Err(StarkError::AuxUnavailable);
         };
         let mut stride = main_lde.stride(lde_size).min(aux_lde.stride(lde_size));
         let host_quotient = match deep.as_ref().map(|d| d.quotient) {
@@ -462,9 +469,13 @@ fn prove_attempt(
         }
         Ok(out)
     };
-    let quot_evals_ext4 = traverse(None)?;
-
-    phase("air");
+    let quot_evals_ext4 = if matches!(aux_data, Aux::Host(..)) {
+        let evals = traverse(None)?;
+        phase("air");
+        evals
+    } else {
+        Vec::new()
+    };
     // 4. Interpolate quotient Q(X) on coset D -> verify degree < 3*N -> split into 3 degree-<N chunks
     let inv_shift = shift.inv();
     let inv_shift_powers: Vec<BabyBear> =
@@ -501,12 +512,45 @@ fn prove_attempt(
         }
         Ok(())
     };
-    let interpolated = backend
-        .try_interpolate(&quot_evals_ext4, plan_lde, &inv_shift_powers)
-        .or_else(|| {
-            (parallel && lde_size >= 1024 && stream_mode == StreamMode::None)
-                .then(|| (0..4).into_par_iter().map(interp_coord).collect())
-        });
+    let interpolated = if let Aux::Device(resident) = &aux_data {
+        let coefficients = {
+            let window;
+            let columns = match &main {
+                Prepared::Host(data) => {
+                    window = data.lde.window(0, lde_size, 0)?;
+                    window.as_slices()
+                }
+                Prepared::Device(_) => Vec::new(),
+            };
+            backend
+                .try_air_coefficients(
+                    resident,
+                    &zkhol_backend::AirBatch {
+                        lease: None,
+                        chip,
+                        main: &columns,
+                        aux: &[],
+                        points: &device_points,
+                        domain_size,
+                        blowup,
+                        g_last,
+                        challenges: &challenges,
+                    },
+                    plan_lde,
+                    &inv_shift_powers,
+                )
+                .ok_or(StarkError::AuxUnavailable)?
+        };
+        phase("air_interpolate");
+        Some(coefficients)
+    } else {
+        backend
+            .try_interpolate(&quot_evals_ext4, plan_lde, &inv_shift_powers)
+            .or_else(|| {
+                (parallel && lde_size >= 1024 && stream_mode == StreamMode::None)
+                    .then(|| (0..4).into_par_iter().map(interp_coord).collect())
+            })
+    };
     if let Some(per_coord) = interpolated {
         for (coord, coeffs) in per_coord.into_iter().enumerate() {
             split(coord, coeffs)?;
@@ -548,7 +592,12 @@ fn prove_attempt(
             )
         })
     };
-    let (main_at_z, main_at_gz) = evaluate_pair(&main_coeffs);
+    let (main_at_z, main_at_gz) = match &main {
+        Prepared::Host(_) => evaluate_pair(&main_coeffs),
+        Prepared::Device(data) => backend
+            .try_evaluate_main(data, [z, gz])
+            .ok_or(StarkError::AuxUnavailable)?,
+    };
     drop(main_coeffs);
     let (aux_at_z, aux_at_gz) = match &aux_data {
         Aux::Host(..) => evaluate_pair(&aux_coeffs),
@@ -584,13 +633,25 @@ fn prove_attempt(
         at_gz: &[main_at_gz.as_slice(), &aux_at_gz].concat(),
     }))?;
 
+    drop(device_points);
     phase("deep");
     // 7. Run FRI on DEEP composition polynomial D(X)
     let (fri, query_indices) = fri_prove(deep_evals, shift, fri_cfg, &mut transcript, backend);
 
     phase("fri");
     // 8. Open main, aux, and quotient Merkle trees at every FRI query index (batched for SSD)
-    let main_rows = main_lde.rows(&query_indices)?;
+    let main_rows = match &main {
+        Prepared::Host(data) => data
+            .lde
+            .rows(&query_indices)?
+            .into_iter()
+            .zip(&query_indices)
+            .map(|(row, &idx)| (row, data.tree.open(idx).siblings))
+            .collect(),
+        Prepared::Device(data) => backend
+            .try_open_main(data, &query_indices)
+            .ok_or(StarkError::AuxUnavailable)?,
+    };
     let aux_rows = match &aux_data {
         Aux::Host(lde, tree) => lde
             .rows(&query_indices)?
@@ -619,16 +680,20 @@ fn prove_attempt(
         .zip(aux_rows)
         .zip(quot_rows)
         .map(
-            |(((idx, main_row), (aux_row, siblings)), (quot_row, quot_path))| StarkQueryOpening {
-                query_idx: idx,
-                main_row,
-                main_proof: main_tree.open(idx),
-                aux_row,
-                aux_proof: MerkleProof { siblings },
-                quot_row,
-                quot_proof: MerkleProof {
-                    siblings: quot_path,
-                },
+            |(((idx, (main_row, main_path)), (aux_row, siblings)), (quot_row, quot_path))| {
+                StarkQueryOpening {
+                    query_idx: idx,
+                    main_row,
+                    main_proof: MerkleProof {
+                        siblings: main_path,
+                    },
+                    aux_row,
+                    aux_proof: MerkleProof { siblings },
+                    quot_row,
+                    quot_proof: MerkleProof {
+                        siblings: quot_path,
+                    },
+                }
             },
         )
         .collect();
@@ -953,4 +1018,74 @@ fn cuda_spilled_proof_matches_cpu_and_rejects_bad_degree() {
     assert_eq!(stats.air, 7);
     assert_eq!(stats.interpolations, 5);
     assert_eq!(stats.failures, 0);
+}
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+#[ignore = "requires an active CUDA device"]
+fn cuda_main_retry_matches_cpu_and_checks_high_coefficients() {
+    use zkhol_backend::{ComputeTier, CpuSimdBackend, HeterogeneousRuntime};
+    use zkhol_field::BabyBear as F;
+    let rt = HeterogeneousRuntime::auto(None).unwrap();
+    let gpu = rt.backend.as_ref();
+    assert_eq!(gpu.tier(), ComputeTier::Tier0GpuCuda);
+    let n = 4096;
+    let chip = ChipKind::EqTable;
+    let cfg = FriConfig::default();
+    let plans = Plans::new(n, cfg.blowup);
+    let digests = AstDigestLookup {
+        type_digests: Vec::new(),
+        term_digests: Vec::new(),
+        hyp_digests: Vec::new(),
+    };
+    let zeta = Ext4::from_u32(3);
+    let alpha = Ext4::from_u32(5);
+    let beta = Ext4([F::TWO, F::ONE, F::ZERO, F::ZERO]);
+    let mut cols = vec![vec![F::ONE; n]; chip.num_cols()];
+    cols[zkhol_ir::eq_cols::LHS_ID] = (0..n as u32).map(F::new).collect();
+    let commit = |cols: &[Vec<F>]| {
+        let slot = gpu.plan_main(&[(chip, n)]).remove(0).unwrap();
+        let input: Vec<_> = cols.iter().map(Vec::as_slice).collect();
+        gpu.try_commit_main(slot, &input, &plans.n, &plans.lde, &plans.powers)
+            .unwrap()
+    };
+    let prove = |cols: &[Vec<F>], backend: &dyn ComputeBackend, prepared| {
+        let input: Vec<_> = cols.iter().map(Vec::as_slice).collect();
+        prove_prepared(
+            chip,
+            &input,
+            &digests,
+            zeta,
+            alpha,
+            beta,
+            &cfg,
+            backend,
+            &plans,
+            prepared,
+            None,
+            true,
+            StreamMode::None,
+            None,
+            1,
+        )
+    };
+    let cpu = prove(&cols, &CpuSimdBackend, None).unwrap();
+    let stale = commit(&cols);
+    let live = commit(&cols);
+    for main in [stale, live] {
+        let proof = prove(&cols, gpu, Some(Prepared::Device(main))).unwrap();
+        verify_chip_stark(&proof, zeta, alpha, beta, &cfg).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&proof).unwrap(),
+            serde_json::to_vec(&cpu).unwrap()
+        );
+    }
+    assert_eq!(gpu.gpu_stats().air, 1);
+    cols[zkhol_ir::eq_cols::ACTIVE][n / 2] = F::TWO;
+    assert!(matches!(
+        prove(&cols, gpu, Some(Prepared::Device(commit(&cols)))),
+        Err(StarkError::ConstraintViolation { .. })
+    ));
+    assert_eq!(gpu.gpu_stats().interpolations, 2);
+    assert_eq!(gpu.gpu_stats().failures, 0);
 }

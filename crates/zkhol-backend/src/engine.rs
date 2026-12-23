@@ -36,9 +36,34 @@ pub struct GpuStats {
     pub trace_reused_bytes: u64,
 }
 
+/// A proposed position in the shared allocation. This grants no read access.
+pub struct MainSlot {
+    #[cfg(feature = "cuda")]
+    pub(crate) chip: ChipKind,
+    #[cfg(feature = "cuda")]
+    pub(crate) rows: usize,
+    #[cfg(feature = "cuda")]
+    pub(crate) offset: usize,
+    #[cfg(feature = "cuda")]
+    pub(crate) pool_words: usize,
+}
+
+/// Immutable main trace, LDE, Merkle tree and coefficients across the transcript barrier.
+pub struct ResidentMain {
+    pub root: Digest,
+    #[cfg(feature = "cuda")]
+    pub(crate) id: u64,
+    #[cfg(feature = "cuda")]
+    pub(crate) chip: ChipKind,
+    #[cfg(feature = "cuda")]
+    pub(crate) rows: usize,
+}
+
 /// A generation, never a device pointer. Only the original backend can
 /// serve this commitment, and only until its storage is reused.
 pub struct ResidentAux {
+    #[cfg(feature = "cuda")]
+    pub(crate) main_id: u64,
     pub root: Digest,
     #[cfg(feature = "cuda")]
     pub(crate) id: u64,
@@ -209,9 +234,38 @@ pub trait ComputeBackend: Send + Sync {
         None
     }
 
+    /// Plan optional main storage in canonical order. An empty plan disables caching.
+    fn plan_main(&self, _tables: &[(ChipKind, usize)]) -> Vec<Option<MainSlot>> {
+        Vec::new()
+    }
+
+    fn try_commit_main(
+        &self,
+        _slot: MainSlot,
+        _columns: &[&[BabyBear]],
+        _inverse: &NttPlan,
+        _forward: &NttPlan,
+        _powers: &[BabyBear],
+    ) -> Option<ResidentMain> {
+        None
+    }
+
+    fn try_evaluate_main(
+        &self,
+        _main: &ResidentMain,
+        _points: [Ext4; 2],
+    ) -> Option<(Vec<Ext4>, Vec<Ext4>)> {
+        None
+    }
+
+    fn try_open_main(&self, _main: &ResidentMain, _indices: &[usize]) -> Option<Vec<AuxOpening>> {
+        None
+    }
+
     /// Generate the slots and prefix directly in the commitment workspace.
     fn try_logup_commit(
         &self,
+        _main: Option<&ResidentMain>,
         _batch: &LogupBatch<'_>,
         _inverse: &NttPlan,
         _forward: &NttPlan,
@@ -240,8 +294,19 @@ pub trait ComputeBackend: Send + Sync {
         None
     }
 
-    /// Supply the main columns only. The device owns the auxiliary columns.
+    /// Supply main columns only when LogUp did not use a resident main trace.
     fn try_resident_air(&self, _aux: &ResidentAux, _batch: &AirBatch<'_>) -> Option<Vec<Ext4>> {
+        None
+    }
+
+    /// Return all four coefficient vectors for the host degree check.
+    fn try_air_coefficients(
+        &self,
+        _aux: &ResidentAux,
+        _batch: &AirBatch<'_>,
+        _plan: &NttPlan,
+        _powers: &[BabyBear],
+    ) -> Option<Vec<Vec<BabyBear>>> {
         None
     }
 

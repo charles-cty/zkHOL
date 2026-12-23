@@ -102,6 +102,9 @@ def profile_data(text):
             r"Parse and replay|Import|Compute witness|Lowering|Prove|Finalize|"
             r"Serialize and persist|main commitments) ([\d.]+) ms", text, re.M)
     }
+    cached = re.search(r"main commitments [\d.]+ ms, (\d+) cached, (\d+) device", text)
+    if cached:
+        data["main_cache"] = dict(host=int(cached[1]), device=int(cached[2]))
     data["chip_ms"] = [
         dict(chip=chip, phase=phase, ms=float(t))
         for chip, phase, t in re.findall(r"^\[stage\] (\w+) (\w+) ([\d.]+) ms", text, re.M)
@@ -131,7 +134,8 @@ def prove(args, command, statement, run, mode, env):
     text = log.read_text()
     if mode == "cuda":
         if ("Tier0GpuCuda" not in text or "CUDA errors: 0" not in text
-                or not re.search(r"Fused commitments: [1-9]", text) or "resident aux lost" in text):
+                or not re.search(r"Fused commitments: [1-9]", text)
+                or re.search(r"resident (?:aux|commitment) lost", text)):
             raise RuntimeError(f"CUDA execution incomplete. See {log}")
     elif "Tier1CpuSimd" not in text:
         raise RuntimeError(f"Expected the CPU backend. See {log}")

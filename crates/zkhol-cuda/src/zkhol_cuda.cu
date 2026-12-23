@@ -265,6 +265,24 @@ struct ZkholContext {
     size_t quotient_offset = 0;
     uint64_t aux_id = 0;
     size_t aux_offset = 0, aux_width = 0, aux_rows = 0;
+    // Each slot has a generation and an exclusive end in pool words.
+    // Rotate the bounded metadata array across successive proofs.
+    struct Main {
+        uint64_t id;
+        size_t offset, end, width, rows;
+    };
+    Main mains[64]{};
+    size_t next_main = 0;
+    uint64_t trace_main_id = 0;
+
+    const Main* find_main(uint64_t id) const {
+        if (id)
+            for (const auto& main : mains)
+                if (main.id == id)
+                    return &main;
+        return nullptr;
+    }
+
     uint32_t* staging = nullptr;
     size_t staging_words = 0;
 
@@ -275,7 +293,12 @@ struct ZkholContext {
         return per_sm >= 256 ? 128 : per_sm >= 128 ? 64 : 32;
     }
 
-    cudaError_t reserve(size_t words) {
+    // Most jobs write [0, words). A new main commitment writes low
+    // transform scratch and [start, words), preserving the gap in between.
+    cudaError_t reserve(size_t words, size_t start = 0, size_t scratch = 0) {
+        for (auto& main : mains)
+            if (main.id && (scratch > main.offset || (start < main.end && words > main.offset)))
+                main.id = 0;
         if (words > quotient_offset)
             quotient_id = 0;
         if (words > aux_offset)
@@ -288,6 +311,8 @@ struct ZkholContext {
         if (bytes <= allocated)
             return cudaSuccess;
         if (pool) {
+            for (auto& main : mains)
+                main.id = 0;
             cudaError_t err = cudaFree(pool);
             if (err != cudaSuccess)
                 return err;
@@ -661,14 +686,25 @@ static cudaError_t enqueue_batch(ZkholContext* ctx, cudaStream_t stream, const Z
     const size_t matrix = leaves ? 0 : width * rows;
     const size_t hashes = b.digests ? (b.tree ? 16 : 8) * rows : 0;
     // The tree can reuse the transform scratch area.
+    const bool retain = b.aux_id || b.main_id;
     if (b.offset > ctx->limit / sizeof(uint32_t) ||
-        (b.aux_id && (b.tree != 2 || !b.digests || b.packed || !b.forward || !b.inverse ||
+        (b.main_id && (b.aux_id || logup_input || b.n < 1024 || b.offset < b.n * width)) ||
+        (retain && (b.tree != 2 || !b.digests || b.packed || !b.forward || !b.inverse ||
                      rows != 4 * b.n || b.coefficients)))
         return cudaErrorInvalidValue;
-    // Pack auxiliary coefficients after the tree. They must survive both
-    // the coset transform and the quotient commitment until OOD evaluation.
-    const size_t coeffs = b.aux_id ? b.n * width : 0;
-    CHECK(ctx->reserve(b.offset + matrix + (hashes ? hashes : rows) + coeffs));
+    // Retain the coefficients after the tree. The original main trace
+    // follows them so LogUp can read it after global challenge sampling.
+    const size_t coeffs = retain ? b.n * width : 0;
+    const size_t end = b.offset + matrix + (hashes ? hashes : rows) + coeffs;
+    if (b.main_id) {
+        if (b.pool_words < end + coeffs || b.pool_words > ctx->limit / sizeof(uint32_t))
+            return cudaErrorInvalidValue;
+        if (b.pool_words > ctx->allocated / sizeof(uint32_t))
+            CHECK(ctx->reserve(b.pool_words));
+        CHECK(ctx->reserve(end + coeffs, b.offset, coeffs));
+    } else {
+        CHECK(ctx->reserve(end));
+    }
     uint32_t* data = ctx->pool + b.offset;
     uint32_t* scratch = data + matrix;
     // Borrow the unused tree space or the future AIR workspace. Preserve
@@ -682,9 +718,14 @@ static cudaError_t enqueue_batch(ZkholContext* ctx, cudaStream_t stream, const Z
     }
     // The fused LogUp path writes contiguous columns directly after the
     // tree. Transform in place and keep the coefficients there for OOD.
-    uint32_t* input = logup_input ? scratch + hashes : data;
-    const size_t pitch = logup_input ? b.n : rows;
-    if (logup_input) {
+    const bool packed_input = logup_input || b.main_id;
+    uint32_t* input = packed_input ? scratch + hashes : data;
+    const size_t pitch = packed_input ? b.n : rows;
+    if (b.main_id) {
+        CHECK(upload_columns(ctx, input + coeffs, b.columns, width, b.n, b.n));
+        CHECK(cudaMemcpyAsync(input, input + coeffs, coeffs * sizeof(uint32_t),
+                              cudaMemcpyDeviceToDevice, stream));
+    } else if (logup_input) {
         if (!compact || !b.aux_id)
             return cudaErrorInvalidValue;
     } else if (!b.packed) {
@@ -737,6 +778,10 @@ static cudaError_t enqueue_batch(ZkholContext* ctx, cudaStream_t stream, const Z
     }
     if (b.extended)
         CHECK(download(ctx, b.extended, data, width, rows, rows));
+    if (b.main_id) {
+        ctx->mains[ctx->next_main] = {b.main_id, b.offset, end + coeffs, width, rows};
+        ctx->next_main = (ctx->next_main + 1) % (sizeof(ctx->mains) / sizeof(ctx->mains[0]));
+    }
     if (b.aux_id) {
         // A smaller replacement can fit below an older quotient. The pair
         // must still expire together when the auxiliary generation changes.
@@ -759,7 +804,7 @@ int zkhol_cuda_quotient_commit(ZkholContext* ctx, uint64_t aux_id, uint64_t id, 
     if (!aux_id || aux_id != ctx->aux_id || ctx->trace_id != aux_id)
         return -1;
     if (!id || b->width != 12 || b->rows != ctx->aux_rows || b->rows != 4 * b->n ||
-        b->tree != 2 || b->aux_id || b->inverse || !b->forward || !b->digests)
+        b->tree != 2 || b->aux_id || b->main_id || b->inverse || !b->forward || !b->digests)
         return cudaErrorInvalidValue;
     if (b->offset > ctx->trace_offset || 28 * b->rows > ctx->trace_offset - b->offset)
         return -1;

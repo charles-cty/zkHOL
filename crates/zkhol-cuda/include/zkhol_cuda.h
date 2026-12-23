@@ -67,6 +67,9 @@ typedef struct {
     // A nonzero generation retains the matrix and tree above offset words.
     uint64_t aux_id;
     size_t offset;
+    // Main slots share a pre-sized pool with the active chip.
+    uint64_t main_id;
+    size_t pool_words;
 } ZkholBatch;
 int zkhol_cuda_batch(ZkholContext* ctx, const ZkholBatch* batch);
 int zkhol_cuda_quotient_commit(ZkholContext*, uint64_t aux_id, uint64_t id, const ZkholBatch*);
@@ -86,8 +89,10 @@ typedef struct {
     uint32_t* out;
     uint32_t params[5][4]; // alpha, beta, claim, zeta, lambda
     uint32_t last;
-    uint64_t aux_id;
+    uint64_t main_id, aux_id;
     uint64_t trace_id; // Nonzero only for a complete immutable trace.
+    // Optional inverse plan and four coefficient destinations for full AIR.
+    const ZkholBatch* interpolation;
 } ZkholRows;
 int zkhol_cuda_rows(ZkholContext*, const ZkholRows*);
 // Generate the auxiliary trace directly in the resident coefficient buffer.

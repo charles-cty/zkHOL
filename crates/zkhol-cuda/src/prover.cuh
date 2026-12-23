@@ -68,7 +68,16 @@ static cudaError_t enqueue_logup(ZkholContext* ctx, const ZkholRows& b, size_t h
     r.n = r.stride = n;
     r.alpha = read_ext(b.params[0]);
     r.beta = read_ext(b.params[1]);
-    CHECK(upload_columns(ctx, r.data, b.columns, b.main + b.digests, n, n));
+    if (b.main_id) {
+        const auto* main = ctx->find_main(b.main_id);
+        if (!main)
+            return cudaErrorInvalidValue;
+        r.data = ctx->pool + main->offset + (main->width + 16) * main->rows + b.main * n;
+        if (b.digests)
+            CHECK(upload_columns(ctx, r.aux_data, b.columns + b.main, b.digests, n, n));
+    } else {
+        CHECK(upload_columns(ctx, r.data, b.columns, b.main + b.digests, n, n));
+    }
     CHECK(launch_rows(stream, r, b.chip, b.main, b.aux, b.digests, true, ctx->row_threads(n)));
     sum_slots<<<blocks(n), THREADS, 0, stream>>>(r, b.digests / 4, b.aux / 4 - 1);
     CHECK(cudaGetLastError());
@@ -82,7 +91,7 @@ static cudaError_t enqueue_logup(ZkholContext* ctx, const ZkholRows& b, size_t h
 
 int zkhol_cuda_logup_commit(ZkholContext* ctx, const ZkholRows* b, const ZkholBatch* batch) {
     const size_t n = b->n;
-    if (!batch->aux_id || batch->n != n || n < 1024 || n > (1u << 25) || (n & (n - 1)) ||
+    if (batch->main_id || !batch->aux_id || batch->n != n || n < 1024 || n > (1u << 25) || (n & (n - 1)) ||
         batch->rows != 4 * n || batch->width != b->aux || b->aux < 4 || b->aux > 65536 ||
         b->main > 65536 || b->chip > 255 || b->digests > b->aux - 4 || b->stride != n ||
         b->trace || batch->offset > ctx->limit / sizeof(U) || batch->offset < n * b->aux)
@@ -90,6 +99,12 @@ int zkhol_cuda_logup_commit(ZkholContext* ctx, const ZkholRows* b, const ZkholBa
     // The main input borrows unused tree space. The coefficient buffer
     // starts where the tree ends. Reserve once before writing either.
     size_t coeff = batch->offset + (b->aux + 16) * batch->rows;
+    if (b->main_id) {
+        const auto* main = ctx->find_main(b->main_id);
+        if (!main || main->width != b->main || main->rows != batch->rows ||
+            main->offset < coeff + b->aux * n)
+            return -1;
+    }
     if (coeff < (8 + b->main) * n)
         return cudaErrorInvalidValue;
     return submit(ctx, [&](cudaStream_t stream) {
@@ -99,8 +114,34 @@ int zkhol_cuda_logup_commit(ZkholContext* ctx, const ZkholRows* b, const ZkholBa
     });
 }
 
+// The upper four columns contain packed AIR values. Unpack into the
+// low four columns before reusing the input for transform scratch.
+static cudaError_t enqueue_interpolate(ZkholContext* ctx, size_t n, const U* const* inv, U inv_n,
+                                       const U* powers, U* const* out) {
+    cudaStream_t stream = ctx->stream;
+    U* data = ctx->pool;
+    U* scratch = data + 4 * n;
+    unpack<<<blocks(n), THREADS, 0, stream>>>(reinterpret_cast<Ext*>(scratch), data, n);
+    CHECK(cudaGetLastError());
+    CHECK(transform(stream, data, n, n, 4, scratch, inv, ctx->early[0]));
+    scale_rows<<<blocks(4 * n), THREADS, 0, stream>>>(data, n, n, 4, inv_n, nullptr);
+    CHECK(cudaGetLastError());
+    CHECK(cudaMemcpyAsync(scratch, powers, n * 4, cudaMemcpyHostToDevice, stream));
+    scale_rows<<<blocks(4 * n), THREADS, 0, stream>>>(data, n, n, 4, 0, scratch);
+    CHECK(cudaGetLastError());
+    return download(ctx, out, data, 4, n, n);
+}
+
 int zkhol_cuda_rows(ZkholContext* ctx, const ZkholRows* b) {
     const bool logup = b->trace != nullptr;
+    const auto* plan = b->interpolation;
+    if (plan && (logup || !b->aux_id || plan->n != b->n || !plan->inverse ||
+                 !plan->powers || !plan->coefficients))
+        return cudaErrorInvalidValue;
+    const auto* main = ctx->find_main(b->main_id);
+    if (b->main_id && (logup || !b->aux_id || !main || main->rows != b->n ||
+                       main->width != b->main || main->offset < ctx->aux_offset))
+        return -1;
     if (b->aux_id && ctx->aux_id != b->aux_id)
         return -1;
     const size_t n = b->n, stride = b->stride;
@@ -122,13 +163,13 @@ int zkhol_cuda_rows(ZkholContext* ctx, const ZkholRows* b) {
                 head = workspace;
         }
         if (b->aux_id) {
-            // The host supplies only the main columns. Place them immediately
-            // before the committed auxiliary columns for the DEEP dot product.
+            // Only host-backed main columns need a slot below the auxiliary LDE.
+            const size_t uploaded = main ? 0 : b->main;
             if (logup || stride != n || ctx->aux_id != b->aux_id ||
                 ctx->aux_rows != n || ctx->aux_width != b->aux ||
-                ctx->aux_offset < (b->main + 5) * n)
+                ctx->aux_offset < (uploaded + (plan ? 8 : 5)) * n)
                 return cudaErrorInvalidValue;
-            head = ctx->aux_offset - b->main * n;
+            head = ctx->aux_offset - uploaded * n;
             CHECK(ctx->reserve(ctx->aux_offset));
         } else {
             CHECK(ctx->reserve(matrix + head));
@@ -137,25 +178,32 @@ int zkhol_cuda_rows(ZkholContext* ctx, const ZkholRows* b) {
             return enqueue_logup(ctx, *b, head);
         U* scratch = ctx->pool;
         Rows r{};
-        r.data = ctx->pool + head;
-        r.aux_data = r.data + b->main * stride;
+        r.data = ctx->pool + (main ? main->offset : head);
+        r.aux_data = main ? ctx->pool + ctx->aux_offset : r.data + b->main * stride;
         r.n = n;
         r.stride = stride;
         r.domain = b->domain;
         r.blowup = b->blowup;
         r.last = b->last;
-        r.out = reinterpret_cast<Ext*>(scratch);
+        r.out = reinterpret_cast<Ext*>(plan ? scratch + 4 * n : scratch);
         r.alpha = read_ext(b->params[0]);
         r.beta = read_ext(b->params[1]);
         r.claim = read_ext(b->params[2]);
         r.zeta = read_ext(b->params[3]);
         r.lambda = read_ext(b->params[4]);
         const size_t extra = b->aux_id ? 0 : b->aux;
-        CHECK(upload_columns(ctx, r.data, b->columns, b->main + extra, stride, stride));
-        r.points = scratch + 4 * n;
+        if (!main)
+            CHECK(upload_columns(ctx, r.data, b->columns, b->main + extra, stride, stride));
+        r.points = plan ? scratch : scratch + 4 * n;
         CHECK(cudaMemcpyAsync(r.points, b->points, n * 4, cudaMemcpyHostToDevice, stream));
         CHECK(launch_rows(stream, r, b->chip, b->main, b->aux, b->digests, false, ctx->row_threads(n)));
-        CHECK(cudaMemcpyAsync(b->out, r.out, n * sizeof(Ext), cudaMemcpyDeviceToHost, stream));
+        if (plan) {
+            CHECK(enqueue_interpolate(ctx, n, plan->inverse, plan->inv_n, plan->powers,
+                                      plan->coefficients));
+        } else {
+            CHECK(cudaMemcpyAsync(b->out, r.out, n * sizeof(Ext), cudaMemcpyDeviceToHost, stream));
+        }
+        ctx->trace_main_id = b->main_id;
         ctx->trace_offset = head;
         ctx->trace_words = matrix;
         ctx->trace_id = stride == n ? b->trace_id : 0;
@@ -163,14 +211,16 @@ int zkhol_cuda_rows(ZkholContext* ctx, const ZkholRows* b) {
     });
 }
 
-__global__ void deep_rows(const U* data, const U* quotient, const U* points, const Ext* weights,
+__global__ void deep_rows(const U* main, U split, const U* data, const U* quotient, const U* points, const Ext* weights,
                           Ext* out, U n, U common, U width, Ext z, Ext gz, Ext sum, Ext next_sum) {
     U i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n)
         return;
     Ext trace = ext(0);
-    for (U j = 0; j < common; ++j)
-        trace = add(trace, mul(weights[j], data[j * n + i]));
+    for (U j = 0; j < split; ++j)
+        trace = add(trace, mul(weights[j], main[j * n + i]));
+    for (U j = split; j < common; ++j)
+        trace = add(trace, mul(weights[j], data[(j - split) * n + i]));
     Ext full = trace;
     for (U j = common; j < width; ++j)
         full = add(full, mul(weights[j], quotient[(j - common) * n + i]));
@@ -182,6 +232,9 @@ int zkhol_cuda_deep(ZkholContext* ctx, const ZkholDeep* b) {
     size_t n = b->n, width = b->width;
     if (b->quotient_id && (!b->aux_id || b->quotient_id != ctx->quotient_id ||
                            width != b->common + 12 || n != ctx->aux_rows))
+        return -1;
+    const auto* main = b->aux_id ? ctx->find_main(ctx->trace_main_id) : nullptr;
+    if (b->aux_id && ctx->trace_main_id && !main)
         return -1;
     // Missing columns must never be read from the host on eviction.
     if (b->aux_id && (b->aux_id != ctx->aux_id || ctx->trace_id != b->trace_id ||
@@ -212,6 +265,7 @@ int zkhol_cuda_deep(ZkholContext* ctx, const ZkholDeep* b) {
         CHECK(cudaMemcpyAsync(weights, b->weights, width * sizeof(Ext), cudaMemcpyHostToDevice, stream));
         unsigned threads = ctx->row_threads(n);
         deep_rows<<<blocks(n, threads), threads, 0, stream>>>(
+            main ? ctx->pool + main->offset : nullptr, main ? main->width : 0,
             data, quotient, points, weights, out, n, b->common, width, read_ext(b->params[0]),
             read_ext(b->params[1]), read_ext(b->params[2]), read_ext(b->params[3]));
         CHECK(cudaGetLastError());
@@ -261,40 +315,56 @@ int zkhol_cuda_fold(ZkholContext* ctx, const U* in, U* out, size_t n, const U* g
     });
 }
 
-// Every block reduces one 128-coefficient group. All lanes use the same
-// seven powers in a pass. Compute them once per point on the host.
+// Each warp evaluates a 128-coefficient group. Lane i reads coefficients
+// i, i+32, i+64 and i+96. Combine the upper halves first, then shuffle
+// the partial sums by 16, 8, 4, 2 and 1. Every load is coalesced.
 struct EvalPowers {
     Ext at[2][7];
 };
 
 template <class T>
-__global__ void evaluate(const T* in, Ext* out, U n, U groups, EvalPowers powers, bool shared_input) {
-    __shared__ Ext values[THREADS];
-    U t = threadIdx.x;
+__global__ void evaluate(const T* in, Ext* out, U n, U groups, EvalPowers powers, bool shared_input,
+                         U jobs) {
+    U job = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    if (job >= jobs)
+        return;
+    U lane = threadIdx.x % 32;
     U point = blockIdx.y;
-    U block = blockIdx.x + point * gridDim.x;
-    U col = (shared_input ? blockIdx.x : block) / groups;
-    U offset = (blockIdx.x % groups) * THREADS + t;
-    values[t] = offset < n ? ext(in[col * n + offset]) : ext(0);
+    U dst = job + point * jobs;
+    U col = (shared_input ? job : dst) / groups;
+    U offset = (job % groups) * 128 + lane;
+    T values[4];
 #pragma unroll
-    for (U k = 0; k < 7; ++k) {
-        __syncthreads();
-        U step = 1u << k;
-        if (t < THREADS / (2 * step)) {
-            U i = 2 * step * t;
-            Ext z = point ? powers.at[1][k] : powers.at[0][k];
-            values[i] = add(values[i], mul(values[i + step], z));
-        }
+    for (U j = 0; j < 4; ++j) {
+        U i = offset + 32 * j;
+        values[j] = i < n ? in[col * n + i] : T{};
     }
-    if (!t)
-        out[block] = values[0];
+    Ext z64 = point ? powers.at[1][6] : powers.at[0][6];
+    Ext z32 = point ? powers.at[1][5] : powers.at[0][5];
+    Ext lo = add(values[0], mul(z64, values[2]));
+    Ext hi = add(values[1], mul(z64, values[3]));
+    Ext sum = add(lo, mul(z32, hi));
+#pragma unroll
+    for (int k = 4; k >= 0; --k) {
+        Ext other{__shfl_down_sync(0xffffffff, sum.a, 1 << k),
+                  __shfl_down_sync(0xffffffff, sum.b, 1 << k),
+                  __shfl_down_sync(0xffffffff, sum.c, 1 << k),
+                  __shfl_down_sync(0xffffffff, sum.d, 1 << k)};
+        Ext z = point ? powers.at[1][k] : powers.at[0][k];
+        sum = add(sum, mul(z, other));
+    }
+    if (!lane)
+        out[dst] = sum;
 }
 
 static int evaluate_many(ZkholContext* ctx, const U* const* columns, size_t width, size_t n,
                          const U* points, size_t count, U* out, uint64_t id) {
-    if (id && id != ctx->aux_id)
+    const auto* main = ctx->find_main(id);
+    if (id && !main && id != ctx->aux_id)
         return -1;
-    if (id && (ctx->aux_rows != 4 * n || ctx->aux_width != width))
+    const size_t offset = main ? main->offset : ctx->aux_offset;
+    if (id && ((main ? main->rows : ctx->aux_rows) != 4 * n ||
+               (main ? main->width : ctx->aux_width) != width))
         return cudaErrorInvalidValue;
     static_assert(THREADS == 128, "seven reduction stages");
     if (n < THREADS || n > (1u << 27) || !width || width > UINT32_MAX / n || !count || count > 2)
@@ -304,12 +374,12 @@ static int evaluate_many(ZkholContext* ctx, const U* const* columns, size_t widt
         // Ping-pong the two reduction buffers below the trace matrices.
         const size_t first_words = width * (id ? 4 * groups * count : n);
         const size_t words = first_words + width * 4 * groups * count;
-        if (id && words > ctx->aux_offset)
+        if (id && words > offset)
             return cudaErrorInvalidValue;
         CHECK(ctx->reserve(words));
         const U* input = ctx->pool;
         if (id)
-            input += ctx->aux_offset + (width + 16) * ctx->aux_rows;
+            input += offset + (width + 16) * 4 * n;
         else
             CHECK(upload_columns(ctx, ctx->pool, columns, width, n, n));
         Ext z[2] = {read_ext(points), count == 2 ? read_ext(points + 4) : Ext{}};
@@ -325,11 +395,12 @@ static int evaluate_many(ZkholContext* ctx, const U* const* columns, size_t widt
                     z[j] = mul(z[j], z[j]);
                 }
             }
-            dim3 grid(width * groups, count);
+            U jobs = width * groups;
+            dim3 grid(blocks(jobs, THREADS / 32), count);
             if (first)
-                evaluate<<<grid, THREADS, 0, stream>>>(input, dst, length, groups, powers, true);
+                evaluate<<<grid, THREADS, 0, stream>>>(input, dst, length, groups, powers, true, jobs);
             else
-                evaluate<<<grid, THREADS, 0, stream>>>(tmp, dst, length, groups, powers, false);
+                evaluate<<<grid, THREADS, 0, stream>>>(tmp, dst, length, groups, powers, false, jobs);
             CHECK(cudaGetLastError());
             if (groups == 1)
                 break;
@@ -370,15 +441,7 @@ int zkhol_cuda_interpolate(ZkholContext* ctx, const U* in, size_t n, const U* co
         U* data = ctx->pool;
         U* scratch = data + 4 * n;
         CHECK(cudaMemcpyAsync(scratch, in, n * sizeof(Ext), cudaMemcpyHostToDevice, stream));
-        unpack<<<blocks(n), THREADS, 0, stream>>>(reinterpret_cast<Ext*>(scratch), data, n);
-        CHECK(cudaGetLastError());
-        CHECK(transform(stream, data, n, n, 4, scratch, inv, ctx->early[0]));
-        scale_rows<<<blocks(4 * n), THREADS, 0, stream>>>(data, n, n, 4, inv_n, nullptr);
-        CHECK(cudaGetLastError());
-        CHECK(cudaMemcpyAsync(scratch, powers, n * 4, cudaMemcpyHostToDevice, stream));
-        scale_rows<<<blocks(4 * n), THREADS, 0, stream>>>(data, n, n, 4, 0, scratch);
-        CHECK(cudaGetLastError());
-        return download(ctx, out, data, 4, n, n);
+        return enqueue_interpolate(ctx, n, inv, inv_n, powers, out);
     });
 }
 
@@ -489,10 +552,12 @@ __global__ void gather_aux(const U* matrix, U rows, U width, U depth, const U* i
 int zkhol_cuda_aux_open(ZkholContext* ctx, uint64_t id, size_t rows, size_t width, size_t count,
                         const U* indices, U* out) {
     const bool quotient = ctx->quotient_id == id;
-    if (!id || (!quotient && ctx->aux_id != id))
+    const auto* main = ctx->find_main(id);
+    if (!id || (!quotient && !main && ctx->aux_id != id))
         return -1;
-    const size_t offset = quotient ? ctx->quotient_offset : ctx->aux_offset;
-    if ((quotient ? 12 : ctx->aux_width) != width || ctx->aux_rows != rows || !count || count > 256)
+    const size_t offset = main ? main->offset : quotient ? ctx->quotient_offset : ctx->aux_offset;
+    if ((main ? main->width : quotient ? 12 : ctx->aux_width) != width ||
+        (main ? main->rows : ctx->aux_rows) != rows || !count || count > 256)
         return cudaErrorInvalidValue;
     unsigned depth = 0;
     for (size_t n = rows; n > 1; n >>= 1)

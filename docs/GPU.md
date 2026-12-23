@@ -39,10 +39,10 @@ Check `active_cuda_device` in the hardware report. The `eligible` flag describes
 
 | Stage | Device work | Host work |
 | --- | --- | --- |
-| Commitments | Inverse NTT, coset scaling, padding, forward NTT, Poseidon2 row hashes and Merkle layers | Keep main matrices for openings. Large auxiliary and quotient matrices can remain on the device. A request for just the root transfers one digest. |
+| Commitments | Inverse NTT, coset scaling, padding, forward NTT, Poseidon2 row hashes and Merkle layers | Absorb one root per commitment. Main, auxiliary and quotient matrices can stay in VRAM until query extraction. |
 | LogUp | Evaluate slots, invert denominators, sum rows and compute the exclusive prefix with a hierarchical scan | Gather AST digests from the DAG. Read the total. The fused path also returns the auxiliary root. |
 | AIR and quotient | Evaluate constraints on the coset. Interpolate the four coordinates and undo the coset shift. | Check the degree bound and split coefficients into chunks. |
-| OOD and DEEP | Evaluate both points in one pass over the coefficients. Reuse resident auxiliary coefficients. Evaluate both DEEP fractions per row. | Derive challenges and compute the common weights and weighted opening sums. |
+| OOD and DEEP | Evaluate both points in one pass over the coefficients. Reuse resident main and auxiliary coefficients. Evaluate both DEEP fractions per row. | Derive challenges and compute the common weights and weighted opening sums. |
 | FRI | Commit and fold large layers. Gather values and authentication paths in query order. | Absorb roots, sample challenges, finish small layers and assemble openings. |
 
 Cargo generates kernels for all 17 chip types from the Rust `AirField` formulas in `zkhol-ir`. It also generates Poseidon2 constants from the Rust parameters. The two backends share NTT plans and use canonical BabyBear and Ext4 coordinates.
@@ -55,7 +55,11 @@ A single block builds the last Merkle levels once the parent count reaches 128. 
 
 The scheduler tries LogUp and OOD jobs from 256 rows, transforms and coset jobs from 1024 extended rows, and FRI folds from 1024 input values. Standalone vector operations start at 262144 elements. Each runtime owns one nonblocking stream and one reusable allocation. The pool grows up to 75% of free VRAM at initialization. The counter excludes driver memory. The backend can reserve up to 1/128 of the host RAM target, capped at 4 MiB, for pinned transfers. It packs short columns into batches. If the reservation or allocation fails, it copies columns separately. All jobs drain pending transfers before returning.
 
-For full in-memory matrices, AIR can place the extended trace at the end of the device pool. DEEP reuses it only while the same immutable columns remain in the same order. Overlapping jobs invalidate the entry before writing. The CPU keeps the original inputs for retries.
+Before the first commitment, the scheduler plans storage for large main tables in canonical order. Each selected table has at least 16,384 extended rows and a 4× extension. The plan leaves room for the initial transforms, the active chip and its query buffers. It also reserves space for all later cached main tables. After query extraction, a later chip can overwrite earlier slots with scratch data. The first upload allocates the planned region in the existing pool. The runtime tracks up to 64 main slots. Remaining tables use the host cache or streaming path.
+
+Each selected main table needs `(width + 16) × extended_rows + 2 × width × input_rows` field elements. A single upload supplies the original evaluations. The inverse NTT runs on a device copy. Only the root returns to the host before global challenge sampling. LogUp reads the original evaluations. AIR and DEEP read the extended columns at their original address. OOD reads the coefficients. The GPU gathers the requested rows and sibling paths in query order.
+
+Each cached region has a generation ID. Writes invalidate overlapping generations. A pool replacement invalidates all of them. Host inputs and the RAM allowance for a full retry remain available. If a chip needs an SSD mode, it uses that mode's normal memory limit and rebuilds the main commitment. The prover checks the main root against the root used in the global transcript.
 
 At 8192 or more input values, FRI tries to keep its large layers and trees in VRAM. The pool must fit 160 bytes per input value plus the query indices and packed openings. The GPU sends one root per round, then a small layer to the CPU. Its length is 16 times the SM count, rounded up to a power of two and limited to 512 through 4096. The CPU finishes the remaining folds and samples indices over the original domain. The GPU sends only the requested pairs and paths. The prover commits the trial transcript after a successful transfer. If the pool is too small, the prover can still use individual GPU commitments and folds.
 
@@ -63,17 +67,22 @@ In SSD mode the host writes bounded batches of extended columns and updates the 
 
 For at least 16,384 extended rows, an in-memory chip can fuse LogUp with the auxiliary commitment. The scan writes slots and prefix columns directly into the buffer for the inverse NTT. This avoids downloading them and uploading the same data again. The `logup_commit` interval includes both stages. On the separate path, add the `logup` and `aux_commit` intervals for comparison.
 
-The device pool has the following layout when the whole working set fits. Offsets count field elements.
+For a resident auxiliary commitment, AIR writes four packed coordinates per row into the upper half of an eight-column buffer. Interpolation unpacks into the lower half, then uses the upper half for scratch. Only the interpolated coefficients return to the host for the full degree check. The `air_interpolate` interval includes both operations and setup of the coset powers. On the separate path, `air` measures evaluation and `quotient` includes interpolation.
+
+For OOD evaluation, each warp reads 128 coefficients in four contiguous groups of 32. Each lane combines four values with powers of the evaluation point. Five shuffle steps combine the partial sums. The reduction repeats on the group outputs until one value remains per column and point.
+
+The following regions share the device pool. Offsets count field elements.
 
 | Region in address order | Lifetime |
 | --- | --- |
 | Shared scratch | Interpolation, OOD reductions, DEEP output and FRI use it in sequence. |
 | Quotient LDE and Merkle tree | After the host checks the degree bound, the GPU commits the 12 chunk columns. DEEP reads the LDE. Query extraction reads the rows and paths. |
-| Main LDE | AIR uploads the columns and DEEP reuses them. |
+| Optional main LDE | For a host commitment, AIR uploads the columns and DEEP reuses them. |
 | Auxiliary LDE and Merkle tree | AIR, DEEP and query extraction share this commitment. |
 | Auxiliary coefficients | LogUp writes the evaluations. The inverse NTT overwrites them. OOD reads the coefficients. |
+| Current and later main slots | Each slot contains the LDE, tree, coefficients and original trace. |
 
-If the quotient region does not fit, the scheduler can still retain the auxiliary commitment and use host storage for the quotient. Separate generation IDs protect both regions. An overlapping write invalidates the affected generation. Replacement of an auxiliary commitment also invalidates its quotient. If a required generation is lost, the prover retries that chip on the CPU from the immutable source columns. The host still holds the main commitment across the global challenge barrier and checks the quotient degree before committing any chunks.
+If the quotient region does not fit, the scheduler can still retain the auxiliary commitment and use host storage for the quotient. Separate generation IDs protect both regions. An overlapping write invalidates the affected generation. Replacement of an auxiliary commitment also invalidates its quotient. If a required generation is lost, the prover retries that chip on the CPU from the immutable source columns. The host checks the quotient degree before committing any chunks.
 
 Under normal memory pressure, one Rayon task can prepare the next resident chip's AST digest columns with a separate RAM reservation.
 
@@ -90,7 +99,7 @@ cargo test --locked --release -p zkhol-cli --features cuda --test cuda -- --igno
 python3 scripts/compare_cuda.py target/release/zkhol --steps 4096 --runs 5
 ```
 
-The backend diagnostics open CUDA device 0 directly. They check all chip types against scalar formulas, including transition windows, inactive slots and partial scan blocks. They also check field boundary values, two-point evaluation, transforms, commitments, trace invalidation, duplicate queries, CPU retry and pool accounting. The FRI test compares all rounds and the final transcript with the CPU for 1, 24 and 256 queries. The SSD test compares both streaming modes with a resident CPU proof and checks rejection of an invalid trace. The CLI test uses one Rayon worker to exercise each CUDA stage, compares complete proof files byte for byte and verifies both against a separately exported statement.
+The backend diagnostics open CUDA device 0 directly. They check all chip types against scalar formulas, including transition windows, inactive slots and partial scan blocks. They also check field boundary values, two-point evaluation, transforms, commitments, trace invalidation, duplicate queries, CPU retry and pool accounting. The FRI test compares all rounds and the final transcript with the CPU for 1, 24 and 256 queries. The main cache tests cover slot replacement, pool pressure, duplicate queries, CPU retry and rejection of invalid AIR input on the fused path. The SSD test compares both streaming modes with a resident CPU proof and checks rejection of an invalid trace. The CLI test uses one Rayon worker to exercise each CUDA stage, compares complete proof files byte for byte and verifies both against a separately exported statement.
 
 The benchmark alternates CPU and CUDA runs of the same binary. To compare two CUDA builds on one device, add `--baseline /path/to/previous/zkhol`. Use the same environment for both binaries. The script discards one warm-up per mode and reports the median proving time and the ratio of the reference time to the new CUDA time. It rejects missing commitments, CUDA errors and changes to the segment count. Proving time excludes initialization and verification.
 

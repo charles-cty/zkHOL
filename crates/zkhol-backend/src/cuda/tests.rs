@@ -565,7 +565,7 @@ fn fused_logup_and_quotient_match_separate_jobs() {
         beta,
     };
     let (resident, sum) = gpu
-        .try_logup_commit(&batch, &inverse, &forward, &powers)
+        .try_logup_commit(None, &batch, &inverse, &forward, &powers)
         .unwrap();
     assert_eq!(sum, total);
     assert_eq!(resident.root, expected.root);
@@ -662,4 +662,78 @@ fn compact_lde_and_radix_tails_match_cpu() {
             .unwrap();
         assert_eq!(got.columns, expected, "log_n = {log_n}");
     }
+}
+
+#[test]
+#[ignore = "requires a CUDA device"]
+fn main_slots_survive_the_barrier_and_reject_stale_generations() {
+    let mut gpu = CudaBackend::open(0, 1 << 30).unwrap();
+    let chip = ChipKind::EqTable;
+    let n = 4096;
+    let rows = n * 4;
+    let inverse = NttPlan::new(12);
+    let forward = NttPlan::new(14);
+    let shift = F::new(GENERATOR);
+    let powers: Vec<_> = std::iter::successors(Some(F::ONE), |&x| Some(x * shift))
+        .take(n)
+        .collect();
+    let cols = matrix(chip.num_cols(), n);
+    let input: Vec<_> = cols.iter().map(Vec::as_slice).collect();
+    let expected = CpuSimdBackend.coset_lde_columns(&input, 4, shift);
+    let nodes = CpuSimdBackend.commit_matrix(&expected);
+    let tables = [(chip, n), (chip, n)];
+    let mut slots = gpu.plan_main(&tables).into_iter().flatten();
+    let first_slot = slots.next().unwrap();
+    let second_slot = slots.next().unwrap();
+    let required = second_slot.pool_words;
+    assert!(first_slot.offset < second_slot.offset);
+    let commit = |slot| {
+        gpu.try_commit_main(slot, &input, &inverse, &forward, &powers)
+            .unwrap()
+    };
+    let first = commit(first_slot);
+    let second = commit(second_slot);
+    assert_eq!(first.root, nodes[1]);
+    let points = [challenge(5), challenge(6)];
+    let mut coeffs = cols.clone();
+    for col in &mut coeffs {
+        inverse.inverse(col);
+    }
+    let (a, b) = gpu.try_evaluate_main(&first, points).unwrap();
+    assert_eq!(
+        a,
+        zkhol_field::ntt::evaluate_columns(&coeffs, points[0], false)
+    );
+    assert_eq!(
+        b,
+        zkhol_field::ntt::evaluate_columns(&coeffs, points[1], false)
+    );
+    let indices = [rows - 1, 0, rows / 2 + 1, 0];
+    let openings = gpu.try_open_main(&first, &indices).unwrap();
+    assert_eq!(openings.len(), indices.len());
+    for ((row, path), i) in openings.into_iter().zip(indices) {
+        assert_eq!(row, expected.iter().map(|c| c[i]).collect::<Vec<_>>());
+        assert_eq!(path.len(), 14);
+        for (level, sibling) in path.iter().enumerate() {
+            assert_eq!(*sibling, nodes[((rows + i) >> level) ^ 1]);
+        }
+    }
+    assert!(gpu.try_open_main(&first, &[rows]).is_none());
+
+    // Replace just the first slot, preserving the second generation.
+    let replacement = commit(gpu.plan_main(&tables).remove(0).unwrap());
+    assert!(gpu.try_open_main(&first, &indices).is_none());
+    assert!(gpu.try_evaluate_main(&first, points).is_none());
+    assert!(gpu.try_open_main(&second, &indices).is_some());
+    assert!(gpu.try_open_main(&replacement, &indices).is_some());
+    gpu.commit_matrix(&matrix(required.div_ceil(rows), rows));
+    assert!(gpu.try_open_main(&replacement, &indices).is_none());
+    assert!(gpu.try_open_main(&second, &indices).is_none());
+    assert_eq!(gpu.gpu_stats().failures, 0);
+
+    // The plan must fall back per table when the last slot does not fit.
+    gpu.budget = MemoryBudget::new(1 << 30, (required * 4 - 4) as u64);
+    let plan = gpu.plan_main(&tables);
+    assert!(plan[0].is_some() && plan[1].is_none());
+    assert!(plan[0].as_ref().unwrap().pool_words < required);
 }

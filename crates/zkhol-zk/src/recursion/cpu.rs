@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     schedule::Cost,
-    stark::{Commitment, Plans, StreamMode, prove_prepared},
+    stark::{Commitment, Plans, Prepared, StreamMode, prove_prepared},
 };
 use rayon::prelude::*;
 use std::{collections::BTreeMap, sync::Arc};
@@ -33,6 +33,7 @@ struct Entry {
     root: Digest,
     cost: Cost,
     cached: Option<(Commitment, Reservation)>,
+    device: Option<zkhol_backend::engine::ResidentMain>,
     proof: Reservation,
     prefetched: Option<(Vec<Vec<BabyBear>>, Reservation)>,
 }
@@ -141,11 +142,24 @@ pub(super) fn prove(
             }
         }
     }
+    let mut slots = if cfg.blowup == 4 && rt.plan.active_cuda_device.is_some() {
+        let tables: Vec<_> = ir
+            .segments
+            .iter()
+            .flat_map(|seg| &seg.tables)
+            .map(|(chip, table)| (*chip, table.num_rows()))
+            .collect();
+        rt.backend.plan_main(&tables)
+    } else {
+        Vec::new()
+    }
+    .into_iter();
     // Commit in canonical order. Keep only optional state that leaves room
     // for a full proof. When a commitment will not be cached, use the zero-SSD
     // streaming root path so we never write and immediately delete LDE files.
     for seg in &mut ir.segments {
         for (chip, tbl) in &mut seg.tables {
+            let slot = slots.next().flatten();
             let was_spilled = tbl.is_spilled();
             if was_spilled {
                 let need = tbl.reload_bytes() + largest;
@@ -172,7 +186,13 @@ pub(super) fn prove(
                 )
                 && rt.budget.available() >= cost.main + largest + digest_bytes;
             let cols = tbl.all_col_slices().unwrap();
-            let (root, cached) = if want_cache {
+            let device = slot.and_then(|slot| {
+                rt.backend
+                    .try_commit_main(slot, &cols, &p.n, &p.lde, &p.powers)
+            });
+            let (root, cached) = if let Some(main) = &device {
+                (main.root, None)
+            } else if want_cache {
                 match rt.budget.try_reserve(cost.main, chip.name()) {
                     Ok(permit) => {
                         let main = p.commit_slices(&cols, rt.backend.as_ref(), None, 1)?;
@@ -201,6 +221,7 @@ pub(super) fn prove(
                 root,
                 cost,
                 cached,
+                device,
                 proof,
                 prefetched: None,
             }));
@@ -228,13 +249,18 @@ pub(super) fn prove(
 
     if profile {
         eprintln!(
-            "{} main commitments {:.2} ms, {} cached, {} NTT plans",
+            "{} main commitments {:.2} ms, {} cached, {} device, {} NTT plans",
             rt.backend.name(),
             start.elapsed().as_secs_f64() * 1000.,
             entries
                 .iter()
                 .flatten()
                 .filter(|e| e.cached.is_some())
+                .count(),
+            entries
+                .iter()
+                .flatten()
+                .filter(|e| e.device.is_some())
                 .count(),
             plans.len()
         );
@@ -341,7 +367,17 @@ pub(super) fn prove(
             Admission,
         )| {
             let began = std::time::Instant::now();
-            let (main, _cached_permit) = entry.cached.take().unzip();
+            let (host, _cached_permit) = entry.cached.take().unzip();
+            // Reserve the full host fallback even for a resident main. The
+            // streamed modes reconstruct it within their own smaller budget.
+            let main = host.map(Prepared::Host).or_else(|| {
+                if mode == StreamMode::None {
+                    entry.device.take().map(Prepared::Device)
+                } else {
+                    None
+                }
+            });
+            let cached = main.is_some();
             let cols = table.all_col_slices().unwrap();
             let proof = prove_prepared(
                 *kind,
@@ -372,7 +408,7 @@ pub(super) fn prove(
                     rt.backend.name(),
                     kind.name(),
                     table.num_rows(),
-                    _cached_permit.is_some(),
+                    cached,
                     mode,
                     began.elapsed().as_secs_f64() * 1000.
                 );
