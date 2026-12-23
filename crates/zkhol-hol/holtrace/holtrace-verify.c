@@ -1334,32 +1334,9 @@ static void hypotheses_sort(vector_term_ptr *h)
 
 // ===== name->num dictionaries
 
-// allows only append, not overwriting or removing old entries
-// -1 is reserved for "not found"
-// XXX speed: maybe use faster associative array
-
-typedef struct {
-  // for one->3, two->1, three->4, four->1:
-  vector_str names; // one two three four
-  vector_num results; // 3 1 4 1
-} dict;
-
-static num dict_lookup(dict *d,str name)
-{
-  num len = vector_str_len(&d->names);
-  for (num i = 0;i < len;++i) {
-    str dname = vector_str_read(&d->names,i);
-    if (str_eq(dname,name))
-      return vector_num_read(&d->results,i);
-  }
-  return -1;
-}
-
-static void dict_add(dict *d,str name,num result)
-{
-  vector_str_append(&d->names,name);
-  vector_num_append(&d->results,result);
-}
+// Keep offsets into str_collection. Its allocation can move during parsing.
+// Declaration handlers reject duplicate names before insertion.
+#include "dict.h"
 
 static dict absname2typedef_dict;
 static num absname2typedef(str s) { return dict_lookup(&absname2typedef_dict,s); }

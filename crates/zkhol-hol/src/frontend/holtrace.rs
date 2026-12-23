@@ -67,7 +67,8 @@ impl<'a> Names<'a> {
         let mut last_axiom = None;
         let mut seen = HashSet::new();
         let mut count = 0;
-        for (i, line) in src.lines().enumerate().skip(1) {
+        // The C checker has already enforced LF and printable ASCII.
+        for (i, line) in src.split_terminator('\n').enumerate().skip(1) {
             let tag = line.as_bytes()[0];
             if tag.is_ascii_uppercase() {
                 last_axiom = (tag == b'X').then_some(i);
@@ -315,20 +316,25 @@ pub fn import_holtrace(
         return Err(error("expected HOLTrace 1 followed by LF"));
     }
     let tools = tools::Tools::new()?;
+    let profile = std::env::var_os("ZKHOL_PROFILE").is_some();
+    let start = std::time::Instant::now();
     tools.verify(src)?;
+    let verified = std::time::Instant::now();
     let pruned;
-    let mut names = Names::read(src, requested)?;
     let src = if requested.is_empty() {
         src
     } else {
+        // Reject duplicate names even if pruning would discard one of them.
+        Names::read(src, requested)?;
         pruned = tools.prune(src, requested)?;
         tools.verify(&pruned)?;
-        names = Names::read(&pruned, requested)?;
         &pruned
     };
+    let selected_at = std::time::Instant::now();
+    let names = Names::read(src, requested)?;
 
     let mut replay = Replay::default();
-    for (i, line) in src.lines().enumerate().skip(1) {
+    for (i, line) in src.split_terminator('\n').enumerate().skip(1) {
         replay
             .line(k, line, i, &names)
             .map_err(|e| error(format!("HOLTrace line {}: {e}", i + 1)))?;
@@ -336,9 +342,10 @@ pub fn import_holtrace(
     let mut named_theorems = HashMap::new();
     let mut exported_theorems = Vec::new();
     let mut exported = HashSet::new();
+    let selected: HashSet<_> = requested.iter().map(String::as_str).collect();
     for (name, index) in names.entries {
         let mut id = replay.thms[index];
-        if requested.is_empty() || requested.iter().any(|n| n == name) {
+        if selected.is_empty() || selected.contains(name) {
             // The public lookup consumes one proof row per exported name.
             if !exported.insert(id) {
                 id = k.rule_inst(&HashMap::new(), id)?;
@@ -353,6 +360,14 @@ pub fn import_holtrace(
             .last()
             .ok_or_else(|| error("HOLTrace contains no theorems"))?;
         exported_theorems.push((format!("HOLTRACE_{}", replay.thms.len() - 1), *id));
+    }
+    if profile {
+        eprintln!(
+            "[HOLTrace] Verify {:.2} ms | Select and recheck {:.2} ms | Replay {:.2} ms",
+            (verified - start).as_secs_f64() * 1000.0,
+            (selected_at - verified).as_secs_f64() * 1000.0,
+            selected_at.elapsed().as_secs_f64() * 1000.0,
+        );
     }
     Ok(ScriptResult {
         named_theorems,

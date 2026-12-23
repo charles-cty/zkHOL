@@ -158,11 +158,22 @@ pub(crate) fn count(segment: &IrSegment, reads: &mut Reads) {
         if slot_count(*k) == 0 {
             continue;
         }
+        let columns = t.all_col_slices().unwrap();
+        let mut r = vec![Ext4::ZERO; columns.len()];
         for i in 0..t.num_rows() {
-            if t.col_slice(0).unwrap()[i].is_zero() {
+            if columns[0][i].is_zero() {
                 break;
             }
-            let r: Vec<_> = t.get_row(i).into_iter().map(Ext4::from_base).collect();
+            // Only term and type instantiations emit semantic reads on this chip.
+            if *k == K::SubstTable
+                && columns[crate::subst_cols::K_TSUB][i].is_zero()
+                && columns[crate::subst_cols::K_TINST][i].is_zero()
+            {
+                continue;
+            }
+            for (value, col) in r.iter_mut().zip(&columns) {
+                *value = Ext4::from_base(col[i]);
+            }
             links(*k, &r, &mut |bus, g, v, flow| {
                 if matches!(flow, Flow::Read)
                     && !g.is_zero()
@@ -207,11 +218,14 @@ pub(crate) fn plan(first: &mut IrSegment, mut reads: Reads) {
         ) {
             continue;
         }
+        let mut r = vec![Ext4::ZERO; t.num_cols()];
         for i in 0..t.num_rows() {
             if t.col_slice(0).unwrap()[i].is_zero() {
                 break;
             }
-            let r: Vec<_> = t.get_row(i).into_iter().map(Ext4::from_base).collect();
+            for (j, value) in r.iter_mut().enumerate() {
+                *value = Ext4::from_base(t.col_slice(j).unwrap()[i]);
+            }
             let mut put = |bus, g: Ext4, v: &[Ext4], flow| {
                 if let Flow::Write(col) = flow
                     && !g.is_zero()

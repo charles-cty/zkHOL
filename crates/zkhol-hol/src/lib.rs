@@ -27,6 +27,28 @@ mod tests {
     use smallvec::SmallVec;
 
     #[test]
+    fn free_variable_unions_keep_canonical_fingerprints() {
+        let mut k = HolKernel::new();
+        let ty = k.types.ty_bool;
+        let [x, y, z] = ["x", "y", "z"].map(|name| k.terms.mk_fvar(name, ty));
+        let mut eq = |a, b| k.terms.mk_eq(a, b, &mut k.types, &k.sorts).unwrap();
+        let xy = eq(x, y);
+        let yz = eq(y, z);
+        let all = eq(xy, yz);
+        let reverse = eq(yz, xy);
+        let subset = eq(xy, all);
+        let superset = eq(all, yz);
+        let same = eq(all, all);
+        let expected = k.terms.meta(all);
+        assert_eq!(expected.free_vars.len(), 3);
+        for term in [reverse, subset, superset, same] {
+            let actual = k.terms.meta(term);
+            assert_eq!(actual.free_vars, expected.free_vars);
+            assert_eq!(actual.fv_fingerprint, expected.fv_fingerprint);
+        }
+    }
+
+    #[test]
     fn test_alpha_equivalence_and_beta() {
         let mut k = HolKernel::new();
         let ty_num = k.types.ty_num;

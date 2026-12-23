@@ -33,6 +33,18 @@ The CLI recognizes the `.50` extension and the `HOLTrace 1` header. Use `--forma
 
 Use trusted input or an isolated VM. Upstream classifies [the C checker](https://holtrace.cr.yp.to/verify.html) and [pruner](https://holtrace.cr.yp.to/prune.html) as experimental tools. The CLI runs them in separate processes from a private temporary directory. This requires a writable temporary directory that permits execution. The processes have their own memory usage outside the prover's table budget. Leave enough RAM for the C tools to read the full input. Selection reduces the size of the Rust DAG and STARK workload.
 
+## Measure preprocessing
+
+Set `ZKHOL_PROFILE=1` to print elapsed times to standard error on either backend.
+
+```bash
+ZKHOL_PROFILE=1 target/release/zkhol prove hol_lib.50 --theorem PAIR_EQ -o pair.zkhol
+```
+
+The HOLTrace report breaks down the import time into full C verification, selection and recheck, and HOL+ replay. The selection interval includes validation of the original names. The CLI report includes import, optional compute witness generation, lowering, proving and finalization. Lowering includes segment planning and release of the kernel. Finalization includes release of the tables and writing the certificate. Input file reading and runtime setup precede these intervals.
+
+For repeated runs with the same selection, you can keep a checked, pruned `.50` file. Pin the statement against the original library and use the same theorem names to select exports. The importer checks every supplied file on each run.
+
 ## Library regression
 
 Use the [upstream library](https://holtrace.cr.yp.to/hol_lib.50.zst) with SHA-256 digest `75add4792ada5385bd7b06e2495c070565fa3f6ce2b2e6bffe1a429429e33bc9` for the compressed file.

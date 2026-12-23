@@ -43,13 +43,27 @@ impl Tools {
     }
 
     fn run(&self, tool: &str, src: &str, names: &[String]) -> Result<Vec<u8>, HolError> {
-        let mut child = Command::new(self.path(tool))
-            .args(names)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(io_error)?;
+        // A concurrent fork can briefly retain the writer until exec closes it.
+        // Retry only this spawn error. Never repeat a checker verdict.
+        let mut delays = [1, 2, 4, 8, 16, 32].into_iter();
+        let mut child = loop {
+            match Command::new(self.path(tool))
+                .args(names)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+            {
+                Ok(child) => break child,
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    let Some(ms) = delays.next() else {
+                        return Err(io_error(e));
+                    };
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                }
+                Err(e) => return Err(io_error(e)),
+            }
+        };
         // Both tools read the complete input before writing output.
         let sent = child.stdin.take().unwrap().write_all(src.as_bytes());
         let output = child.wait_with_output().map_err(io_error)?;

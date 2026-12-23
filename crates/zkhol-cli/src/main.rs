@@ -228,6 +228,7 @@ fn main() -> Result<()> {
 
             drop(src);
             drop(_source);
+            let imported = Instant::now();
             let mut compute_traces = Vec::new();
             if let Some(spec) = compute {
                 let (thm_name, thm_id, trace) = run_compute_spec(&mut kernel, &spec, 1)?;
@@ -251,6 +252,7 @@ fn main() -> Result<()> {
                 return Ok(());
             }
             let rt = rt.unwrap();
+            let lowering = Instant::now();
             let fri_cfg = FriConfig {
                 blowup: 4,
                 num_queries: queries,
@@ -271,18 +273,12 @@ fn main() -> Result<()> {
             )?;
             drop(kernel);
             drop(compute_traces);
-            {
-                let _scratch = rt
-                    .budget
-                    .try_reserve(ir.digest_bytes() + (2 << 20), "bus conservation")?;
-                anyhow::ensure!(
-                    ir.check_bus_conservation(Some(&rt.ssd))?,
-                    "internal error: LogUp bus conservation violated"
-                );
-            }
+            // The prover checks the global lookup balance with the transcript
+            // challenges. A separate diagnostic pass would read every table twice.
             let t_prove = Instant::now();
             let proof = prove_zkhol_program(&mut ir, fri_cfg, &rt)?;
-            let prove_ms = t_prove.elapsed().as_secs_f64() * 1000.0;
+            let proved = Instant::now();
+            let prove_ms = (proved - t_prove).as_secs_f64() * 1000.0;
 
             drop(ir);
             let dir = output
@@ -294,6 +290,16 @@ fn main() -> Result<()> {
                 zkhol_verifier::encode_into(&proof, std::io::BufWriter::new(tmp.as_file_mut()))?;
             tmp.persist(&output)
                 .with_context(|| format!("failed to write {}", output.display()))?;
+            if std::env::var_os("ZKHOL_PROFILE").is_some() {
+                eprintln!(
+                    "[zkHOL] Import {:.2} ms | Compute witness {:.2} ms | Lowering {:.2} ms | Prove {:.2} ms | Finalize {:.2} ms",
+                    (imported - t0).as_secs_f64() * 1000.0,
+                    (lowering - imported).as_secs_f64() * 1000.0,
+                    (t_prove - lowering).as_secs_f64() * 1000.0,
+                    prove_ms,
+                    proved.elapsed().as_secs_f64() * 1000.0,
+                );
+            }
             memory_report(&rt);
             println!(
                 "[zkHOL] Proved {} HOL+ steps ({} compute steps, {} segments) in {:.2} ms (total {:.2} ms)",
@@ -409,7 +415,6 @@ fn run_demo(fib_n: u32, ram_budget_mb: Option<u64>) -> Result<()> {
         Some(&rt.ssd),
     )?;
     drop(kernel);
-    anyhow::ensure!(ir.check_bus_conservation(Some(&rt.ssd))?);
 
     let t_p = Instant::now();
     let proof = prove_zkhol_program(&mut ir, FriConfig::default(), &rt)?;

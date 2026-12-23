@@ -12,8 +12,13 @@ Local changes for integration include the following.
 
 - `io.c` replaces upstream `in.c` and `out.c` with binary standard I/O for pipes.
 - `vector.h` uses `realloc` after the upstream size check for C17 portability.
+  It clears gaps on sparse writes. Appends overwrite their own slots, and
+  truncation makes discarded slots inaccessible to reads.
 - The pruner permits a declaration after a case label in C17. The verifier
   uses a portable unused-parameter annotation on MSVC.
+- Both tools use `dict.h` to index names and compare complete keys on hash
+  collisions. The verifier stores offsets into its string buffer. The pruner
+  indexes definitions and requested theorem names in the input and arguments.
 - The verifier rejects missing numeric digits and extra arguments on `;`
   before any pruning. Whitespace at the ends of source lines was removed.
 

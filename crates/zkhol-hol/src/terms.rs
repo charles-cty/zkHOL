@@ -251,13 +251,38 @@ impl TermDag {
             TermKey::BVar { .. } | TermKey::Const { .. } => Vec::new(),
             TermKey::FVar { name_id, ty } => vec![(name_id, ty)],
             TermKey::Comb { func, arg, .. } => {
-                let mut v = self.dag.get_meta(func).free_vars.clone();
-                v.extend_from_slice(&self.dag.get_meta(arg).free_vars);
-                v.sort_unstable();
-                v.dedup();
+                let f = self.dag.get_meta(func);
+                let x = self.dag.get_meta(arg);
+                if f.free_vars.is_empty() {
+                    return x.clone();
+                }
+                if x.free_vars.is_empty() || f.free_vars == x.free_vars {
+                    return f.clone();
+                }
+                // Merge the sorted sets. If one contains the other, its
+                // fingerprint already covers the complete result.
+                let mut v = Vec::with_capacity(f.free_vars.len() + x.free_vars.len());
+                let (mut left, mut right) = (&f.free_vars[..], &x.free_vars[..]);
+                while let (Some(&a), Some(&b)) = (left.first(), right.first()) {
+                    v.push(a.min(b));
+                    if a <= b {
+                        left = &left[1..];
+                    }
+                    if b <= a {
+                        right = &right[1..];
+                    }
+                }
+                v.extend_from_slice(left);
+                v.extend_from_slice(right);
+                if v.len() == f.free_vars.len() {
+                    return f.clone();
+                }
+                if v.len() == x.free_vars.len() {
+                    return x.clone();
+                }
                 v
             }
-            TermKey::Abs { body, .. } => self.dag.get_meta(body).free_vars.clone(),
+            TermKey::Abs { body, .. } => return self.dag.get_meta(body).clone(),
         };
         fvs.shrink_to_fit();
         let fv_fingerprint = if fvs.is_empty() {

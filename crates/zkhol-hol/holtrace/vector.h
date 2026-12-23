@@ -37,7 +37,6 @@
     VECTOR_newdata = realloc(VECTOR_v->VECTOR_data,VECTOR_n*sizeof(X)); \
     if (!VECTOR_newdata) abort(); \
     VECTOR_v->VECTOR_data = VECTOR_newdata; \
-    memset(VECTOR_v->VECTOR_data+VECTOR_v->VECTOR_allocated,0,sizeof(X)*(VECTOR_n-VECTOR_v->VECTOR_allocated)); \
     VECTOR_v->VECTOR_allocated = VECTOR_n; \
   } \
   \
@@ -56,13 +55,15 @@
     if (VECTOR_pos < 0) abort(); \
     if ((unsigned long long) VECTOR_pos >= (1LL<<(8*sizeof(size_t)-3))/sizeof(X)) abort(); \
     vector_##X##_allocate(VECTOR_v,VECTOR_pos+1); \
+    /* Only gaps in sparse writes become visible without an assignment. */ \
+    if (VECTOR_pos > VECTOR_v->VECTOR_len) \
+      memset(VECTOR_v->VECTOR_data+VECTOR_v->VECTOR_len,0,sizeof(X)*(VECTOR_pos-VECTOR_v->VECTOR_len)); \
     if (VECTOR_pos >= VECTOR_v->VECTOR_len) VECTOR_v->VECTOR_len = VECTOR_pos+1; \
     VECTOR_v->VECTOR_data[VECTOR_pos] = VECTOR_x; \
   } \
   prefix void vector_##X##_trunc(vector_##X *VECTOR_v,long long VECTOR_n) \
   { \
     if (VECTOR_v->VECTOR_len > VECTOR_n) { \
-      memset(VECTOR_v->VECTOR_data+VECTOR_n,0,(VECTOR_v->VECTOR_len-VECTOR_n)*sizeof(X)); \
       VECTOR_v->VECTOR_len = VECTOR_n; \
     } \
   } \

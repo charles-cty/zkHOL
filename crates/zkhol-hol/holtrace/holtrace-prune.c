@@ -168,11 +168,35 @@ static vector_num name2pos; // start position of theorem name as \n-terminated s
 static vector_num thm2name; // map theorem id to an index in name2pos of name for that theorem
 static vector_num name2next; // next index of name for same theorem
 
-static vector_num app2pos; // position of app name inside in_buf
-static vector_num app2len; // length of app name inside in_buf
-static vector_num app2inf; // inf ID of app name
+// Keys borrow immutable bytes from the input or argv.
+typedef struct {
+  const char *data;
+  size_t len;
+} str;
 
-static vector_num constinf; // inference IDs creating constants
+static str name_view(const char *data,size_t len)
+{
+  str name = {data,len};
+  return name;
+}
+
+static uint32_t str_hash(str s)
+{
+  uint32_t hash = 2166136261u;
+  for (size_t i = 0;i < s.len;++i)
+    hash = (hash ^ (unsigned char)s.data[i]) * 16777619u;
+  return hash;
+}
+
+static int str_eq(str a,str b)
+{
+  return a.len == b.len && !memcmp(a.data,b.data,a.len);
+}
+
+#include "dict.h"
+
+static dict types,constants,requested;
+
 static vector_num constterm; // c term IDs
 static vector_num constterm2inf; // corresponding inference IDs
 
@@ -213,12 +237,8 @@ static void mark_type(num id)
   if (applen == 4 && !memcmp(appname,"bool",4)) return;
   if (applen == 3 && !memcmp(appname,"fun",3)) return;
   if (applen == 3 && !memcmp(appname,"ind",3)) return;
-  for (num i = vector_num_len(&app2len)-1;i >= 0;--i)
-    if (applen == vector_num_read(&app2len,i))
-      if (!memcmp(in_buf+vector_num_read(&app2pos,i),appname,applen)) {
-        mark_inf(vector_num_read(&app2inf,i));
-        return;
-      }
+  num definition = dict_lookup(&types,name_view(appname,applen));
+  if (definition >= 0) mark_inf(definition);
 }
 
 static void mark_term(num id)
@@ -338,33 +358,6 @@ static void mark_inf(num id)
   }
 }
 
-static int selected(const char *s,const char **selections)
-{
-  // empty list is specially defined as accepting everything
-  if (!selections[0]) return 1;
-
-  know(in_buf < s);
-  know(s-in_buf < in_bytes);
-  num slen = 0;
-  for (;;) {
-    if (s[slen] == '\n') break;
-    know(s[slen] != 0);
-    ++slen;
-    know(s+slen-in_buf < in_bytes);
-  }
-  while (selections[0]) {
-    num i;
-    for (i = 0;i < slen;++i)
-      if (selections[0][i] != s[i])
-        break;
-    if (i == slen)
-      if (selections[0][i] == 0)
-        return 1;
-    ++selections;
-  }
-  return 0;
-}
-
 // return ID of inference matching this c term (which is latest term)
 // or -1 if not found (requiring "=" and "@")
 static num find_constant(num termstart)
@@ -384,67 +377,36 @@ static num find_constant(num termstart)
     if (*termconstname == '@') return -1;
   }
 
-  // XXX: consider data structures removing the quadratic worst case here
-  num len = vector_num_len(&constinf);
-  for (num i = len-1;i >= 0;--i) {
-    num infid = vector_num_read(&constinf,i);
-    num infstart = vector_num_read(&inf2data,infid);
-    char inftag = in_buf[infstart];
-    const char *infstr = in_buf+infstart+1;
-    if (inftag == 'C') {
-      subid(infstart,&infstr,terms_lt(infstart));
-      const char *infconstname = parse_str(&infstr);
-      num infconstlen = infstr-infconstname;
-      eol(infstart,infstr);
-      if (infconstlen == termconstlen)
-        if (!memcmp(termconstname,infconstname,infconstlen))
-          return infid;
-    } else {
-      know(inftag == 'A');
-      subid(infstart,&infstr,types_lt(infstart));
-      subid(infstart,&infstr,terms_lt(infstart));
-      subid(infstart,&infstr,thms_lt(infstart));
-      skip_bracket(infstart,&infstr);
-      parse_str_bracket(&infstr);
-      skip_bracket(infstart,&infstr);
-      const char *absname = parse_str_bracket(&infstr);
-      num abslen = infstr-absname;
-      skip_bracket(infstart,&infstr);
-      const char *repname = parse_str_bracket(&infstr);
-      num replen = infstr-repname;
-      skip_bracket(infstart,&infstr);
-      if (abslen == termconstlen)
-        if (!memcmp(termconstname,absname,abslen))
-          return infid;
-      if (replen == termconstlen)
-        if (!memcmp(termconstname,repname,replen))
-          return infid;
-    }
-  }
-
+  num infid = dict_lookup(&constants,name_view(termconstname,termconstlen));
+  if (infid >= 0) return infid;
   reject(termstart,"unknown constant");
   return -1;
 }
 
-// append to app2pos, app2len, app2inf
-static void remember_abstypename(num start)
+// Record C and A declarations as they appear. Each c term keeps the
+// inference ID from its own point in the input.
+static void remember_definition(num start)
 {
-  char tag = in_buf[start];
   const char *s = in_buf+start+1;
-  know(tag == 'A');
-  subid(start,&s,types_lt(start));
-  subid(start,&s,terms_lt(start));
-  subid(start,&s,thms_lt(start));
+  num inf = vector_num_len(&inf2data);
+  if (in_buf[start] == 'C') {
+    subid(start,&s,vector_num_len(&term2data));
+    const char *name = parse_str(&s);
+    dict_add(&constants,name_view(name,s-name),inf);
+    return;
+  }
+  subid(start,&s,vector_num_len(&type2data));
+  subid(start,&s,vector_num_len(&term2data));
+  subid(start,&s,vector_num_len(&thm2data));
   skip_bracket(start,&s);
-  const char *abstypename = parse_str_bracket(&s);
-  num abstypelen = s-abstypename;
-  skip_bracket(start,&s);
-  vector_num_append(&app2pos,abstypename-in_buf);
-  vector_num_append(&app2len,abstypelen);
-  vector_num_append(&app2inf,infs_lt(start));
+  for (int i = 0;i < 3;++i) {
+    const char *name = parse_str_bracket(&s);
+    dict_add(i == 0 ? &types : &constants,name_view(name,s-name),inf);
+    skip_bracket(start,&s);
+  }
 }
 
-static void input_line(num start,const char **selections)
+static void input_line(num start)
 {
   know(0 <= start);
   know(start < in_bytes);
@@ -472,11 +434,10 @@ static void input_line(num start,const char **selections)
     case 'S': case 'T': case 'U': case 'V':
     case 'X': case 'Z':
       if (tag == 'C' || tag == 'A')
-        vector_num_append(&constinf,vector_num_len(&inf2data));
+        remember_definition(start);
       if (tag == 'A') {
         vector_num_append(&typedef2data,start);
         vector_num_append(&typedef2inf,vector_num_len(&inf2data));
-        remember_abstypename(start);
       }
       vector_num_append(&inf2data,start);
       return;
@@ -487,12 +448,13 @@ static void input_line(num start,const char **selections)
       const char *s = in_buf+start+1;
       num th = subid(start,&s,vector_num_len(&thm2data));
       noteol(start,s);
-      if (selected(s,selections))
+      const char *name = parse_str(&s);
+      if (!requested.used || dict_lookup(&requested,name_view(name,s-name)) >= 0)
         mark_thm(th);
       num prev = vector_num_read(&thm2name,th);
       vector_num_write(&thm2name,th,vector_num_len(&name2pos));
       know(vector_num_len(&name2pos) == vector_num_len(&name2next));
-      vector_num_append(&name2pos,s-in_buf);
+      vector_num_append(&name2pos,name-in_buf);
       vector_num_append(&name2next,prev);
       return;
     default:
@@ -503,11 +465,13 @@ static void input_line(num start,const char **selections)
 
 static void input(const char **selections)
 {
+  for (; *selections; ++selections)
+    dict_add(&requested,name_view(*selections,strlen(*selections)),0);
   num start = 0;
   for (num i = 0;i < in_bytes;++i) {
     char c = in_buf[i];
     if (c == '\n') {
-      if (start) input_line(start,selections);
+      if (start) input_line(start);
       start = i+1;
       continue;
     }

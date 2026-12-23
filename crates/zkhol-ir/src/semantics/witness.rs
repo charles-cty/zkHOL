@@ -100,29 +100,47 @@ impl Lowering {
             };
             this.addr.insert(*sid, addr);
         }
-        let mut roots = HashMap::new();
-        for w in k.terms.subst_witnesses() {
-            let Some(&addr) = this.addr.get(&w.subst_id) else {
+        let mut roots = HashMap::with_capacity(k.terms.inst_maps().len());
+        for group in k
+            .terms
+            .subst_witnesses()
+            .chunk_by(|a, b| a.subst_id == b.subst_id)
+        {
+            let root = group.last().unwrap();
+            let Some(&addr) = this.addr.get(&root.subst_id) else {
                 continue;
             };
-            roots.insert(w.subst_id, w);
-            if w.kind == S::TypeInst {
-                this.type_image(
-                    k,
-                    addr,
-                    w.aux_param,
-                    k.terms.type_of(w.src_term),
-                    k.terms.type_of(w.dst_term),
-                )?;
-                if let (TermKey::Abs { binder_ty: x, .. }, TermKey::Abs { binder_ty: y, .. }) =
-                    (k.terms.get(w.src_term), k.terms.get(w.dst_term))
-                {
-                    this.type_image(k, addr, w.aux_param, *x, *y)?;
+            roots.insert(root.subst_id, root);
+            for w in group {
+                if w.kind == S::TypeInst {
+                    this.type_image(
+                        k,
+                        addr,
+                        w.aux_param,
+                        k.terms.type_of(w.src_term),
+                        k.terms.type_of(w.dst_term),
+                    )?;
+                    if let (TermKey::Abs { binder_ty: x, .. }, TermKey::Abs { binder_ty: y, .. }) =
+                        (k.terms.get(w.src_term), k.terms.get(w.dst_term))
+                    {
+                        this.type_image(k, addr, w.aux_param, *x, *y)?;
+                    }
+                } else if matches!(k.terms.get(w.src_term), TermKey::FVar { .. }) {
+                    this.resolve(addr, 3, w.src_term, w.dst_term)?;
                 }
-            } else if matches!(k.terms.get(w.src_term), TermKey::FVar { .. }) {
-                this.resolve(addr, 3, w.src_term, w.dst_term)?;
             }
         }
+        drop(maps);
+        // Index each distinct union once. An image can have many hypotheses.
+        let unions = std::cell::LazyCell::new(|| {
+            let mut unions = HashMap::new();
+            for op in &k.hyps.ops {
+                if op.kind == zkhol_hol::HypOpKind::Union {
+                    unions.entry((op.lhs, op.rhs)).or_insert(op.result);
+                }
+            }
+            unions
+        });
         // Kernel traversals are postorder: one per premise hypothesis,
         // immediately followed by the conclusion, all using the same map.
         for step in k
@@ -161,17 +179,7 @@ impl Lowering {
                     })
                     .unwrap();
                 row[i::SUB] = F::new(acc.raw());
-                acc = k
-                    .hyps
-                    .ops
-                    .iter()
-                    .find(|op| {
-                        op.kind == zkhol_hol::HypOpKind::Union
-                            && op.lhs == single
-                            && op.rhs == acc.raw()
-                    })
-                    .unwrap()
-                    .result;
+                acc = unions[&(single, acc.raw())];
                 row[i::SRC] = F::new(set.raw());
                 row[i::DST] = F::new(acc.raw());
                 row[i::SINGLE] = F::new(single.raw());
@@ -183,6 +191,14 @@ impl Lowering {
         }
         Ok(this)
     }
+    // The first binding row stores the full length of the shared map.
+    pub fn binding(&self, id: u32) -> (F, F) {
+        let address = self.addr[&id];
+        let table = &self.tables[K::Binding as usize - K::Rom as usize].1;
+        let lengths = table.col_slice(m::LEFT).unwrap();
+        (F::new(address), lengths[address as usize - 1])
+    }
+
     fn table(&mut self, k: K) -> &mut SoaTable {
         &mut self.tables[k as usize - K::Rom as usize].1
     }

@@ -24,6 +24,20 @@ fn chain(rt: &HeterogeneousRuntime, n: usize) -> RelationalIrProgram {
 }
 
 #[test]
+fn prover_rejects_unbalanced_exports_without_a_preflight_scan() {
+    let rt = HeterogeneousRuntime::cpu_with_budget(64 << 20).unwrap();
+    let mut ir = chain(&rt, 32);
+    let mut extra = ir.statement.exported_theorems[0].clone();
+    extra.name = "another_name".to_string();
+    ir.statement.exported_theorems.push(extra);
+    assert!(ir.statement.validate());
+    let result = prove_zkhol_program(&mut ir, FriConfig::default(), &rt);
+    assert!(
+        matches!(result, Err(StarkError::VerificationFailed(msg)) if msg == "unbalanced program lookups")
+    );
+}
+
+#[test]
 fn admission_fails_before_a_large_allocation() {
     let rt = HeterogeneousRuntime::cpu_with_budget(2 << 20).unwrap();
     let mut ir = chain(&rt, 512);

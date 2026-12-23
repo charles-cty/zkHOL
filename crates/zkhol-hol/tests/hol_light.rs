@@ -83,6 +83,30 @@ fn names_can_follow_later_theorems_and_contain_punctuation() {
     );
     let duplicate = format!("{src}/@Y\n");
     assert!(import_holtrace(&mut HolKernel::new(), &duplicate, &[]).is_err());
+    assert!(import_holtrace(&mut HolKernel::new(), &duplicate, &["my # axiom".into()]).is_err());
+}
+
+#[test]
+fn selection_keeps_exact_names_in_trace_order_across_index_growth() {
+    let mut src = String::from("HOLTrace 1\nb0bool\n");
+    let mut expected = Vec::new();
+    for i in 0..128 {
+        let name = format!("lemma # {i}");
+        src.push_str(&format!("d!v{i}\nU!\nt!!\n/!{name}\n"));
+        if i % 3 == 0 {
+            expected.push(name);
+        }
+    }
+    let requested: Vec<_> = expected.iter().rev().cloned().collect();
+    let mut k = HolKernel::new();
+    let res = import_holtrace(&mut k, &src, &requested).unwrap();
+    assert_eq!(k.steps().len(), expected.len());
+    assert_eq!(res.exported_theorems.len(), expected.len());
+    assert_eq!(res.named_theorems.len(), expected.len());
+    for ((name, id), want) in res.exported_theorems.iter().zip(&expected) {
+        assert_eq!(name, want);
+        assert_eq!(k.get_thm(*id).rule, RuleTag::Assume);
+    }
 }
 
 #[test]
@@ -135,4 +159,15 @@ fn fresh_definitions_do_not_expand_transitive_paths() {
     }
     import_holtrace(&mut k, &src, &[]).unwrap();
     assert_eq!(k.overloading.const_defs().len(), 81);
+    src.push_str("X!\nt!\n/!last\n");
+    let mut selected = HolKernel::new();
+    import_holtrace(&mut selected, &src, &["last".into()]).unwrap();
+    assert_eq!(selected.overloading.const_defs().len(), 81);
+
+    // The checker must still find an early declaration after several resizes.
+    let duplicate = format!("{src}d0c1\ne1 0!\ne0!#\nC!c1\n");
+    let mut k = HolKernel::new();
+    let err = import_holtrace(&mut k, &duplicate, &["last".into()]).unwrap_err();
+    assert!(err.to_string().contains("colliding const name"), "{err}");
+    assert!(k.steps().is_empty());
 }
