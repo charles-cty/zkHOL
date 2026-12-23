@@ -1,6 +1,6 @@
 # HOLTrace performance on the GT 1030
 
-The latest six-theorem CUDA proof took 4.514 s. The 100,000-step prefix took 11.003 s. Both are three-run medians. The Ryzen 5 5600 still completes both proofs faster than the GT 1030.
+The GT 1030 took 3.774 s for the six-theorem proof and 9.209 s for the 100,000-step prefix. The three-run medians fell by 16.4% and 16.3% respectively. The Ryzen 5 5600 still had slightly lower medians on both workloads.
 
 These measurements cover HOL Light library proofs. There is no FLT certificate, Blackwell measurement or sustained throughput result for a 24 GiB system in this report.
 
@@ -22,7 +22,55 @@ Each pair uses one executable, one input and the same 8,192 MiB effective prover
 
 The six-theorem case includes full C verification, selection and a second C check. The prefixes retain all derivations through the requested number of source judgements. They retain the three standard axiom labels and export the final judgement. Each prefix is a separate input file. No pruning runs on it. The prefixes do not establish a chain of verified dependencies between files.
 
-## CUDA follow-up
+## Main commitments in VRAM
+
+Revision `ec22f8d` keeps the original main columns, LDE, coefficients and Merkle tree on the GPU when they fit. The device also passes AIR output directly into interpolation. Warp shuffles replace block barriers in OOD evaluation. The release prover SHA-256 was `d5c50a5e45c1636c2af78161e2e90bae3e139ca993bcf01be08958d05d272ff3`.
+
+The table shows three-run medians per mode for the two larger inputs and one pair for 16,384 steps. All new CPU and CUDA runs used the same binary and RAM budget. Verified throughput includes process startup, input checks, proof generation, file output and the standalone verifier. Each metric has its own median. A separate sampled run is excluded from the timings.
+
+| Steps | CPU prove s | CUDA prove s at `affe8dc` | CUDA prove s at `ec22f8d` | CUDA prove steps/s | Process s | Verify s | Verified steps/s |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16,384 | 1.158 | 1.528 | 1.294 | 12,661 | 1.579 | 0.134 | 9,562 |
+| 29,932 | 3.700 | 4.514 | 3.774 | 7,932 | 5.326 | 0.244 | 5,374 |
+| 100,000 | 9.158 | 11.003 | 9.209 | 10,859 | 10.073 | 0.265 | 9,673 |
+
+The six-theorem and 100,000-step verified throughputs rose by 11.5% and 17.4%. CPU verified throughput was 5,708 and 9,902 steps/s. The CUDA proofs matched the CPU and previous revision byte for byte. All passed independent verification against the same pinned statements with the HOL Light axiom policy. Three runs give limited evidence about the small gap between CPU and CUDA.
+
+| Median or pool size | Six before | Six after | 100k before | 100k after |
+| --- | ---: | ---: | ---: | ---: |
+| Main commitments ms | 1,157.6 | 830.0 | 2,789.0 | 1,957.5 |
+| SubstTable AIR through quotient commitment ms | 560.3 | 486.1 | 1,150.0 | 1,014.8 |
+| Peak process RSS MiB | 654 | 230 | 1,432 | 416 |
+| Device pool MiB | 831 | 1,062 | 1,660 | 2,267 |
+
+The pool limit was 2,529 MiB for the new paired runs. No run needed SSD spill storage. Peak process RSS excludes device allocations.
+
+The following measurements come from separate nvprof runs with the same inputs. Each column covers one full proof. The two revisions used the same query count, witness layout and table sizes.
+
+| Device metric | Six at `affe8dc` | Six at `ec22f8d` | 100k at `affe8dc` | 100k at `ec22f8d` |
+| --- | ---: | ---: | ---: | ---: |
+| H2D MiB / ms | 644.1 / 212.1 | 235.7 / 77.8 | 1,550.8 / 510.2 | 564.8 / 186.2 |
+| D2H MiB / ms | 551.7 / 177.1 | 74.0 / 24.7 | 1,327.1 / 425.8 | 172.2 / 55.4 |
+| Device copies MiB / ms | 0 / 0 | 62.6 / 9.9 | 0 / 0 | 151.0 / 24.4 |
+| GPU gaps ms | 707.4 | 248.4 | 1,620.2 | 483.9 |
+| Host stream synchronization ms | 311.8 | 270.5 | 405.0 | 261.5 |
+| Kernel launches | 1,573 | 1,582 | 1,897 | 1,906 |
+| Total kernel time ms | 3,468.9 | 3,346.9 | 8,641.8 | 8,363.3 |
+| OOD evaluation kernels ms | 268.8 | 140.0 | 650.3 | 342.2 |
+| Poseidon2 row hashes ms | 1,201.7 | 1,205.1 | 2,834.4 | 2,848.1 |
+| Merkle layers ms | 419.7 | 424.4 | 929.8 | 939.1 |
+| NTT butterflies ms | 803.2 | 805.6 | 2,269.8 | 2,266.0 |
+| AIR kernels ms | 512.8 | 506.8 | 1,291.0 | 1,300.0 |
+
+Each large workload kept nine main tables in VRAM and five on the host. A device copy preserves the original trace for LogUp. Each cached main table adds one query gathering launch. The GPU transfers only the root and selected rows and paths for these commitments. The host still checks every high quotient coefficient. The remaining transfers include transform plans, coset powers, AST digests, quotient coefficients and DEEP evaluations.
+
+At 100,000 steps, row hashing, Merkle layers, NTT butterflies and AIR accounted for 88% of device kernel time. The profile gives no SM occupancy or memory bandwidth counters on this system. The [pool layout](GPU.md#scheduling-and-memory) describes slot reuse. Counting the full `air_interpolate` and `quotient` intervals together allows comparison with the previous `air` and `quotient` intervals.
+
+The workspace passed 65 tests. The release CUDA runs passed 16 backend tests, three STARK tests and one CLI test. The new tests cover replacement of one slot while another stays live, a one-word capacity shortfall, duplicate queries, CPU retry on generation loss and rejection of a non-Boolean active flag. Compute Sanitizer reported zero errors for the backend test suite and zero hazards on the three selected backend tests. The STARK retry and invalid trace test also passed memcheck and racecheck. All 321 ptxas reports for sm_61, sm_89 and sm_120 showed zero spills. The OOD kernels used 31 to 46 registers per thread and zero block barriers.
+
+The million-step prefix still stopped at the SubstTable workspace check in both modes. The runs recorded 4,780,176 substitutions and 8,388,608 padded rows. The minimum workspace was 14,162,886,656 bytes. The host must have room to retry a failed device job. See the size limits below.
+
+## CUDA follow-up through revision `affe8dc`
 
 Revision `affe8dc` reduced the six-theorem proving median from 6.056 s to 4.514 s. The 100,000-step proof took 11.003 s. The CPU remains faster on this test host. The new release prover SHA-256 is `7b3851b080f2212d4f188f8b93199e95d1a7781e99cca06548fe944a0743235a`.
 
