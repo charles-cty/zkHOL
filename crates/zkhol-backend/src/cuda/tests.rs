@@ -529,3 +529,137 @@ fn large_job_waits_for_the_stream() {
     });
     assert_eq!(gpu.gpu_stats().batches, 1);
 }
+
+#[test]
+#[ignore = "requires a CUDA device"]
+fn fused_logup_and_quotient_match_separate_jobs() {
+    let gpu = CudaBackend::open(0, 1 << 30).unwrap();
+    let n = 4096;
+    let rows = n * 4;
+    let inverse = NttPlan::new(12);
+    let forward = NttPlan::new(14);
+    let shift = F::new(GENERATOR);
+    let powers: Vec<_> = std::iter::successors(Some(F::ONE), |&x| Some(x * shift))
+        .take(n)
+        .collect();
+    let points: Vec<_> =
+        std::iter::successors(Some(shift), |&x| Some(x * F::two_adic_generator(14)))
+            .take(rows)
+            .collect();
+    let chip = ChipKind::SubstTable;
+    let main = matrix(chip.num_cols(), n);
+    let input: Vec<_> = main.iter().map(Vec::as_slice).collect();
+    let main_lde = CpuSimdBackend.coset_lde_columns(&input, 4, shift);
+    let main_cols: Vec<_> = main_lde.iter().map(Vec::as_slice).collect();
+    let mut aux = matrix(chip.num_aux_cols(), n);
+    let (alpha, beta) = (challenge(3), challenge(4));
+    let total = gpu.try_logup(chip, &input, &mut aux, alpha, beta).unwrap();
+    let expected = gpu
+        .try_commit_aux(chip, &aux, &inverse, &forward, &powers)
+        .unwrap();
+    let batch = LogupBatch {
+        chip,
+        main: &input,
+        digests: &aux[..4 * chip.num_aux_digests()],
+        alpha,
+        beta,
+    };
+    let (resident, sum) = gpu
+        .try_logup_commit(&batch, &inverse, &forward, &powers)
+        .unwrap();
+    assert_eq!(sum, total);
+    assert_eq!(resident.root, expected.root);
+    let challenges = crate::Challenges {
+        claimed_sum: sum,
+        zeta: challenge(2),
+        alpha,
+        beta,
+        lambda: challenge(5),
+    };
+    gpu.try_resident_air(
+        &resident,
+        &AirBatch {
+            lease: None,
+            chip,
+            main: &main_cols,
+            aux: &[],
+            points: &points,
+            domain_size: n,
+            blowup: 4,
+            g_last: F::two_adic_generator(12).inv(),
+            challenges: &challenges,
+        },
+    )
+    .unwrap();
+    let coefficients = matrix(12, n);
+    let mut lde = vec![vec![F::ZERO; rows]; 12];
+    for (dst, src) in lde.iter_mut().zip(&coefficients) {
+        for ((d, a), p) in dst.iter_mut().zip(src).zip(&powers) {
+            *d = *a * *p;
+        }
+        forward.forward(dst);
+    }
+    let tree = CpuSimdBackend.commit_matrix(&lde);
+    let q = gpu
+        .try_commit_quotient(&resident, &coefficients, &forward, &powers)
+        .unwrap();
+    assert_eq!(q.root, tree[1]);
+    let common = chip.num_cols() + chip.num_aux_cols();
+    let weights: Vec<_> = (0..common + 12).map(|i| challenge(i as u32)).collect();
+    let mut deep = DeepBatch {
+        lease: None,
+        columns: &[],
+        common,
+        points: &points,
+        weights: &weights,
+        z: challenge(6),
+        gz: challenge(7),
+        z_sum: challenge(8),
+        gz_sum: challenge(9),
+    };
+    let device = gpu.try_device_deep(&resident, &q, &deep).unwrap();
+    let host: Vec<_> = lde.iter().map(Vec::as_slice).collect();
+    deep.columns = &host;
+    assert_eq!(device, gpu.try_resident_deep(&resident, &deep).unwrap());
+    let indices = [0, rows - 1, 0, 128];
+    let openings = gpu.try_open_quotient(&q, &indices).unwrap();
+    for (i, (row, path)) in indices.into_iter().zip(openings) {
+        assert_eq!(row, lde.iter().map(|c| c[i]).collect::<Vec<_>>());
+        assert_eq!(path.len(), 14);
+        for (level, sibling) in path.iter().enumerate() {
+            assert_eq!(*sibling, tree[((rows + i) >> level) ^ 1]);
+        }
+    }
+    let newer = gpu
+        .try_commit_quotient(&resident, &coefficients, &forward, &powers)
+        .unwrap();
+    assert!(gpu.try_open_quotient(&q, &indices).is_none());
+    assert!(gpu.try_open_quotient(&newer, &indices).is_some());
+    assert!(gpu.try_open_aux(&resident, &indices).is_some());
+    assert_eq!(gpu.gpu_stats().failures, 0);
+}
+
+#[test]
+#[ignore = "requires a CUDA device"]
+fn compact_lde_and_radix_tails_match_cpu() {
+    let gpu = CudaBackend::open(0, 1 << 30).unwrap();
+    let shift = F::new(GENERATOR);
+    for log_n in 10..=16 {
+        let n = 1 << log_n;
+        let mut cols = matrix(3, n);
+        let input: Vec<_> = cols.iter().map(Vec::as_slice).collect();
+        let expected = CpuSimdBackend.coset_lde_columns(&input, 4, shift);
+        let powers: Vec<_> = std::iter::successors(Some(F::ONE), |&x| Some(x * shift))
+            .take(n)
+            .collect();
+        let got = gpu
+            .try_encode(
+                &mut cols,
+                Some(&NttPlan::new(log_n)),
+                &NttPlan::new(log_n + 2),
+                &powers,
+            )
+            .unwrap();
+        assert_eq!(got.columns, expected, "log_n = {log_n}");
+    }
+}

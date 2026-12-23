@@ -1,7 +1,7 @@
 //! The host keeps the proof state. A device job can fail without changing
 //! the input used by the CPU retry.
 mod ffi;
-use crate::engine::{AuxOpening, ResidentAux, generation};
+use crate::engine::{AuxOpening, LogupBatch, ResidentAux, ResidentQuotient, generation};
 use crate::{
     AirBatch, ComputeBackend, ComputeTier, CpuSimdBackend, DeepBatch, EncodedMatrix, FriPrefix,
     FriTail, GpuEligibilityPolicy, GpuStats, HardwarePlan, evaluate_gpu_eligibility,
@@ -37,6 +37,7 @@ enum Job {
     Other,
     Encode,
     CommitAux,
+    LogupCommit,
     OpenAux,
     Logup,
     Air,
@@ -271,6 +272,10 @@ impl CudaBackend {
         dev.stats.batches += 1;
         match kind {
             Job::Encode | Job::CommitAux => dev.stats.encodings += 1,
+            Job::LogupCommit => {
+                dev.stats.logup += 1;
+                dev.stats.encodings += 1;
+            }
             Job::Logup => dev.stats.logup += 1,
             Job::Air => dev.stats.air += 1,
             Job::Interpolate => dev.stats.interpolations += 1,
@@ -513,6 +518,78 @@ impl CudaBackend {
         self.submit(rows, job, |ctx| unsafe { zkhol_cuda_batch(ctx, &batch) })
             .then_some(EncodedMatrix { columns, nodes })
     }
+
+    fn fri_words(rows: usize) -> usize {
+        let depth = rows.ilog2() as usize;
+        40 * rows + 256 * (1 + 8 * depth * (depth + 2))
+    }
+
+    fn aux_offset(&self, chip: ChipKind, n: usize, rows: usize) -> Option<usize> {
+        if rows > 1 << 27 {
+            return None;
+        }
+        let width = chip.num_aux_cols();
+        // Before DEEP the workspace must fit a quotient commitment and the
+        // larger OOD reduction. FRI may overwrite main, but not aux or its tree.
+        let main = chip.num_cols();
+        let groups = n.div_ceil(128);
+        let reduction = (main * (n + 8 * groups)).max(width * 16 * groups);
+        let fri = Self::fri_words(rows);
+        // Keep the quotient across FRI only if the pool fits both trees.
+        // Otherwise the conventional quotient path can reuse FRI scratch.
+        let full = main * rows + 28 * rows + fri.max(reduction);
+        let tail = width * n + (width + 16) * rows;
+        if self.fits(rows, (full + tail).div_ceil(rows)) {
+            return Some(full);
+        }
+        let offset = (main * rows + (28 * rows).max(reduction)).max(fri);
+        let words = offset + tail;
+        if !self.fits(rows, words.div_ceil(rows)) {
+            return None;
+        }
+        Some(offset)
+    }
+
+    fn open_matrix(
+        &self,
+        id: u64,
+        rows: usize,
+        width: usize,
+        indices: &[usize],
+    ) -> Option<Vec<AuxOpening>> {
+        if !(1..=256).contains(&indices.len()) || indices.iter().any(|&i| i >= rows) {
+            return None;
+        }
+        let pitch = width + 8 * rows.ilog2() as usize;
+        let ids: Vec<_> = indices.iter().map(|&i| i as u32).collect();
+        let mut data = vec![F::ZERO; pitch * ids.len()];
+        // SAFETY: Each checked index produces a row and log2(rows) digests.
+        self.submit(rows, Job::OpenAux, |ctx| unsafe {
+            zkhol_cuda_aux_open(
+                ctx,
+                id,
+                rows,
+                width,
+                ids.len(),
+                ids.as_ptr(),
+                data.as_mut_ptr().cast(),
+            )
+        })
+        .then(|| {
+            data.chunks_exact(pitch)
+                .map(|r| {
+                    let (row, path) = r.split_at(width);
+                    (
+                        row.to_vec(),
+                        path.chunks_exact(8)
+                            .map(|d| d.try_into().unwrap())
+                            .collect(),
+                    )
+                })
+                .collect()
+        })
+    }
+
     fn air(&self, resident: Option<&ResidentAux>, b: &AirBatch<'_>) -> Option<Vec<Ext4>> {
         let n = b.points.len();
         let stride = b.main.first()?.len();
@@ -557,12 +634,24 @@ impl CudaBackend {
             .then_some(out)
     }
 
-    fn deep(&self, resident: Option<&ResidentAux>, b: &DeepBatch<'_>) -> Option<Vec<Ext4>> {
+    fn deep(
+        &self,
+        resident: Option<&ResidentAux>,
+        quotient: Option<&ResidentQuotient>,
+        b: &DeepBatch<'_>,
+    ) -> Option<Vec<Ext4>> {
         let n = b.points.len();
         let width = if let Some(r) = resident {
             assert_eq!(n, r.rows);
             assert_eq!(b.common, r.chip.num_cols() + r.chip.num_aux_cols());
-            b.columns.len() + b.common
+            if let Some(q) = quotient {
+                if q.aux_id != r.id || !b.columns.is_empty() || q.rows != n {
+                    return None;
+                }
+                b.common + 12
+            } else {
+                b.columns.len() + b.common
+            }
         } else {
             b.columns.len()
         };
@@ -576,7 +665,7 @@ impl CudaBackend {
                 assert!(!b.points.contains(&z.0[0]), "DEEP point on coset");
             }
         }
-        // Only quotient pointers are supplied on the resident path. C++
+        // Only host columns have pointers on the resident path. C++
         // checks the generation before skipping the absent trace pointers.
         let mut columns = vec![ptr::null(); width - b.columns.len()];
         columns.extend(b.columns.iter().map(|c| c.as_ptr().cast::<u32>()));
@@ -586,6 +675,7 @@ impl CudaBackend {
             width,
             common: b.common,
             aux_id: resident.map_or(0, |r| r.id),
+            quotient_id: quotient.map_or(0, |q| q.id),
             trace_id: resident.map_or_else(
                 || b.lease.map_or(0, |lease| lease.key(&b.columns[..b.common])),
                 |r| r.id,
@@ -712,6 +802,86 @@ impl ComputeBackend for CudaBackend {
             .then_some(total)
     }
 
+    fn try_logup_commit(
+        &self,
+        b: &LogupBatch<'_>,
+        inverse: &NttPlan,
+        forward: &NttPlan,
+        powers: &[F],
+    ) -> Option<(ResidentAux, Ext4)> {
+        let n = inverse.n;
+        let rows = forward.n;
+        let chip = b.chip;
+        let width = chip.num_aux_cols();
+        if rows < WAIT_ROWS
+            || n.checked_mul(4)? != rows
+            || !n.is_power_of_two()
+            || b.main.len() != chip.num_cols()
+            || b.digests.len() != chip.num_aux_digests() * 4
+            || powers.len() != n
+            || b.main.iter().any(|c| c.len() != n)
+            || b.digests.iter().any(|c| c.len() != n)
+        {
+            return None;
+        }
+        let offset = self.aux_offset(chip, n, rows)?;
+        if offset < n * width {
+            return None;
+        }
+        let id = generation();
+        let columns: Vec<_> = b
+            .main
+            .iter()
+            .copied()
+            .chain(b.digests.iter().map(Vec::as_slice))
+            .map(|c| c.as_ptr().cast())
+            .collect();
+        let mut total = Ext4::ZERO;
+        let logup = Rows {
+            chip: chip as usize,
+            main: b.main.len(),
+            aux: width,
+            digests: b.digests.len(),
+            n,
+            stride: n,
+            columns: columns.as_ptr(),
+            out: total.0.as_mut_ptr().cast(),
+            params: [b.alpha, b.beta, Ext4::ZERO, Ext4::ZERO, Ext4::ZERO],
+            ..Default::default()
+        };
+        let inv = twiddles(n, &inverse.inv_twiddles);
+        let fwd = twiddles(rows, &forward.fwd_twiddles);
+        let mut root = ZERO_DIGEST;
+        let batch = Batch {
+            width,
+            n,
+            rows,
+            offset,
+            aux_id: id,
+            tree: 2,
+            digests: root.as_mut_ptr().cast(),
+            inverse: inv.as_ptr(),
+            forward: fwd.as_ptr(),
+            inv_n: inverse.inv_n.0,
+            powers: powers.as_ptr().cast(),
+            ..Default::default()
+        };
+        // SAFETY: Input column and plan sizes are checked above. The stream
+        // drains before releasing any borrow. The two outputs are disjoint.
+        self.submit(rows, Job::LogupCommit, |ctx| unsafe {
+            zkhol_cuda_logup_commit(ctx, &logup, &batch)
+        })
+        .then_some((
+            ResidentAux {
+                root,
+                id,
+                chip,
+                rows,
+            },
+            total,
+        ))
+    }
+
     fn try_commit_aux(
         &self,
         chip: ChipKind,
@@ -727,18 +897,7 @@ impl ComputeBackend for CudaBackend {
         {
             return None;
         }
-        // Before DEEP the workspace must fit a quotient commitment and the
-        // larger OOD reduction. FRI may overwrite main, but not aux or its tree.
-        let main = chip.num_cols();
-        let groups = inverse.n.div_ceil(128);
-        let reduction = (main * (inverse.n + 8 * groups)).max(cols.len() * 16 * groups);
-        let depth = rows.ilog2() as usize;
-        let fri = 40 * rows + 256 * (1 + 8 * depth * (depth + 2));
-        let offset = (main * rows + (28 * rows).max(reduction)).max(fri);
-        let words = offset + cols.len() * inverse.n + (cols.len() + 16) * rows;
-        if !self.fits(rows, words.div_ceil(rows)) {
-            return None;
-        }
+        let offset = self.aux_offset(chip, inverse.n, rows)?;
         let id = generation();
         let input: Vec<_> = cols.iter().map(Vec::as_slice).collect();
         let encoded = self.extend(
@@ -786,41 +945,72 @@ impl ComputeBackend for CudaBackend {
         self.air(Some(aux), b)
     }
     fn try_resident_deep(&self, aux: &ResidentAux, b: &DeepBatch<'_>) -> Option<Vec<Ext4>> {
-        self.deep(Some(aux), b)
+        self.deep(Some(aux), None, b)
     }
 
     fn try_open_aux(&self, aux: &ResidentAux, indices: &[usize]) -> Option<Vec<AuxOpening>> {
-        if !(1..=256).contains(&indices.len()) || indices.iter().any(|&i| i >= aux.rows) {
+        self.open_matrix(aux.id, aux.rows, aux.chip.num_aux_cols(), indices)
+    }
+
+    fn try_open_quotient(
+        &self,
+        q: &ResidentQuotient,
+        indices: &[usize],
+    ) -> Option<Vec<AuxOpening>> {
+        self.open_matrix(q.id, q.rows, 12, indices)
+    }
+
+    fn try_device_deep(
+        &self,
+        aux: &ResidentAux,
+        q: &ResidentQuotient,
+        b: &DeepBatch<'_>,
+    ) -> Option<Vec<Ext4>> {
+        self.deep(Some(aux), Some(q), b)
+    }
+
+    fn try_commit_quotient(
+        &self,
+        aux: &ResidentAux,
+        cols: &[Vec<F>],
+        forward: &NttPlan,
+        powers: &[F],
+    ) -> Option<ResidentQuotient> {
+        let rows = aux.rows;
+        let n = rows / 4;
+        if cols.len() != 12
+            || rows != forward.n
+            || powers.len() != n
+            || cols.iter().any(|c| c.len() != n)
+        {
             return None;
         }
-        let width = aux.chip.num_aux_cols();
-        let pitch = width + 8 * aux.rows.ilog2() as usize;
-        let ids: Vec<_> = indices.iter().map(|&i| i as u32).collect();
-        let mut data = vec![F::ZERO; pitch * ids.len()];
-        // SAFETY: Each checked index produces a row and log2(rows) digests.
-        self.submit(aux.rows, Job::OpenAux, |ctx| unsafe {
-            zkhol_cuda_aux_open(
-                ctx,
-                aux.id,
-                aux.rows,
-                width,
-                ids.len(),
-                ids.as_ptr(),
-                data.as_mut_ptr().cast(),
-            )
+        let id = generation();
+        let mut root = ZERO_DIGEST;
+        let columns: Vec<_> = cols.iter().map(|c| c.as_ptr().cast()).collect();
+        let fwd = twiddles(rows, &forward.fwd_twiddles);
+        let batch = Batch {
+            width: cols.len(),
+            n,
+            rows,
+            tree: 2,
+            columns: columns.as_ptr(),
+            digests: root.as_mut_ptr().cast(),
+            forward: fwd.as_ptr(),
+            powers: powers.as_ptr().cast(),
+            offset: Self::fri_words(rows),
+            ..Default::default()
+        };
+        // SAFETY: The device checks the trace generation and reserved gap.
+        // All input columns and the one output digest outlive stream sync.
+        self.submit(rows, Job::Encode, |ctx| unsafe {
+            zkhol_cuda_quotient_commit(ctx, aux.id, id, &batch)
         })
-        .then(|| {
-            data.chunks_exact(pitch)
-                .map(|r| {
-                    let (row, path) = r.split_at(width);
-                    (
-                        row.to_vec(),
-                        path.chunks_exact(8)
-                            .map(|d| d.try_into().unwrap())
-                            .collect(),
-                    )
-                })
-                .collect()
+        .then_some(ResidentQuotient {
+            root,
+            id,
+            aux_id: aux.id,
+            rows,
         })
     }
 
@@ -828,7 +1018,7 @@ impl ComputeBackend for CudaBackend {
         self.air(None, b)
     }
     fn try_deep(&self, b: &DeepBatch<'_>) -> Option<Vec<Ext4>> {
-        self.deep(None, b)
+        self.deep(None, None, b)
     }
 
     fn try_interpolate(

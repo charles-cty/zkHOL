@@ -40,19 +40,28 @@ pub(super) struct Deep<'a> {
 
 impl Deep<'_> {
     pub(super) fn linearize(&self) -> (Vec<Ext4>, Ext4, Ext4) {
-        let common = self.at_gz.len();
-        assert_eq!(self.at_z.len(), common + self.quotient.len());
+        Self::weights(self.eta, self.at_z, self.at_gz, self.quotient.len())
+    }
+
+    pub(super) fn weights(
+        eta: Ext4,
+        at_z: &[Ext4],
+        at_gz: &[Ext4],
+        width: usize,
+    ) -> (Vec<Ext4>, Ext4, Ext4) {
+        let common = at_gz.len();
+        assert_eq!(at_z.len(), common + width);
         let mut power = Ext4::ONE;
         let mut z_sum = Ext4::ZERO;
         let mut gz_sum = Ext4::ZERO;
-        let mut weights = Vec::with_capacity(self.at_z.len());
-        for (k, &v) in self.at_z.iter().enumerate() {
+        let mut weights = Vec::with_capacity(at_z.len());
+        for (k, &v) in at_z.iter().enumerate() {
             z_sum += v * power;
             if k < common {
-                gz_sum += self.at_gz[k] * power;
+                gz_sum += at_gz[k] * power;
             }
             weights.push(power);
-            power *= self.eta;
+            power *= eta;
         }
         (weights, z_sum, gz_sum)
     }

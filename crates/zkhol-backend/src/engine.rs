@@ -48,6 +48,17 @@ pub struct ResidentAux {
     pub(crate) rows: usize,
 }
 
+/// The quotient belongs to one AIR trace and one generation of its own.
+pub struct ResidentQuotient {
+    pub root: Digest,
+    #[cfg(feature = "cuda")]
+    pub(crate) id: u64,
+    #[cfg(feature = "cuda")]
+    pub(crate) aux_id: u64,
+    #[cfg(feature = "cuda")]
+    pub(crate) rows: usize,
+}
+
 pub type AuxOpening = (Vec<BabyBear>, Vec<Digest>);
 
 #[cfg(feature = "cuda")]
@@ -91,6 +102,15 @@ impl<'a> TraceLease<'a> {
     pub(crate) fn key(&self, columns: &[&[BabyBear]]) -> u64 {
         if self.matches(columns) { self.id } else { 0 }
     }
+}
+
+/// Immutable trace and AST columns for the fused auxiliary commitment.
+pub struct LogupBatch<'a> {
+    pub chip: ChipKind,
+    pub main: &'a [&'a [BabyBear]],
+    pub digests: &'a [Vec<BabyBear>],
+    pub alpha: Ext4,
+    pub beta: Ext4,
 }
 
 /// One coset window. A tiled matrix includes the next blowup rows as a halo.
@@ -189,6 +209,17 @@ pub trait ComputeBackend: Send + Sync {
         None
     }
 
+    /// Generate the slots and prefix directly in the commitment workspace.
+    fn try_logup_commit(
+        &self,
+        _batch: &LogupBatch<'_>,
+        _inverse: &NttPlan,
+        _forward: &NttPlan,
+        _powers: &[BabyBear],
+    ) -> Option<(ResidentAux, Ext4)> {
+        None
+    }
+
     /// Keep auxiliary coefficients, the committed LDE and its tree on device.
     fn try_commit_aux(
         &self,
@@ -211,6 +242,34 @@ pub trait ComputeBackend: Send + Sync {
 
     /// Supply the main columns only. The device owns the auxiliary columns.
     fn try_resident_air(&self, _aux: &ResidentAux, _batch: &AirBatch<'_>) -> Option<Vec<Ext4>> {
+        None
+    }
+
+    /// Commit the degree-checked chunks in spare space below the AIR trace.
+    fn try_commit_quotient(
+        &self,
+        _aux: &ResidentAux,
+        _columns: &[Vec<BabyBear>],
+        _forward: &NttPlan,
+        _powers: &[BabyBear],
+    ) -> Option<ResidentQuotient> {
+        None
+    }
+
+    fn try_open_quotient(
+        &self,
+        _q: &ResidentQuotient,
+        _indices: &[usize],
+    ) -> Option<Vec<AuxOpening>> {
+        None
+    }
+
+    fn try_device_deep(
+        &self,
+        _aux: &ResidentAux,
+        _q: &ResidentQuotient,
+        _batch: &DeepBatch<'_>,
+    ) -> Option<Vec<Ext4>> {
         None
     }
 

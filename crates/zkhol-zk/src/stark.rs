@@ -272,33 +272,50 @@ fn prove_attempt(
 
     phase("main");
     // 2. Build in-row algebraically bound Aux trace (AST digests + LogUp slot quotients + phi)
-    let aux = ChipAuxTrace::from_slices(
-        chip, main_cols, digests, alpha, beta, backend, parallel, prefetched,
-    );
-    phase("logup");
-    assert_eq!(aux.cols.len(), num_aux_cols);
     enum Aux {
         Host(prepare::Matrix, MerkleTree),
         Device(zkhol_backend::engine::ResidentAux),
     }
-    let (aux_coeffs, aux_data, aux_root) = if stream_mode == StreamMode::None
-        && let Some(resident) =
-            backend.try_commit_aux(chip, &aux.cols, &plans.n, plan_lde, &plans.powers)
-    {
-        let root = resident.root;
-        drop(aux.cols);
-        (Vec::new(), Aux::Device(resident), root)
+    let mut prefetched = prefetched;
+    let fused = if stream_mode == StreamMode::None && backend.gpu_available(domain_size) {
+        let columns =
+            prefetched.get_or_insert_with(|| ChipAuxTrace::gather(chip, main_cols, digests));
+        backend.try_logup_commit(
+            &zkhol_backend::engine::LogupBatch {
+                chip,
+                main: main_cols,
+                digests: columns,
+                alpha,
+                beta,
+            },
+            &plans.n,
+            plan_lde,
+            &plans.powers,
+        )
     } else {
+        None
+    };
+    let (aux_coeffs, aux_data, aux_root, claimed_sum) = if let Some((resident, sum)) = fused {
+        drop(prefetched);
+        let root = resident.root;
+        phase("logup_commit");
+        (Vec::new(), Aux::Device(resident), root, sum)
+    } else {
+        let aux = ChipAuxTrace::from_slices(
+            chip, main_cols, digests, alpha, beta, backend, parallel, prefetched,
+        );
+        phase("logup");
+        assert_eq!(aux.cols.len(), num_aux_cols);
         let Commitment { coeffs, lde, tree } =
             plans.commit(aux.cols, backend, ssd_aux, stream_batch_cols)?;
         let root = tree.root();
-        (coeffs, Aux::Host(lde, tree), root)
+        phase("aux_commit");
+        (coeffs, Aux::Host(lde, tree), root, aux.claimed_sum)
     };
 
     transcript.absorb_digest(&aux_root);
-    transcript.absorb_ext4(aux.claimed_sum);
+    transcript.absorb_ext4(claimed_sum);
 
-    phase("aux_commit");
     // 3. Constraint batching challenge `lambda` and quotient evaluation over coset D
     let lambda = transcript.challenge_ext4();
     let g = BabyBear::two_adic_generator(log_n);
@@ -306,15 +323,19 @@ fn prove_attempt(
     let omega_lde = BabyBear::two_adic_generator(log_lde);
 
     let challenges = Challenges {
-        claimed_sum: aux.claimed_sum,
+        claimed_sum,
         zeta,
         alpha,
         beta,
         lambda,
     };
     // Keep one arithmetic implementation for resident and tiled matrices.
+    enum Quotient {
+        Host(prepare::Matrix, MerkleTree),
+        Device(zkhol_backend::engine::ResidentQuotient),
+    }
     struct Composition<'a> {
-        quotient: &'a prepare::Matrix,
+        quotient: &'a Quotient,
         z: Ext4,
         gz: Ext4,
         eta: Ext4,
@@ -337,31 +358,28 @@ fn prove_attempt(
                     .take(lde_size)
                     .collect();
                 let values = if let Some(d) = deep {
-                    let quotient = d.quotient.window(0, lde_size, 0)?;
-                    let q = quotient.as_slices();
-                    let (weights, z_sum, gz_sum) = Deep {
-                        quotient: &q,
+                    let (weights, z_sum, gz_sum) =
+                        Deep::weights(d.eta, d.at_z, d.at_gz, NUM_QUOTIENT_CHUNKS * 4);
+                    let mut batch = zkhol_backend::DeepBatch {
+                        lease: None,
+                        columns: &[],
+                        common: num_main_cols + num_aux_cols,
+                        points: &points,
+                        weights: &weights,
                         z: d.z,
                         gz: d.gz,
-                        eta: d.eta,
-                        at_z: d.at_z,
-                        at_gz: d.at_gz,
+                        z_sum,
+                        gz_sum,
+                    };
+                    match d.quotient {
+                        Quotient::Device(q) => backend.try_device_deep(resident, q, &batch),
+                        Quotient::Host(lde, _) => {
+                            let window = lde.window(0, lde_size, 0)?;
+                            let slices = window.as_slices();
+                            batch.columns = &slices;
+                            backend.try_resident_deep(resident, &batch)
+                        }
                     }
-                    .linearize();
-                    backend.try_resident_deep(
-                        resident,
-                        &zkhol_backend::DeepBatch {
-                            lease: None,
-                            columns: &q,
-                            common: num_main_cols + num_aux_cols,
-                            points: &points,
-                            weights: &weights,
-                            z: d.z,
-                            gz: d.gz,
-                            z_sum,
-                            gz_sum,
-                        },
-                    )
                 } else {
                     let main = main_lde.window(0, lde_size, 0)?;
                     backend.try_resident_air(
@@ -383,9 +401,14 @@ fn prove_attempt(
             }
         };
         let mut stride = main_lde.stride(lde_size).min(aux_lde.stride(lde_size));
-        if let Some(d) = &deep {
-            stride = stride.min(d.quotient.stride(lde_size));
-        }
+        let host_quotient = match deep.as_ref().map(|d| d.quotient) {
+            Some(Quotient::Host(lde, _)) => {
+                stride = stride.min(lde.stride(lde_size));
+                Some(lde)
+            }
+            Some(Quotient::Device(_)) => return Err(StarkError::AuxUnavailable),
+            None => None,
+        };
         let mut out = Vec::new();
         for start in (0..lde_size).step_by(stride) {
             // Full-domain windows wrap in place. Only partial windows need
@@ -412,8 +435,8 @@ fn prove_attempt(
                     .take(stride)
                     .collect(),
             };
-            let tile = if let Some(d) = &deep {
-                let quotient = d.quotient.window(start, stride, 0)?;
+            let tile = if let (Some(d), Some(lde)) = (&deep, host_quotient) {
+                let quotient = lde.window(start, stride, 0)?;
                 let quot_slices = quotient.as_slices();
                 coset.deep(
                     &Deep {
@@ -496,12 +519,18 @@ fn prove_attempt(
     drop(inv_shift_powers);
     drop(quot_evals_ext4);
 
-    let Commitment {
-        coeffs: quot_chunk_coeffs,
-        lde: quot_lde,
-        tree: quot_tree,
-    } = plans.encode(quot_chunk_coeffs, backend, ssd_quot, stream_batch_cols)?;
-    let quotient_root = quot_tree.root();
+    let (quot_chunk_coeffs, quotient, quotient_root) = if let Aux::Device(aux) = &aux_data
+        && let Some(q) =
+            backend.try_commit_quotient(aux, &quot_chunk_coeffs, plan_lde, &plans.powers)
+    {
+        let root = q.root;
+        (quot_chunk_coeffs, Quotient::Device(q), root)
+    } else {
+        let Commitment { coeffs, lde, tree } =
+            plans.encode(quot_chunk_coeffs, backend, ssd_quot, stream_batch_cols)?;
+        let root = tree.root();
+        (coeffs, Quotient::Host(lde, tree), root)
+    };
 
     transcript.absorb_digest(&quotient_root);
 
@@ -547,7 +576,7 @@ fn prove_attempt(
     // 6. DEEP composition polynomial D(X) over coset D
     let eta = transcript.challenge_ext4();
     let deep_evals = traverse(Some(Composition {
-        quotient: &quot_lde,
+        quotient: &quotient,
         z,
         gz,
         eta,
@@ -573,21 +602,33 @@ fn prove_attempt(
             .try_open_aux(resident, &query_indices)
             .ok_or(StarkError::AuxUnavailable)?,
     };
-    let quot_rows = quot_lde.rows(&query_indices)?;
+    let quot_rows = match &quotient {
+        Quotient::Host(lde, tree) => lde
+            .rows(&query_indices)?
+            .into_iter()
+            .zip(&query_indices)
+            .map(|(row, &idx)| (row, tree.open(idx).siblings))
+            .collect(),
+        Quotient::Device(q) => backend
+            .try_open_quotient(q, &query_indices)
+            .ok_or(StarkError::AuxUnavailable)?,
+    };
     let openings: Vec<StarkQueryOpening> = query_indices
         .into_iter()
         .zip(main_rows)
         .zip(aux_rows)
         .zip(quot_rows)
         .map(
-            |(((idx, main_row), (aux_row, siblings)), quot_row)| StarkQueryOpening {
+            |(((idx, main_row), (aux_row, siblings)), (quot_row, quot_path))| StarkQueryOpening {
                 query_idx: idx,
                 main_row,
                 main_proof: main_tree.open(idx),
                 aux_row,
                 aux_proof: MerkleProof { siblings },
                 quot_row,
-                quot_proof: quot_tree.open(idx),
+                quot_proof: MerkleProof {
+                    siblings: quot_path,
+                },
             },
         )
         .collect();
@@ -601,7 +642,7 @@ fn prove_attempt(
         main_root,
         aux_root,
         quotient_root,
-        claimed_logup_sum: aux.claimed_sum,
+        claimed_logup_sum: claimed_sum,
         ood: OodEvaluations {
             main_at_z,
             main_at_gz,

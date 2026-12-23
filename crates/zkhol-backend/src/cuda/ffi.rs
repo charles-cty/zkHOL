@@ -53,6 +53,12 @@ unsafe extern "C" {
         op: c_int,
     ) -> c_int;
     pub fn zkhol_cuda_batch(ctx: Handle, batch: *const Batch) -> c_int;
+    pub fn zkhol_cuda_quotient_commit(
+        ctx: Handle,
+        aux_id: u64,
+        id: u64,
+        batch: *const Batch,
+    ) -> c_int;
 }
 
 use zkhol_field::Ext4;
@@ -89,6 +95,7 @@ pub(super) struct Deep {
     pub out: *mut u32,
     pub params: [Ext4; 4],
     pub aux_id: u64,
+    pub quotient_id: u64,
     pub trace_id: u64,
 }
 
@@ -103,6 +110,7 @@ unsafe extern "C" {
         out: *mut u32,
     ) -> c_int;
     pub fn zkhol_cuda_rows(ctx: Handle, batch: *const Rows) -> c_int;
+    pub fn zkhol_cuda_logup_commit(ctx: Handle, rows: *const Rows, batch: *const Batch) -> c_int;
     pub fn zkhol_cuda_deep(ctx: Handle, batch: *const Deep) -> c_int;
     pub fn zkhol_cuda_inverse(ctx: Handle, input: *const u32, out: *mut u32, n: usize) -> c_int;
     pub fn zkhol_cuda_fold(

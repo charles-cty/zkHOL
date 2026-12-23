@@ -69,6 +69,7 @@ typedef struct {
     size_t offset;
 } ZkholBatch;
 int zkhol_cuda_batch(ZkholContext* ctx, const ZkholBatch* batch);
+int zkhol_cuda_quotient_commit(ZkholContext*, uint64_t aux_id, uint64_t id, const ZkholBatch*);
 // Return -1 on cache eviction. Output contains a row then a sibling path per query.
 int zkhol_cuda_aux_open(ZkholContext*, uint64_t id, size_t rows, size_t width, size_t count,
                         const uint32_t* indices, uint32_t* out);
@@ -89,6 +90,9 @@ typedef struct {
     uint64_t trace_id; // Nonzero only for a complete immutable trace.
 } ZkholRows;
 int zkhol_cuda_rows(ZkholContext*, const ZkholRows*);
+// Generate the auxiliary trace directly in the resident coefficient buffer.
+// Return only the LogUp total and the commitment root.
+int zkhol_cuda_logup_commit(ZkholContext*, const ZkholRows*, const ZkholBatch*);
 
 typedef struct {
     size_t n, width, common;
@@ -98,6 +102,7 @@ typedef struct {
     uint32_t* out;
     uint32_t params[4][4]; // z, gz, weighted sum at z, weighted sum at gz
     uint64_t aux_id;
+    uint64_t quotient_id; // Nonzero when all DEEP columns are resident.
     uint64_t trace_id; // Must identify the same common columns as in ZkholRows.
 } ZkholDeep;
 int zkhol_cuda_deep(ZkholContext*, const ZkholDeep*);

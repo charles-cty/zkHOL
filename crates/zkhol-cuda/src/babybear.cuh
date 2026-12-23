@@ -5,23 +5,28 @@ namespace zkhol {
 
 static constexpr uint32_t BB_P = 0x78000001u;
 static constexpr uint64_t BB_P64 = 0x78000001ull;
-static constexpr uint32_t BB_MONTY_NEG_INV = 0x77ffffffu;
+static constexpr uint32_t BB_MONTY_INV = 0x88000001u;
 static constexpr uint32_t BB_MONTY_R2 = 0x45dddde3u; // (2^32 mod P)^2 mod P
 
 __host__ __device__ __forceinline__ uint32_t bb_add(uint32_t a, uint32_t b) {
     uint32_t s = a + b;
+#ifdef __CUDA_ARCH__
+    return min(s, s - BB_P);
+#else
     return (s >= BB_P) ? (s - BB_P) : s;
+#endif
 }
 
 __device__ __forceinline__ uint32_t bb_sub(uint32_t a, uint32_t b) {
-    return (a >= b) ? (a - b) : (a + BB_P - b);
+    return min(a - b, a - b + BB_P);
 }
 
 __device__ __forceinline__ uint32_t bb_monty_mul(uint32_t a, uint32_t b) {
-    uint64_t prod = static_cast<uint64_t>(a) * static_cast<uint64_t>(b);
-    uint32_t t = static_cast<uint32_t>(prod) * BB_MONTY_NEG_INV;
-    uint32_t u = static_cast<uint32_t>((prod + static_cast<uint64_t>(t) * BB_P64) >> 32);
-    return (u >= BB_P) ? (u - BB_P) : u;
+    // m*P and a*b have equal low words. The exact quotient by 2^32
+    // is the difference of the high words, with no borrow. It lies in
+    // (-P, P) for canonical inputs, so a single correction suffices.
+    uint32_t m = (a * b) * BB_MONTY_INV;
+    return bb_sub(__umulhi(a, b), __umulhi(m, BB_P));
 }
 
 __host__ __device__ __forceinline__ uint32_t bb_mul(uint32_t a, uint32_t b) {
