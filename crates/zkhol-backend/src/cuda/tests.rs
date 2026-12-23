@@ -453,3 +453,79 @@ fn fri_duplicate_queries_and_busy_retry() {
     assert_eq!(first[0][..4], evals[4095].0);
     assert_eq!(first[0][4..], evals[8191].0);
 }
+
+#[test]
+#[ignore = "requires a CUDA device"]
+fn resident_aux_openings_follow_generation_and_query_order() {
+    let gpu = CudaBackend::open(0, 1 << 30).unwrap();
+    let chip = ChipKind::SubstTable;
+    let n = 4096;
+    let rows = 4 * n;
+    let aux = matrix(chip.num_aux_cols(), n);
+    let inverse = NttPlan::new(12);
+    let forward = NttPlan::new(14);
+    let shift = F::new(GENERATOR);
+    let powers: Vec<_> = std::iter::successors(Some(F::ONE), |&x| Some(x * shift))
+        .take(n)
+        .collect();
+    let expected = CpuSimdBackend.coset_lde_columns(
+        &aux.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+        4,
+        shift,
+    );
+    let nodes = CpuSimdBackend.commit_matrix(&expected);
+    let first = gpu
+        .try_commit_aux(chip, &aux, &inverse, &forward, &powers)
+        .unwrap();
+    assert_eq!(first.root, nodes[1]);
+    let mut coeffs = aux.clone();
+    for col in &mut coeffs {
+        inverse.inverse(col);
+    }
+    let points = [challenge(1), challenge(2)];
+    let (a, b) = gpu.try_evaluate_aux(&first, points).unwrap();
+    assert_eq!(
+        a,
+        zkhol_field::ntt::evaluate_columns(&coeffs, points[0], false)
+    );
+    assert_eq!(
+        b,
+        zkhol_field::ntt::evaluate_columns(&coeffs, points[1], false)
+    );
+    let indices = [rows - 1, 0, rows / 2 + 1, 0];
+    let openings = gpu.try_open_aux(&first, &indices).unwrap();
+    assert_eq!(openings.len(), indices.len());
+    for ((row, path), i) in openings.into_iter().zip(indices) {
+        assert_eq!(row, expected.iter().map(|c| c[i]).collect::<Vec<_>>());
+        assert_eq!(path.len(), 14);
+        for (level, sibling) in path.iter().enumerate() {
+            assert_eq!(*sibling, nodes[((rows + i) >> level) ^ 1]);
+        }
+    }
+    assert!(gpu.try_open_aux(&first, &[rows]).is_none());
+    let second = gpu
+        .try_commit_aux(chip, &aux, &inverse, &forward, &powers)
+        .unwrap();
+    assert!(gpu.try_open_aux(&first, &indices).is_none());
+    assert!(gpu.try_evaluate_aux(&first, points).is_none());
+    assert!(gpu.try_open_aux(&second, &indices).is_some());
+    // Overwrite the retained matrix with a different device job.
+    gpu.commit_matrix(&matrix(128, rows));
+    assert!(gpu.try_open_aux(&second, &indices).is_none());
+    assert_eq!(gpu.gpu_stats().failures, 0);
+}
+
+#[test]
+#[ignore = "requires a CUDA device"]
+fn large_job_waits_for_the_stream() {
+    let gpu = CudaBackend::open(0, 1 << 30).unwrap();
+    let input = matrix(2, WAIT_ROWS);
+    let busy = gpu.device.lock().unwrap();
+    assert!(gpu.fits(WAIT_ROWS, 2));
+    std::thread::scope(|scope| {
+        let job = scope.spawn(|| gpu.commit_matrix(&input));
+        drop(busy);
+        assert_eq!(job.join().unwrap(), CpuSimdBackend.commit_matrix(&input));
+    });
+    assert_eq!(gpu.gpu_stats().batches, 1);
+}

@@ -39,7 +39,7 @@ pub(super) struct Deep<'a> {
 }
 
 impl Deep<'_> {
-    fn linearize(&self) -> (Vec<Ext4>, Ext4, Ext4) {
+    pub(super) fn linearize(&self) -> (Vec<Ext4>, Ext4, Ext4) {
         let common = self.at_gz.len();
         assert_eq!(self.at_z.len(), common + self.quotient.len());
         let mut power = Ext4::ONE;

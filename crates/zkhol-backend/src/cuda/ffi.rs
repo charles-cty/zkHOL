@@ -28,6 +28,8 @@ pub(super) struct Batch {
     pub extended: *const *mut u32,
     pub digests: *mut u32,
     pub tree: c_int,
+    pub aux_id: u64,
+    pub offset: usize,
 }
 
 pub(super) type Handle = *mut c_void;
@@ -72,6 +74,7 @@ pub(super) struct Rows {
     pub out: *mut u32,
     pub params: [Ext4; 5],
     pub last: u32,
+    pub aux_id: u64,
     pub trace_id: u64,
 }
 
@@ -85,10 +88,20 @@ pub(super) struct Deep {
     pub weights: *const u32,
     pub out: *mut u32,
     pub params: [Ext4; 4],
+    pub aux_id: u64,
     pub trace_id: u64,
 }
 
 unsafe extern "C" {
+    pub fn zkhol_cuda_aux_open(
+        ctx: Handle,
+        id: u64,
+        rows: usize,
+        width: usize,
+        count: usize,
+        indices: *const u32,
+        out: *mut u32,
+    ) -> c_int;
     pub fn zkhol_cuda_rows(ctx: Handle, batch: *const Rows) -> c_int;
     pub fn zkhol_cuda_deep(ctx: Handle, batch: *const Deep) -> c_int;
     pub fn zkhol_cuda_inverse(ctx: Handle, input: *const u32, out: *mut u32, n: usize) -> c_int;
@@ -100,6 +113,14 @@ unsafe extern "C" {
         gamma: *const u32,
         first: u32,
         step: u32,
+    ) -> c_int;
+    pub fn zkhol_cuda_aux_evaluate(
+        ctx: Handle,
+        id: u64,
+        width: usize,
+        n: usize,
+        points: *const u32,
+        out: *mut u32,
     ) -> c_int;
     pub fn zkhol_cuda_evaluate_many(
         ctx: Handle,

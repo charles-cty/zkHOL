@@ -64,8 +64,14 @@ typedef struct {
     uint32_t* const* extended;
     uint32_t* digests;
     int tree;
+    // A nonzero generation retains the matrix and tree above offset words.
+    uint64_t aux_id;
+    size_t offset;
 } ZkholBatch;
 int zkhol_cuda_batch(ZkholContext* ctx, const ZkholBatch* batch);
+// Return -1 on cache eviction. Output contains a row then a sibling path per query.
+int zkhol_cuda_aux_open(ZkholContext*, uint64_t id, size_t rows, size_t width, size_t count,
+                        const uint32_t* indices, uint32_t* out);
 
 // Ext4 values use four consecutive canonical BabyBear words.
 // Row batches read main followed by aux (only digest columns for LogUp).
@@ -79,6 +85,7 @@ typedef struct {
     uint32_t* out;
     uint32_t params[5][4]; // alpha, beta, claim, zeta, lambda
     uint32_t last;
+    uint64_t aux_id;
     uint64_t trace_id; // Nonzero only for a complete immutable trace.
 } ZkholRows;
 int zkhol_cuda_rows(ZkholContext*, const ZkholRows*);
@@ -90,12 +97,15 @@ typedef struct {
     const uint32_t* weights;
     uint32_t* out;
     uint32_t params[4][4]; // z, gz, weighted sum at z, weighted sum at gz
+    uint64_t aux_id;
     uint64_t trace_id; // Must identify the same common columns as in ZkholRows.
 } ZkholDeep;
 int zkhol_cuda_deep(ZkholContext*, const ZkholDeep*);
 int zkhol_cuda_inverse(ZkholContext*, const uint32_t* in, uint32_t* out, size_t n);
 int zkhol_cuda_fold(ZkholContext*, const uint32_t* in, uint32_t* out, size_t n,
                     const uint32_t* gamma, uint32_t first, uint32_t step);
+int zkhol_cuda_aux_evaluate(ZkholContext*, uint64_t id, size_t width, size_t n,
+                            const uint32_t* points, uint32_t* out);
 int zkhol_cuda_evaluate(ZkholContext*, const uint32_t* const* columns, size_t width,
                         size_t n, const uint32_t* point, uint32_t* out);
 // Evaluate at one or two points in a single upload. Outputs are point-major.

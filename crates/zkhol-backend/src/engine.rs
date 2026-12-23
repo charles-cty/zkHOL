@@ -36,6 +36,28 @@ pub struct GpuStats {
     pub trace_reused_bytes: u64,
 }
 
+/// A generation, never a device pointer. Only the original backend can
+/// serve this commitment, and only until its storage is reused.
+pub struct ResidentAux {
+    pub root: Digest,
+    #[cfg(feature = "cuda")]
+    pub(crate) id: u64,
+    #[cfg(feature = "cuda")]
+    pub(crate) chip: ChipKind,
+    #[cfg(feature = "cuda")]
+    pub(crate) rows: usize,
+}
+
+pub type AuxOpening = (Vec<BabyBear>, Vec<Digest>);
+
+#[cfg(feature = "cuda")]
+pub(crate) fn generation() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |i| i.checked_add(1))
+        .expect("trace identifier exhausted")
+}
+
 /// Identifies a single immutable pair of complete LDE matrices. Holding
 /// these borrows prevents mutation or address reuse between AIR and DEEP.
 pub struct TraceLease<'a> {
@@ -47,12 +69,7 @@ pub struct TraceLease<'a> {
 impl<'a> TraceLease<'a> {
     pub fn new(main: &'a [Vec<BabyBear>], aux: &'a [Vec<BabyBear>]) -> Self {
         #[cfg(feature = "cuda")]
-        let id = {
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static NEXT: AtomicU64 = AtomicU64::new(1);
-            NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |i| i.checked_add(1))
-                .expect("trace identifier exhausted")
-        };
+        let id = generation();
         Self {
             #[cfg(feature = "cuda")]
             id,
@@ -169,6 +186,40 @@ pub trait ComputeBackend: Send + Sync {
         _alpha: Ext4,
         _beta: Ext4,
     ) -> Option<Ext4> {
+        None
+    }
+
+    /// Keep auxiliary coefficients, the committed LDE and its tree on device.
+    fn try_commit_aux(
+        &self,
+        _chip: ChipKind,
+        _cols: &[Vec<BabyBear>],
+        _inverse: &NttPlan,
+        _forward: &NttPlan,
+        _powers: &[BabyBear],
+    ) -> Option<ResidentAux> {
+        None
+    }
+
+    fn try_evaluate_aux(
+        &self,
+        _aux: &ResidentAux,
+        _points: [Ext4; 2],
+    ) -> Option<(Vec<Ext4>, Vec<Ext4>)> {
+        None
+    }
+
+    /// Supply the main columns only. The device owns the auxiliary columns.
+    fn try_resident_air(&self, _aux: &ResidentAux, _batch: &AirBatch<'_>) -> Option<Vec<Ext4>> {
+        None
+    }
+
+    /// Supply only the quotient columns. AIR has retained both trace matrices.
+    fn try_resident_deep(&self, _aux: &ResidentAux, _batch: &DeepBatch<'_>) -> Option<Vec<Ext4>> {
+        None
+    }
+
+    fn try_open_aux(&self, _aux: &ResidentAux, _indices: &[usize]) -> Option<Vec<AuxOpening>> {
         None
     }
 

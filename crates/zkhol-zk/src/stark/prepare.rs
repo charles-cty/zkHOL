@@ -9,7 +9,7 @@ use zkhol_field::{BabyBear as F, Digest, GENERATOR, NttPlan, poseidon2::RowHashS
 pub(crate) struct Plans {
     pub n: NttPlan,
     pub lde: NttPlan,
-    powers: Vec<F>,
+    pub(super) powers: Vec<F>,
 }
 
 impl Plans {

@@ -1,6 +1,7 @@
 //! The host keeps the proof state. A device job can fail without changing
 //! the input used by the CPU retry.
 mod ffi;
+use crate::engine::{AuxOpening, ResidentAux, generation};
 use crate::{
     AirBatch, ComputeBackend, ComputeTier, CpuSimdBackend, DeepBatch, EncodedMatrix, FriPrefix,
     FriTail, GpuEligibilityPolicy, GpuStats, HardwarePlan, evaluate_gpu_eligibility,
@@ -18,6 +19,9 @@ use zkhol_store::MemoryBudget;
 
 const MIN_ROWS: usize = 1024;
 const MIN_VECTOR: usize = 1 << 18;
+// Keep small jobs opportunistic. Large jobs can wait for this runtime's
+// single stream instead of recomputing an entire chip on the CPU.
+const WAIT_ROWS: usize = 16 * MIN_ROWS;
 
 fn error(code: i32) -> String {
     // SAFETY: CUDA returns a static, terminated error string.
@@ -32,6 +36,8 @@ fn error(code: i32) -> String {
 enum Job {
     Other,
     Encode,
+    CommitAux,
+    OpenAux,
     Logup,
     Air,
     Interpolate,
@@ -160,12 +166,13 @@ pub(super) fn select(
     None
 }
 
-// Values match ZkholBatch.tree.
+// Resident commitments return only the root to the host.
 #[derive(Clone, Copy, PartialEq)]
 enum Output {
-    Columns = 0,
-    Tree = 1,
-    Root = 2,
+    Columns,
+    Tree,
+    Root,
+    Resident { id: u64, offset: usize },
 }
 
 enum Input<'a> {
@@ -230,9 +237,12 @@ impl CudaBackend {
         })
     }
 
-    fn submit(&self, kind: Job, job: impl FnOnce(Handle) -> i32) -> bool {
-        // Another chip can run on the CPU while this stream is busy.
-        let Ok(mut dev) = self.device.try_lock() else {
+    fn submit(&self, rows: usize, kind: Job, job: impl FnOnce(Handle) -> i32) -> bool {
+        let mut dev = if rows >= WAIT_ROWS {
+            self.device.lock().unwrap()
+        } else if let Ok(device) = self.device.try_lock() {
+            device
+        } else {
             return false;
         };
         if dev.stats.failures != 0 {
@@ -249,6 +259,10 @@ impl CudaBackend {
         // SAFETY: The device remains locked throughout this query.
         self.budget
             .set_live_vram(unsafe { zkhol_cuda_allocated(dev.handle) } as u64);
+        // A generation miss leaves the device usable for other chips.
+        if code == -1 {
+            return false;
+        }
         if code != 0 {
             dev.stats.failures += 1;
             eprintln!("CUDA job failed, continuing on CPU: {}", error(code));
@@ -256,7 +270,7 @@ impl CudaBackend {
         }
         dev.stats.batches += 1;
         match kind {
-            Job::Encode => dev.stats.encodings += 1,
+            Job::Encode | Job::CommitAux => dev.stats.encodings += 1,
             Job::Logup => dev.stats.logup += 1,
             Job::Air => dev.stats.air += 1,
             Job::Interpolate => dev.stats.interpolations += 1,
@@ -271,7 +285,7 @@ impl CudaBackend {
                 dev.stats.folds += count;
                 dev.stats.resident_folds += count;
             }
-            Job::Other => {}
+            Job::Other | Job::OpenAux => {}
         }
         true
     }
@@ -280,10 +294,11 @@ impl CudaBackend {
         rows <= (1 << 27)
             && rows.saturating_mul(width) <= u32::MAX as usize
             && rows.saturating_mul(width).saturating_mul(4) <= self.budget.max_vram_bytes() as usize
-            && self
-                .device
-                .try_lock()
-                .is_ok_and(|dev| dev.stats.failures == 0)
+            && match self.device.try_lock() {
+                Ok(dev) => dev.stats.failures == 0,
+                Err(std::sync::TryLockError::WouldBlock) => rows >= WAIT_ROWS,
+                Err(_) => false,
+            }
     }
 
     fn vector(&self, dst: &mut [F], a: &[F], b: &[F], op: i32) -> bool {
@@ -292,7 +307,7 @@ impl CudaBackend {
         let n = dst.len();
         n >= MIN_VECTOR
             && self.fits(n, 2)
-            && self.submit(Job::Other, |ctx| {
+            && self.submit(n, Job::Other, |ctx| {
                 // SAFETY: F is transparent over u32. All slices have n elements.
                 unsafe {
                     zkhol_cuda_vector(
@@ -346,8 +361,10 @@ impl CudaBackend {
         batch.digests = out.as_mut_ptr().cast();
         // SAFETY: Representations are arrays of canonical u32 words. Column
         // pointers, packed input and output remain live through stream sync.
-        self.submit(Job::Other, |ctx| unsafe { zkhol_cuda_batch(ctx, &batch) })
-            .then_some(out)
+        self.submit(rows, Job::Other, |ctx| unsafe {
+            zkhol_cuda_batch(ctx, &batch)
+        })
+        .then_some(out)
     }
 
     fn evaluate(&self, cols: &[Vec<F>], points: &[Ext4]) -> Option<Vec<Ext4>> {
@@ -359,7 +376,7 @@ impl CudaBackend {
         let columns: Vec<_> = cols.iter().map(|c| c.as_ptr().cast()).collect();
         let mut out = vec![Ext4::ZERO; cols.len() * points.len()];
         // SAFETY: The reduction writes one Ext4 per (point, column) pair.
-        self.submit(Job::Evaluate(points.len() as u64), |ctx| unsafe {
+        self.submit(n, Job::Evaluate(points.len() as u64), |ctx| unsafe {
             zkhol_cuda_evaluate_many(
                 ctx,
                 columns.as_ptr(),
@@ -434,7 +451,7 @@ impl CudaBackend {
             return None;
         }
         let src: Vec<*const u32> = input.iter().map(|c| c.as_ptr().cast()).collect();
-        let mut columns = if output == Output::Root {
+        let mut columns = if matches!(output, Output::Root | Output::Resident { .. }) {
             Vec::new()
         } else {
             vec![vec![F::ZERO; rows]; width]
@@ -443,7 +460,7 @@ impl CudaBackend {
         let fwd = twiddles(rows, &forward.fwd_twiddles);
         let mut nodes = match output {
             Output::Tree => vec![ZERO_DIGEST; 2 * rows],
-            Output::Root => vec![ZERO_DIGEST],
+            Output::Root | Output::Resident { .. } => vec![ZERO_DIGEST],
             Output::Columns => Vec::new(),
         };
         let mut batch = Batch {
@@ -458,9 +475,17 @@ impl CudaBackend {
             } else {
                 dest.as_ptr()
             },
-            tree: output as i32,
+            tree: match output {
+                Output::Columns => 0,
+                Output::Tree => 1,
+                _ => 2,
+            },
             ..Default::default()
         };
+        if let Output::Resident { id, offset } = output {
+            batch.aux_id = id;
+            batch.offset = offset;
+        }
         if tree {
             batch.digests = nodes.as_mut_ptr().cast();
         }
@@ -480,10 +505,100 @@ impl CudaBackend {
         }
         // SAFETY: All lengths and stage counts are checked above. Every
         // pointer array outlives the call. Outputs are disjoint from inputs.
-        self.submit(if tree { Job::Encode } else { Job::Other }, |ctx| unsafe {
-            zkhol_cuda_batch(ctx, &batch)
-        })
-        .then_some(EncodedMatrix { columns, nodes })
+        let job = match output {
+            Output::Resident { .. } => Job::CommitAux,
+            Output::Columns => Job::Other,
+            _ => Job::Encode,
+        };
+        self.submit(rows, job, |ctx| unsafe { zkhol_cuda_batch(ctx, &batch) })
+            .then_some(EncodedMatrix { columns, nodes })
+    }
+    fn air(&self, resident: Option<&ResidentAux>, b: &AirBatch<'_>) -> Option<Vec<Ext4>> {
+        let n = b.points.len();
+        let stride = b.main.first()?.len();
+        if n < MIN_ROWS || !self.fits(stride, b.main.len() + b.aux.len() + 5) {
+            return None;
+        }
+        assert_eq!(b.main.len(), b.chip.num_cols());
+        let aux = b.chip.num_aux_cols();
+        if let Some(r) = resident {
+            assert!(b.aux.is_empty() && r.chip == b.chip && r.rows == n && stride == n);
+        } else {
+            assert_eq!(b.aux.len(), aux);
+        }
+        assert!(b.blowup > 0 && b.blowup <= n && (stride == n || stride == n + b.blowup));
+        assert!(b.main.iter().chain(b.aux).all(|c| c.len() == stride));
+        let input = [b.main, b.aux].concat();
+        let columns: Vec<_> = input.iter().map(|c| c.as_ptr().cast()).collect();
+        let mut out = vec![Ext4::ZERO; n];
+        let c = b.challenges;
+        let batch = Rows {
+            chip: b.chip as usize,
+            main: b.main.len(),
+            aux,
+            digests: b.chip.num_aux_digests() * 4,
+            n,
+            stride,
+            domain: b.domain_size,
+            blowup: b.blowup,
+            columns: columns.as_ptr(),
+            points: b.points.as_ptr().cast(),
+            out: out.as_mut_ptr().cast(),
+            params: [c.alpha, c.beta, c.claimed_sum, c.zeta, c.lambda],
+            last: b.g_last.0,
+            aux_id: resident.map_or(0, |r| r.id),
+            trace_id: resident
+                .map_or_else(|| b.lease.map_or(0, |lease| lease.key(&input)), |r| r.id),
+            ..Default::default()
+        };
+        // SAFETY: The generated kernel checks the chip layout. Each column
+        // spans stride elements, and points and out both have n elements.
+        self.submit(n, Job::Air, |ctx| unsafe { zkhol_cuda_rows(ctx, &batch) })
+            .then_some(out)
+    }
+
+    fn deep(&self, resident: Option<&ResidentAux>, b: &DeepBatch<'_>) -> Option<Vec<Ext4>> {
+        let n = b.points.len();
+        let width = if let Some(r) = resident {
+            assert_eq!(n, r.rows);
+            assert_eq!(b.common, r.chip.num_cols() + r.chip.num_aux_cols());
+            b.columns.len() + b.common
+        } else {
+            b.columns.len()
+        };
+        if n < MIN_ROWS || width == 0 || !self.fits(n, width + 5 + (width * 4).div_ceil(n)) {
+            return None;
+        }
+        assert!(b.common <= width && b.weights.len() == width);
+        assert!(b.columns.iter().all(|c| c.len() == n));
+        for z in [b.z, b.gz] {
+            if z.0[1..].iter().all(|v| v.is_zero()) {
+                assert!(!b.points.contains(&z.0[0]), "DEEP point on coset");
+            }
+        }
+        // Only quotient pointers are supplied on the resident path. C++
+        // checks the generation before skipping the absent trace pointers.
+        let mut columns = vec![ptr::null(); width - b.columns.len()];
+        columns.extend(b.columns.iter().map(|c| c.as_ptr().cast::<u32>()));
+        let mut out = vec![Ext4::ZERO; n];
+        let batch = Deep {
+            n,
+            width,
+            common: b.common,
+            aux_id: resident.map_or(0, |r| r.id),
+            trace_id: resident.map_or_else(
+                || b.lease.map_or(0, |lease| lease.key(&b.columns[..b.common])),
+                |r| r.id,
+            ),
+            columns: columns.as_ptr(),
+            points: b.points.as_ptr().cast(),
+            weights: b.weights.as_ptr().cast(),
+            out: out.as_mut_ptr().cast(),
+            params: [b.z, b.gz, b.z_sum, b.gz_sum],
+        };
+        // SAFETY: There is one weight per column and n input and output rows.
+        self.submit(n, Job::Deep, |ctx| unsafe { zkhol_cuda_deep(ctx, &batch) })
+            .then_some(out)
     }
 }
 
@@ -593,45 +708,127 @@ impl ComputeBackend for CudaBackend {
         };
         // SAFETY: The immutable inputs and mutable slots/phi are disjoint.
         // All pointer arrays and the total remain live until stream sync.
-        self.submit(Job::Logup, |ctx| unsafe { zkhol_cuda_rows(ctx, &batch) })
+        self.submit(n, Job::Logup, |ctx| unsafe { zkhol_cuda_rows(ctx, &batch) })
             .then_some(total)
     }
 
-    fn try_quotient(&self, b: &AirBatch<'_>) -> Option<Vec<Ext4>> {
-        let n = b.points.len();
-        let stride = b.main.first()?.len();
-        if n < MIN_ROWS || !self.fits(stride, b.main.len() + b.aux.len() + 5) {
+    fn try_commit_aux(
+        &self,
+        chip: ChipKind,
+        cols: &[Vec<F>],
+        inverse: &NttPlan,
+        forward: &NttPlan,
+        powers: &[F],
+    ) -> Option<ResidentAux> {
+        let rows = forward.n;
+        if rows < WAIT_ROWS
+            || inverse.n.checked_mul(4)? != rows
+            || cols.len() != chip.num_aux_cols()
+        {
             return None;
         }
-        assert_eq!(b.main.len(), b.chip.num_cols());
-        assert_eq!(b.aux.len(), b.chip.num_aux_cols());
-        assert!(b.blowup > 0 && b.blowup <= n && (stride == n || stride == n + b.blowup));
-        assert!(b.main.iter().chain(b.aux).all(|c| c.len() == stride));
-        let input = [b.main, b.aux].concat();
-        let columns: Vec<_> = input.iter().map(|c| c.as_ptr().cast()).collect();
-        let mut out = vec![Ext4::ZERO; n];
-        let c = b.challenges;
-        let batch = Rows {
-            chip: b.chip as usize,
-            main: b.main.len(),
-            aux: b.aux.len(),
-            digests: b.chip.num_aux_digests() * 4,
-            n,
-            stride,
-            domain: b.domain_size,
-            blowup: b.blowup,
-            columns: columns.as_ptr(),
-            points: b.points.as_ptr().cast(),
-            out: out.as_mut_ptr().cast(),
-            params: [c.alpha, c.beta, c.claimed_sum, c.zeta, c.lambda],
-            last: b.g_last.0,
-            trace_id: b.lease.map_or(0, |lease| lease.key(&input)),
-            ..Default::default()
-        };
-        // SAFETY: The generated kernel checks the chip layout. Each column
-        // spans stride elements, and points and out both have n elements.
-        self.submit(Job::Air, |ctx| unsafe { zkhol_cuda_rows(ctx, &batch) })
-            .then_some(out)
+        // Before DEEP the workspace must fit a quotient commitment and the
+        // larger OOD reduction. FRI may overwrite main, but not aux or its tree.
+        let main = chip.num_cols();
+        let groups = inverse.n.div_ceil(128);
+        let reduction = (main * (inverse.n + 8 * groups)).max(cols.len() * 16 * groups);
+        let depth = rows.ilog2() as usize;
+        let fri = 40 * rows + 256 * (1 + 8 * depth * (depth + 2));
+        let offset = (main * rows + (28 * rows).max(reduction)).max(fri);
+        let words = offset + cols.len() * inverse.n + (cols.len() + 16) * rows;
+        if !self.fits(rows, words.div_ceil(rows)) {
+            return None;
+        }
+        let id = generation();
+        let input: Vec<_> = cols.iter().map(Vec::as_slice).collect();
+        let encoded = self.extend(
+            &input,
+            Some(inverse),
+            forward,
+            powers,
+            None,
+            Output::Resident { id, offset },
+        )?;
+        Some(ResidentAux {
+            root: encoded.nodes[0],
+            id,
+            chip,
+            rows,
+        })
+    }
+
+    fn try_evaluate_aux(
+        &self,
+        aux: &ResidentAux,
+        points: [Ext4; 2],
+    ) -> Option<(Vec<Ext4>, Vec<Ext4>)> {
+        let width = aux.chip.num_aux_cols();
+        let mut out = vec![Ext4::ZERO; 2 * width];
+        // SAFETY: The device checks the generation and dimensions. Both
+        // points and the point-major output live until the stream drains.
+        self.submit(aux.rows, Job::Evaluate(2), |ctx| unsafe {
+            zkhol_cuda_aux_evaluate(
+                ctx,
+                aux.id,
+                width,
+                aux.rows / 4,
+                points.as_ptr().cast(),
+                out.as_mut_ptr().cast(),
+            )
+        })
+        .then(|| {
+            let second = out.split_off(width);
+            (out, second)
+        })
+    }
+
+    fn try_resident_air(&self, aux: &ResidentAux, b: &AirBatch<'_>) -> Option<Vec<Ext4>> {
+        self.air(Some(aux), b)
+    }
+    fn try_resident_deep(&self, aux: &ResidentAux, b: &DeepBatch<'_>) -> Option<Vec<Ext4>> {
+        self.deep(Some(aux), b)
+    }
+
+    fn try_open_aux(&self, aux: &ResidentAux, indices: &[usize]) -> Option<Vec<AuxOpening>> {
+        if !(1..=256).contains(&indices.len()) || indices.iter().any(|&i| i >= aux.rows) {
+            return None;
+        }
+        let width = aux.chip.num_aux_cols();
+        let pitch = width + 8 * aux.rows.ilog2() as usize;
+        let ids: Vec<_> = indices.iter().map(|&i| i as u32).collect();
+        let mut data = vec![F::ZERO; pitch * ids.len()];
+        // SAFETY: Each checked index produces a row and log2(rows) digests.
+        self.submit(aux.rows, Job::OpenAux, |ctx| unsafe {
+            zkhol_cuda_aux_open(
+                ctx,
+                aux.id,
+                aux.rows,
+                width,
+                ids.len(),
+                ids.as_ptr(),
+                data.as_mut_ptr().cast(),
+            )
+        })
+        .then(|| {
+            data.chunks_exact(pitch)
+                .map(|r| {
+                    let (row, path) = r.split_at(width);
+                    (
+                        row.to_vec(),
+                        path.chunks_exact(8)
+                            .map(|d| d.try_into().unwrap())
+                            .collect(),
+                    )
+                })
+                .collect()
+        })
+    }
+
+    fn try_quotient(&self, b: &AirBatch<'_>) -> Option<Vec<Ext4>> {
+        self.air(None, b)
+    }
+    fn try_deep(&self, b: &DeepBatch<'_>) -> Option<Vec<Ext4>> {
+        self.deep(None, b)
     }
 
     fn try_interpolate(
@@ -649,7 +846,7 @@ impl ComputeBackend for CudaBackend {
         let mut out = vec![vec![F::ZERO; n]; 4];
         let dest = output_pointers(&mut out);
         // SAFETY: The stage sizes are checked and all four output columns have n words.
-        self.submit(Job::Interpolate, |ctx| unsafe {
+        self.submit(n, Job::Interpolate, |ctx| unsafe {
             zkhol_cuda_interpolate(
                 ctx,
                 values.as_ptr().cast(),
@@ -675,37 +872,6 @@ impl ComputeBackend for CudaBackend {
         let mut first = self.evaluate(cols, &points)?;
         let second = first.split_off(cols.len());
         Some((first, second))
-    }
-
-    fn try_deep(&self, b: &DeepBatch<'_>) -> Option<Vec<Ext4>> {
-        let n = b.points.len();
-        let width = b.columns.len();
-        if n < MIN_ROWS || width == 0 || !self.fits(n, width + 5 + (width * 4).div_ceil(n)) {
-            return None;
-        }
-        assert!(b.common <= width && b.weights.len() == width);
-        assert!(b.columns.iter().all(|c| c.len() == n));
-        for z in [b.z, b.gz] {
-            if z.0[1..].iter().all(|v| v.is_zero()) {
-                assert!(!b.points.contains(&z.0[0]), "DEEP point on coset");
-            }
-        }
-        let columns: Vec<_> = b.columns.iter().map(|c| c.as_ptr().cast()).collect();
-        let mut out = vec![Ext4::ZERO; n];
-        let batch = Deep {
-            n,
-            width,
-            common: b.common,
-            trace_id: b.lease.map_or(0, |lease| lease.key(&b.columns[..b.common])),
-            columns: columns.as_ptr(),
-            points: b.points.as_ptr().cast(),
-            weights: b.weights.as_ptr().cast(),
-            out: out.as_mut_ptr().cast(),
-            params: [b.z, b.gz, b.z_sum, b.gz_sum],
-        };
-        // SAFETY: There is one weight per column and n input and output rows.
-        self.submit(Job::Deep, |ctx| unsafe { zkhol_cuda_deep(ctx, &batch) })
-            .then_some(out)
     }
 
     fn try_fri_prefix(
@@ -737,7 +903,7 @@ impl ComputeBackend for CudaBackend {
         let mut tail = vec![Ext4::ZERO; tail_len];
         let mut openings = vec![ZERO_DIGEST; queries * pitch];
         let mut trial = transcript.clone();
-        let ok = self.submit(Job::Fri(rounds as u64), |ctx| {
+        let ok = self.submit(n, Job::Fri(rounds as u64), |ctx| {
             // SAFETY: The device lock keeps the pool exclusively reserved
             // until gather finishes. Each call drains its host transfers.
             let mut status = unsafe {
@@ -813,7 +979,7 @@ impl ComputeBackend for CudaBackend {
         assert!(n.is_power_of_two());
         let mut out = vec![Ext4::ZERO; n / 2];
         // SAFETY: The two halves each contain exactly out.len() Ext4 values.
-        self.submit(Job::Fold, |ctx| unsafe {
+        self.submit(n, Job::Fold, |ctx| unsafe {
             zkhol_cuda_fold(
                 ctx,
                 values.as_ptr().cast(),
@@ -874,7 +1040,7 @@ impl ComputeBackend for CudaBackend {
         if n >= MIN_ROWS && self.fits(n, 4) {
             let mut out = vec![Ext4::ZERO; n];
             // SAFETY: Both buffers hold n canonical Ext4 values and out is disjoint.
-            if self.submit(Job::Other, |ctx| unsafe {
+            if self.submit(n, Job::Other, |ctx| unsafe {
                 zkhol_cuda_inverse(ctx, vals.as_ptr().cast(), out.as_mut_ptr().cast(), n)
             }) {
                 return out;

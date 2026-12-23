@@ -49,6 +49,27 @@ __global__ void kernel_ntt_stage(uint32_t* buf, const uint32_t* twiddles_monty, 
     buf[idx_v] = bb_sub(u, t);
 }
 
+// Two adjacent stages share the same four inputs. Keep the intermediate
+// butterflies in registers. Each warp accesses consecutive words per leg.
+__global__ void ntt_pair(uint32_t* data, const uint32_t* tw, unsigned n, unsigned half,
+                         size_t stride) {
+    unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned quarter = n / 4;
+    data += (t / quarter) * stride;
+    t &= quarter - 1;
+    unsigned j = t & (half - 1);
+    data += (t - j) * 4 + j;
+    uint32_t a = data[0], b = bb_monty_mul(data[half], tw[j]);
+    uint32_t c = data[2 * half], d = bb_monty_mul(data[3 * half], tw[j]);
+    uint32_t x = bb_add(a, b), y = bb_sub(a, b);
+    uint32_t z = bb_monty_mul(bb_add(c, d), tw[half + j]);
+    uint32_t w = bb_monty_mul(bb_sub(c, d), tw[2 * half + j]);
+    data[0] = bb_add(x, z);
+    data[half] = bb_add(y, w);
+    data[2 * half] = bb_sub(x, z);
+    data[3 * half] = bb_sub(y, w);
+}
+
 __device__ __forceinline__ void apply_m4_dev(uint32_t& x0, uint32_t& x1, uint32_t& x2, uint32_t& x3) {
     uint32_t t0 = bb_add(x0, x1);
     uint32_t t1 = bb_add(x2, x3);
@@ -228,6 +249,8 @@ struct ZkholContext {
     // any part of it invalidates the entry before it can write there.
     uint64_t trace_id = 0, trace_reused = 0;
     size_t trace_offset = 0, trace_words = 0;
+    uint64_t aux_id = 0;
+    size_t aux_offset = 0, aux_width = 0, aux_rows = 0;
     uint32_t* staging = nullptr;
     size_t staging_words = 0;
 
@@ -239,6 +262,8 @@ struct ZkholContext {
     }
 
     cudaError_t reserve(size_t words) {
+        if (words > aux_offset)
+            aux_id = 0;
         if (words > trace_offset)
             trace_id = 0;
         if (words > limit / sizeof(uint32_t))
@@ -385,6 +410,36 @@ __global__ void reverse_rows(uint32_t* data, size_t n, size_t stride, size_t wid
     }
 }
 
+// Split the row bits into [high 5 | middle | low 5]. Bit reversal
+// pairs each middle index with its reverse. One block owns both tiles,
+// including the fixed points. Padding prevents shared-memory bank conflicts.
+__global__ void reverse_tiles(uint32_t* data, unsigned log_n, size_t stride) {
+    __shared__ uint32_t tile[2][32][33];
+    const unsigned bits = log_n - 10;
+    const unsigned mid = blockIdx.x & ((1u << bits) - 1);
+    const unsigned partner = __brev(mid) >> (32 - bits);
+    if (mid > partner)
+        return;
+    data += (blockIdx.x >> bits) * stride;
+    const unsigned pitch = 1u << (log_n - 5);
+    const unsigned x = threadIdx.x & 31;
+    const unsigned rx = __brev(x) >> 27;
+#pragma unroll
+    for (unsigned y = threadIdx.x >> 5; y < 32; y += 8) {
+        tile[0][y][x] = data[y * pitch + mid * 32 + x];
+        if (mid != partner)
+            tile[1][y][x] = data[y * pitch + partner * 32 + x];
+    }
+    __syncthreads();
+#pragma unroll
+    for (unsigned y = threadIdx.x >> 5; y < 32; y += 8) {
+        const unsigned ry = __brev(y) >> 27;
+        data[y * pitch + partner * 32 + x] = tile[0][rx][ry];
+        if (mid != partner)
+            data[y * pitch + mid * 32 + x] = tile[1][rx][ry];
+    }
+}
+
 __global__ void scale_rows(uint32_t* data, size_t n, size_t stride, size_t width, uint32_t factor,
                            const uint32_t* powers) {
     size_t i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -424,17 +479,28 @@ static cudaError_t transform(cudaStream_t stream, uint32_t* data, size_t n, size
                              uint32_t* scratch, const uint32_t* const* twiddles, uint32_t* early) {
     if (n == 1)
         return cudaSuccess;
-    reverse_rows<<<blocks(n * width), THREADS, 0, stream>>>(data, n, stride, width);
+    unsigned log_n = 0;
+    for (size_t len = n; len > 1; len >>= 1)
+        ++log_n;
+    if (n >= 2048)
+        reverse_tiles<<<n * width / 1024, 256, 0, stream>>>(data, log_n, stride);
+    else
+        reverse_rows<<<blocks(n * width), THREADS, 0, stream>>>(data, n, stride, width);
     CHECK(cudaGetLastError());
     size_t half = 1;
     if (n >= 256) {
         for (; half < 256; half *= 2)
             memcpy(early + half - 1, *twiddles++, half * sizeof(uint32_t));
         CHECK(cudaMemcpyAsync(scratch, early, 255 * sizeof(uint32_t), cudaMemcpyHostToDevice, stream));
-        unsigned log_n = 0;
-        for (size_t len = n; len > 1; len >>= 1)
-            ++log_n;
         ntt_early<<<n * width / 256, 128, 0, stream>>>(data, log_n, stride, scratch);
+        CHECK(cudaGetLastError());
+    }
+    // The paired kernel covers a whole number of blocks for n >= 1024.
+    // Its two twiddle arrays use at most 3*n/4 scratch words.
+    for (; half >= 256 && 2 * half < n; half *= 4) {
+        CHECK(cudaMemcpyAsync(scratch, *twiddles++, half * 4, cudaMemcpyHostToDevice, stream));
+        CHECK(cudaMemcpyAsync(scratch + half, *twiddles++, half * 8, cudaMemcpyHostToDevice, stream));
+        ntt_pair<<<n * width / (4 * THREADS), THREADS, 0, stream>>>(data, scratch, n, half, stride);
         CHECK(cudaGetLastError());
     }
     for (; half < n; half *= 2) {
@@ -529,8 +595,15 @@ static cudaError_t enqueue_batch(ZkholContext* ctx, cudaStream_t stream, const Z
     const size_t matrix = leaves ? 0 : width * rows;
     const size_t hashes = b.digests ? (b.tree ? 16 : 8) * rows : 0;
     // The tree can reuse the transform scratch area.
-    CHECK(ctx->reserve(matrix + (hashes ? hashes : rows)));
-    uint32_t* data = ctx->pool;
+    if (b.offset > ctx->limit / sizeof(uint32_t) ||
+        (b.aux_id && (b.tree != 2 || !b.digests || b.packed || !b.forward || !b.inverse ||
+                     rows != 4 * b.n || b.coefficients)))
+        return cudaErrorInvalidValue;
+    // Pack auxiliary coefficients after the tree. They must survive both
+    // the coset transform and the quotient commitment until OOD evaluation.
+    const size_t coeffs = b.aux_id ? b.n * width : 0;
+    CHECK(ctx->reserve(b.offset + matrix + (hashes ? hashes : rows) + coeffs));
+    uint32_t* data = ctx->pool + b.offset;
     uint32_t* scratch = data + matrix;
     if (!b.packed) {
         if (b.n < rows)
@@ -544,6 +617,9 @@ static cudaError_t enqueue_batch(ZkholContext* ctx, cudaStream_t stream, const Z
         scale_rows<<<blocks(b.n * width), THREADS, 0, stream>>>(data, b.n, rows, width, b.inv_n,
                                                                 nullptr);
         CHECK(cudaGetLastError());
+        if (b.aux_id)
+            CHECK(cudaMemcpy2DAsync(scratch + hashes, b.n * 4, data, rows * 4, b.n * 4, width,
+                                    cudaMemcpyDeviceToDevice, stream));
         if (b.coefficients)
             CHECK(download(ctx, b.coefficients, data, width, b.n, rows));
     }
@@ -572,6 +648,12 @@ static cudaError_t enqueue_batch(ZkholContext* ctx, cudaStream_t stream, const Z
     }
     if (b.extended)
         CHECK(download(ctx, b.extended, data, width, rows, rows));
+    if (b.aux_id) {
+        ctx->aux_id = b.aux_id;
+        ctx->aux_offset = b.offset;
+        ctx->aux_width = width;
+        ctx->aux_rows = rows;
+    }
     return cudaSuccess;
 }
 

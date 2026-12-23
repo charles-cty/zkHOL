@@ -34,6 +34,7 @@ struct Entry {
     cost: Cost,
     cached: Option<(Commitment, Reservation)>,
     proof: Reservation,
+    prefetched: Option<(Vec<Vec<BabyBear>>, Reservation)>,
 }
 
 fn stream_batch_cols(pressure: MemoryPressure) -> usize {
@@ -123,6 +124,23 @@ pub(super) fn prove(
     let mut plans = PlanCache::new();
     let digest_bytes = ir.digest_bytes();
     let mut largest = 0;
+    // Detect an impossible workspace before computing or spilling any roots.
+    // Check the smallest supported mode against the hard process target.
+    for seg in &ir.segments {
+        for (chip, table) in &seg.tables {
+            let n = table.num_rows();
+            let cost = Cost::new(*chip, n, cfg)?;
+            let required = cost.workspace.min(cost.aux_streamed).min(cost.streamed);
+            if required > rt.budget.max_ram_bytes() {
+                return Err(zkhol_store::BudgetError {
+                    phase: format!("{} workspace ({} padded rows)", chip.name(), n),
+                    required,
+                    available: rt.budget.max_ram_bytes(),
+                }
+                .into());
+            }
+        }
+    }
     // Commit in canonical order. Keep only optional state that leaves room
     // for a full proof. When a commitment will not be cached, use the zero-SSD
     // streaming root path so we never write and immediately delete LDE files.
@@ -184,6 +202,7 @@ pub(super) fn prove(
                 cost,
                 cached,
                 proof,
+                prefetched: None,
             }));
             // Evict optional cached commitments before spilling an active table to SSD.
             if !was_spilled && rt.budget.available() < largest + digest_bytes {
@@ -335,6 +354,8 @@ pub(super) fn prove(
                 rt.backend.as_ref(),
                 &p,
                 main,
+                // The active workspace permit now covers the digest columns.
+                entry.prefetched.take().map(|(cols, _permit)| cols),
                 parallel_inner,
                 mode,
                 (mode != StreamMode::None).then_some(&rt.ssd),
@@ -362,11 +383,37 @@ pub(super) fn prove(
         // several chips reject the same inconsistent witness.
         let (current, remaining) = tasks.split_at_mut(count);
         tasks = remaining;
-        let proofs: Vec<_> = current
-            .par_iter_mut()
-            .zip(batch.into_par_iter())
-            .map(work)
-            .collect();
+        // One slot of lookahead. Only read resident inputs and keep the
+        // reservation until the next chip has its own workspace permit.
+        let prove_batch = || {
+            current
+                .par_iter_mut()
+                .zip(batch.into_par_iter())
+                .map(work)
+                .collect::<Vec<_>>()
+        };
+        let proofs = if rayon::current_num_threads() > 1
+            && pressure == MemoryPressure::Normal
+            && rt.plan.active_cuda_device.is_some()
+            && let Some((_, kind, table, entry)) = tasks.first_mut()
+            && !table.is_spilled()
+            && kind.num_aux_digests() != 0
+            && table.num_rows() >= 2048
+            && let Some(permit) = {
+                let bytes = (table.num_rows() * kind.num_aux_digests() * 16) as u64;
+                (rt.budget.available() >= entry.cost.workspace + entry.cost.plan + bytes)
+                    .then(|| rt.budget.try_reserve(bytes, "next chip AST digests").ok())
+                    .flatten()
+            } {
+            let cols = table.all_col_slices().unwrap();
+            let (proofs, prepared) = rayon::join(prove_batch, || {
+                crate::logup::ChipAuxTrace::gather(*kind, &cols, &digests)
+            });
+            entry.prefetched = Some((prepared, permit));
+            proofs
+        } else {
+            prove_batch()
+        };
         for ((idx, _, table, entry), proof) in current.iter_mut().zip(proofs) {
             results[*idx].push(proof?);
             entry.proof.mark_resident();

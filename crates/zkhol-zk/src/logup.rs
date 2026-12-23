@@ -21,9 +21,29 @@ impl ChipAuxTrace {
         backend: &dyn ComputeBackend,
     ) -> Self {
         let cols: Vec<_> = main.iter().map(Vec::as_slice).collect();
-        Self::from_slices(chip, &cols, digests, alpha, beta, backend, true)
+        Self::from_slices(chip, &cols, digests, alpha, beta, backend, true, None)
     }
 
+    pub(crate) fn gather(chip: ChipKind, main: &[&[F]], digests: &AstDigestLookup) -> Vec<Vec<F>> {
+        let d = chip.num_aux_digests();
+        if d == 0 {
+            return Vec::new();
+        }
+        let n = main[0].len();
+        let mut cols = vec![vec![F::ZERO; n]; 4 * d];
+        let mut row = vec![Ext4::ZERO; d];
+        for i in 0..n {
+            digests.fill_digests(chip, |j| main[j][i], &mut row);
+            for (j, digest) in row.iter().enumerate() {
+                for k in 0..4 {
+                    cols[4 * j + k][i] = digest.0[k];
+                }
+            }
+        }
+        cols
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_slices(
         chip: ChipKind,
         main: &[&[F]],
@@ -32,27 +52,20 @@ impl ChipAuxTrace {
         beta: Ext4,
         backend: &dyn ComputeBackend,
         parallel: bool,
+        prefetched: Option<Vec<Vec<F>>>,
     ) -> Self {
         let n = main[0].len();
         let width = chip.num_aux_cols();
         let d = chip.num_aux_digests();
-        let mut cols = vec![vec![F::ZERO; n]; width];
-        if backend.gpu_available(n) {
-            // Gather the irregular AST lookups on the host. The device needs
-            // only the selected digests, independent of the size of the DAG.
-            if d != 0 {
-                let mut row = vec![F::ZERO; main.len()];
-                for i in 0..n {
-                    for (dst, col) in row.iter_mut().zip(main) {
-                        *dst = col[i];
-                    }
-                    for (j, digest) in digests.row_digests(chip, &row).iter().enumerate() {
-                        for k in 0..4 {
-                            cols[4 * j + k][i] = digest.0[k];
-                        }
-                    }
-                }
-            }
+        let gpu = backend.gpu_available(n);
+        let mut cols = if gpu {
+            prefetched.unwrap_or_else(|| Self::gather(chip, main, digests))
+        } else {
+            drop(prefetched);
+            Vec::new()
+        };
+        cols.resize_with(width, || vec![F::ZERO; n]);
+        if gpu {
             if let Some(claimed_sum) = backend.try_logup(chip, main, &mut cols, alpha, beta) {
                 return Self { cols, claimed_sum };
             }
@@ -75,6 +88,7 @@ impl ChipAuxTrace {
             let len = dst[0].len();
             let mut row = vec![F::ZERO; main.len()];
             let mut ext = vec![Ext4::ZERO; main.len()];
+            let mut digs = vec![Ext4::ZERO; d];
             let mut denominators = Vec::new();
             let mut entries = Vec::new();
             let mut slots = Vec::with_capacity(chip.num_logup_slots());
@@ -83,7 +97,7 @@ impl ChipAuxTrace {
                     row[c] = col[block * BLOCK + i];
                     ext[c] = row[c].into();
                 }
-                let digs = digests.row_digests(chip, &row);
+                digests.fill_digests(chip, |j| row[j], &mut digs);
                 for (j, digest) in digs.iter().enumerate() {
                     for k in 0..4 {
                         dst[4 * j + k][i] = digest.0[k];
