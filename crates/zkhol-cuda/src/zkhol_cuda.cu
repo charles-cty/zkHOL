@@ -282,6 +282,8 @@ struct ZkholContext {
     size_t trace_offset = 0, trace_words = 0;
     uint64_t quotient_id = 0;
     size_t quotient_offset = 0;
+    // The coefficients expire before the LDE and tree when FRI starts.
+    size_t quotient_coeff_offset = 0;
     uint64_t aux_id = 0;
     size_t aux_offset = 0, aux_width = 0, aux_rows = 0;
     // Each slot has a generation and an exclusive end in pool words.
@@ -318,6 +320,8 @@ struct ZkholContext {
         for (auto& main : mains)
             if (main.id && (scratch > main.offset || (start < main.end && words > main.offset)))
                 main.id = 0;
+        if (words > quotient_coeff_offset)
+            quotient_coeff_offset = 0;
         if (words > quotient_offset)
             quotient_id = 0;
         if (words > aux_offset)
@@ -698,7 +702,7 @@ static cudaError_t build_tree(ZkholContext* ctx, uint32_t* nodes, size_t rows) {
 }
 
 static cudaError_t enqueue_batch(ZkholContext* ctx, cudaStream_t stream, const ZkholBatch& b,
-                                 bool logup_input = false) {
+                                 bool logup_input = false, const uint32_t* chunks = nullptr) {
     const size_t rows = b.rows, width = b.width;
     const bool leaves = b.packed && width == 8;
     if (!rows || rows > (1u << 27) || !width || width > UINT32_MAX / rows || b.n > rows || !b.n ||
@@ -708,7 +712,7 @@ static cudaError_t enqueue_batch(ZkholContext* ctx, cudaStream_t stream, const Z
         if ((width != 4 && !leaves) || b.columns || b.inverse || b.forward || b.extended || !b.digests ||
             b.n != rows)
             return cudaErrorInvalidValue;
-    } else if (!b.columns && !logup_input) {
+    } else if (!b.columns && !logup_input && !chunks) {
         return cudaErrorInvalidValue;
     }
     if ((b.inverse || b.forward) && ((b.n & (b.n - 1)) || (rows & (rows - 1))))
@@ -757,6 +761,9 @@ static cudaError_t enqueue_batch(ZkholContext* ctx, cudaStream_t stream, const Z
         CHECK(upload_columns(ctx, input + coeffs, b.columns, width, b.n, b.n));
         CHECK(cudaMemcpyAsync(input, input + coeffs, coeffs * sizeof(uint32_t),
                               cudaMemcpyDeviceToDevice, stream));
+    } else if (chunks) {
+        if (!compact || b.inverse || packed_input || b.columns || b.packed)
+            return cudaErrorInvalidValue;
     } else if (logup_input) {
         if (!compact || !b.aux_id)
             return cudaErrorInvalidValue;
@@ -784,7 +791,8 @@ static cudaError_t enqueue_batch(ZkholContext* ctx, cudaStream_t stream, const Z
             unsigned log_n = 0;
             for (size_t len = b.n; len > 1; len >>= 1)
                 ++log_n;
-            reverse_coset<<<b.n * width / 1024, 256, 0, stream>>>(compact, input, scratch, log_n, pitch);
+            reverse_coset<<<b.n * width / 1024, 256, 0, stream>>>(
+                compact, chunks ? chunks : input, scratch, log_n, chunks ? b.n : pitch);
         } else {
             scale_rows<<<blocks(b.n * width), THREADS, 0, stream>>>(data, b.n, rows, width, 0, scratch);
         }
@@ -842,6 +850,7 @@ int zkhol_cuda_quotient_commit(ZkholContext* ctx, uint64_t aux_id, uint64_t id, 
         return -1;
     return submit(ctx, [&](cudaStream_t stream) {
         CHECK(enqueue_batch(ctx, stream, *b));
+        ctx->quotient_coeff_offset = 0;
         ctx->quotient_id = id;
         ctx->quotient_offset = b->offset;
         return cudaSuccess;

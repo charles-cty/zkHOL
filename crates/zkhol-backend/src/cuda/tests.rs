@@ -816,3 +816,126 @@ fn ntt_bands_cover_all_columns_and_tail_lengths() {
     }
     assert_eq!(gpu.gpu_stats().failures, 0);
 }
+
+#[test]
+#[ignore = "requires a CUDA device"]
+fn resident_quotient_checks_the_degree_and_expires_before_openings() {
+    let gpu = CudaBackend::open(0, 1 << 30).unwrap();
+    let n = 4096;
+    let rows = 4 * n;
+    let chip = ChipKind::EqTable;
+    let inverse = NttPlan::new(12);
+    let forward = NttPlan::new(14);
+    let shift = F::new(GENERATOR);
+    let inv = shift.inv();
+    let powers: Vec<_> = std::iter::successors(Some(F::ONE), |&x| Some(x * shift))
+        .take(n)
+        .collect();
+    let inv_powers: Vec<_> = std::iter::successors(Some(F::ONE), |&x| Some(x * inv))
+        .take(rows)
+        .collect();
+    let omega = F::two_adic_generator(14);
+    let points: Vec<_> = std::iter::successors(Some(shift), |&x| Some(x * omega))
+        .take(rows)
+        .collect();
+    let mut main = vec![vec![F::ONE; n]; chip.num_cols()];
+    main[zkhol_ir::eq_cols::LHS_ID] = (0..n as u32).map(F::new).collect();
+    for invalid in [false, true] {
+        if invalid {
+            main[zkhol_ir::eq_cols::ACTIVE][n - 1] = F::TWO;
+        }
+        let input: Vec<_> = main.iter().map(Vec::as_slice).collect();
+        let lde = CpuSimdBackend.coset_lde_columns(&input, 4, shift);
+        let columns: Vec<_> = lde.iter().map(Vec::as_slice).collect();
+        let logup = LogupBatch {
+            chip,
+            main: &input,
+            digests: &[],
+            alpha: challenge(2),
+            beta: challenge(3),
+        };
+        let (aux, sum) = gpu
+            .try_logup_commit(None, &logup, &inverse, &forward, &powers)
+            .unwrap();
+        let challenges = crate::Challenges {
+            claimed_sum: sum,
+            zeta: challenge(1),
+            alpha: logup.alpha,
+            beta: logup.beta,
+            lambda: challenge(4),
+        };
+        let batch = AirBatch {
+            lease: None,
+            chip,
+            main: &columns,
+            aux: &[],
+            points: &points,
+            domain_size: n,
+            blowup: 4,
+            g_last: F::two_adic_generator(12).inv(),
+            challenges: &challenges,
+        };
+        let coords = gpu
+            .try_air_coefficients(&aux, &batch, &forward, &inv_powers)
+            .unwrap();
+        let found = coords
+            .iter()
+            .find_map(|col| (3 * n..rows).find(|&i| col[i] != F::ZERO));
+        assert_eq!(found.is_some(), invalid);
+        let result = gpu
+            .try_air_commit(&aux, &batch, &forward, &inv_powers, &powers)
+            .unwrap();
+        if invalid {
+            assert_eq!(result.err(), found);
+            continue;
+        }
+        // Reserve only enough space for the auxiliary commitment and FRI.
+        // A failed request must leave the AIR and interpolation path usable.
+        let mut tight = CudaBackend::open(0, 1 << 30).unwrap();
+        let tail = chip.num_aux_cols() * n + (chip.num_aux_cols() + 16) * rows;
+        let capacity = (CudaBackend::fri_words(rows) + tail).div_ceil(rows) * rows;
+        tight.budget = MemoryBudget::new(1 << 30, (capacity * 4) as u64);
+        let (small, _) = tight
+            .try_logup_commit(None, &logup, &inverse, &forward, &powers)
+            .unwrap();
+        assert!(
+            tight
+                .try_air_commit(&small, &batch, &forward, &inv_powers, &powers)
+                .is_none()
+        );
+        assert_eq!(
+            tight
+                .try_air_coefficients(&small, &batch, &forward, &inv_powers)
+                .unwrap(),
+            coords
+        );
+        assert_eq!(tight.gpu_stats().failures, 0);
+
+        let q = result.unwrap();
+        let chunks: Vec<_> = (0..12)
+            .map(|j| {
+                let start = (j / 4) * n;
+                coords[j % 4][start..start + n].to_vec()
+            })
+            .collect();
+        let point = challenge(7);
+        assert_eq!(
+            gpu.try_evaluate_quotient(&q, point).unwrap(),
+            zkhol_field::ntt::evaluate_columns(&chunks, point, false)
+        );
+        // Overwrite exactly the low scratch up to the tree allocation.
+        // The coefficient lease expires. Openings still use the live LDE.
+        let words = CudaBackend::fri_words(rows);
+        let a = vec![F::ONE; words / 2];
+        let mut out = vec![F::ZERO; words / 2];
+        assert!(gpu.vector(&mut out, &a, &a, 0));
+        assert!(gpu.try_evaluate_quotient(&q, point).is_none());
+        assert!(gpu.try_open_quotient(&q, &[0, rows - 1]).is_some());
+        let separate = gpu
+            .try_commit_quotient(&aux, &chunks, &forward, &powers)
+            .unwrap();
+        assert_eq!(q.root, separate.root);
+        assert!(gpu.try_evaluate_quotient(&separate, point).is_none());
+    }
+    assert_eq!(gpu.gpu_stats().failures, 0);
+}

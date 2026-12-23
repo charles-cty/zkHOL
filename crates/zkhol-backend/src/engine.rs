@@ -29,6 +29,7 @@ pub struct GpuStats {
     pub logup: u64,
     pub air: u64,
     pub interpolations: u64,
+    pub resident_quotients: u64,
     pub evaluations: u64,
     pub deep: u64,
     pub folds: u64,
@@ -296,6 +297,23 @@ pub trait ComputeBackend: Send + Sync {
 
     /// Supply main columns only when LogUp did not use a resident main trace.
     fn try_resident_air(&self, _aux: &ResidentAux, _batch: &AirBatch<'_>) -> Option<Vec<Ext4>> {
+        None
+    }
+
+    /// Interpolate, check all high coefficients and commit the three chunks.
+    /// Return the first nonzero high coefficient index on a degree violation.
+    fn try_air_commit(
+        &self,
+        _aux: &ResidentAux,
+        _batch: &AirBatch<'_>,
+        _plan: &NttPlan,
+        _inverse_powers: &[BabyBear],
+        _powers: &[BabyBear],
+    ) -> Option<Result<ResidentQuotient, usize>> {
+        None
+    }
+
+    fn try_evaluate_quotient(&self, _q: &ResidentQuotient, _z: Ext4) -> Option<Vec<Ext4>> {
         None
     }
 

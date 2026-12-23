@@ -44,6 +44,7 @@ enum Job {
     Logup,
     Air,
     AirInterpolate,
+    AirCommit,
     Interpolate,
     Evaluate(u64),
     Deep,
@@ -289,7 +290,11 @@ impl CudaBackend {
             }
             Job::Logup => dev.stats.logup += 1,
             Job::Air => dev.stats.air += 1,
-            Job::AirInterpolate => {
+            Job::AirCommit | Job::AirInterpolate => {
+                if matches!(kind, Job::AirCommit) {
+                    dev.stats.encodings += 1;
+                    dev.stats.resident_quotients += 1;
+                }
                 dev.stats.air += 1;
                 dev.stats.interpolations += 1;
             }
@@ -650,6 +655,7 @@ impl CudaBackend {
         resident: Option<&ResidentAux>,
         b: &AirBatch<'_>,
         interpolation: Option<&Batch>,
+        commitment: Option<(&Batch, u64, &mut u32)>,
     ) -> Option<Vec<Ext4>> {
         let n = b.points.len();
         let main_id = resident.map_or(0, |r| r.main_id);
@@ -675,13 +681,22 @@ impl CudaBackend {
         assert!(b.main.iter().chain(b.aux).all(|c| c.len() == stride));
         let input = [b.main, b.aux].concat();
         let columns: Vec<_> = input.iter().map(|c| c.as_ptr().cast()).collect();
-        let (job, mut out) = if interpolation.is_some() {
+        let (job, mut out) = if commitment.is_some() {
+            (Job::AirCommit, Vec::new())
+        } else if interpolation.is_some() {
             (Job::AirInterpolate, Vec::new())
         } else {
             (Job::Air, vec![Ext4::ZERO; n])
         };
         let c = b.challenges;
+        let (quotient, quotient_id, bad) = commitment
+            .map_or((ptr::null(), 0, ptr::null_mut()), |(q, id, bad)| {
+                (ptr::from_ref(q), id, ptr::from_mut(bad))
+            });
         let batch = Rows {
+            quotient,
+            quotient_id,
+            bad,
             chip: b.chip as usize,
             main: b.chip.num_cols(),
             main_id,
@@ -703,8 +718,9 @@ impl CudaBackend {
             ..Default::default()
         };
         // SAFETY: The generated kernel checks the chip layout. Each column
-        // spans stride elements. The fused job writes to the plan's four
-        // coefficient columns instead of the evaluation output.
+        // spans stride elements. Interpolation writes either four host
+        // columns or a degree check result and a root. All buffers live
+        // through stream synchronization.
         self.submit(n, job, |ctx| unsafe { zkhol_cuda_rows(ctx, &batch) })
             .then_some(out)
     }
@@ -1109,7 +1125,77 @@ impl ComputeBackend for CudaBackend {
     }
 
     fn try_resident_air(&self, aux: &ResidentAux, b: &AirBatch<'_>) -> Option<Vec<Ext4>> {
-        self.air(Some(aux), b, None)
+        self.air(Some(aux), b, None, None)
+    }
+
+    fn try_air_commit(
+        &self,
+        aux: &ResidentAux,
+        b: &AirBatch<'_>,
+        plan: &NttPlan,
+        inverse_powers: &[F],
+        powers: &[F],
+    ) -> Option<Result<ResidentQuotient, usize>> {
+        let rows = aux.rows;
+        let n = rows / 4;
+        if plan.n != rows
+            || n < 1024
+            || b.domain_size != n
+            || b.blowup != 4
+            || inverse_powers.len() != rows
+            || powers.len() != n
+        {
+            return None;
+        }
+        let inv = twiddles(rows, &plan.inv_twiddles);
+        let fwd = twiddles(rows, &plan.fwd_twiddles);
+        let interpolation = Batch {
+            n: rows,
+            inverse: inv.as_ptr(),
+            inv_n: plan.inv_n.0,
+            powers: inverse_powers.as_ptr().cast(),
+            ..Default::default()
+        };
+        let id = generation();
+        let mut root = ZERO_DIGEST;
+        let mut bad = 0;
+        let q = Batch {
+            width: 12,
+            n,
+            rows,
+            tree: 2,
+            digests: root.as_mut_ptr().cast(),
+            forward: fwd.as_ptr(),
+            powers: powers.as_ptr().cast(),
+            offset: Self::fri_words(rows),
+            ..Default::default()
+        };
+        self.air(Some(aux), b, Some(&interpolation), Some((&q, id, &mut bad)))?;
+        if bad != u32::MAX {
+            return Some(Err(bad as usize % rows));
+        }
+        Some(Ok(ResidentQuotient {
+            root,
+            id,
+            aux_id: aux.id,
+            rows,
+        }))
+    }
+
+    fn try_evaluate_quotient(&self, q: &ResidentQuotient, z: Ext4) -> Option<Vec<Ext4>> {
+        let mut out = vec![Ext4::ZERO; 12];
+        // SAFETY: The generation identifies 12 resident columns. The point
+        // and output stay live until the device finishes the reduction.
+        self.submit(q.rows, Job::Evaluate(1), |ctx| unsafe {
+            zkhol_cuda_quotient_evaluate(
+                ctx,
+                q.id,
+                q.rows / 4,
+                z.0.as_ptr().cast(),
+                out.as_mut_ptr().cast(),
+            )
+        })
+        .then_some(out)
     }
 
     fn try_air_coefficients(
@@ -1134,7 +1220,7 @@ impl ComputeBackend for CudaBackend {
             coefficients: dest.as_ptr(),
             ..Default::default()
         };
-        self.air(Some(aux), b, Some(&interpolation))?;
+        self.air(Some(aux), b, Some(&interpolation), None)?;
         Some(out)
     }
     fn try_resident_deep(&self, aux: &ResidentAux, b: &DeepBatch<'_>) -> Option<Vec<Ext4>> {
@@ -1208,7 +1294,7 @@ impl ComputeBackend for CudaBackend {
     }
 
     fn try_quotient(&self, b: &AirBatch<'_>) -> Option<Vec<Ext4>> {
-        self.air(None, b, None)
+        self.air(None, b, None, None)
     }
     fn try_deep(&self, b: &DeepBatch<'_>) -> Option<Vec<Ext4>> {
         self.deep(None, None, b)

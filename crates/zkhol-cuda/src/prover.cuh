@@ -116,14 +116,65 @@ int zkhol_cuda_logup_commit(ZkholContext* ctx, const ZkholRows* b, const ZkholBa
 
 // The upper four columns contain packed AIR values. Unpack into the
 // low four columns before reusing the input for transform scratch.
-static cudaError_t enqueue_interpolate(ZkholContext* ctx, size_t n, const U* const* inv, U inv_n,
-                                       const U* powers, U* const* out) {
+static cudaError_t enqueue_inverse(ZkholContext* ctx, size_t n, const U* const* inv) {
     cudaStream_t stream = ctx->stream;
     U* data = ctx->pool;
     U* scratch = data + 4 * n;
     unpack<<<blocks(n), THREADS, 0, stream>>>(reinterpret_cast<Ext*>(scratch), data, n);
     CHECK(cudaGetLastError());
-    CHECK(transform(stream, data, n, n, 4, scratch, inv, ctx->early[0]));
+    return transform(stream, data, n, n, 4, scratch, inv, ctx->early[0]);
+}
+
+// A 4N-point interpolation has four coordinates. Check every coefficient
+// in [3N, 4N) and transpose the first three chunks to chunk-major order.
+__global__ void split_quotient(U* chunks, U* bad, const U* data, const U* powers,
+                               U inv_n, U n) {
+    U i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 4 * n)
+        return;
+    U row = i & (n - 1);
+    U value = bb_mul(bb_mul(data[i], inv_n), powers[row]);
+    U size = n / 4;
+    U chunk = row / size;
+    if (chunk == 3) {
+        if (value)
+            atomicMin(bad, i);
+    } else {
+        U coordinate = i / n;
+        chunks[(4 * chunk + coordinate) * size + (row & (size - 1))] = value;
+    }
+}
+
+static cudaError_t enqueue_quotient(ZkholContext* ctx, const ZkholRows& b) {
+    const auto& plan = *b.interpolation;
+    const auto& q = *b.quotient;
+    const size_t n = b.n;
+    cudaStream_t stream = ctx->stream;
+    CHECK(enqueue_inverse(ctx, n, plan.inverse));
+    U* powers = ctx->pool + 4 * n;
+    U* bad = powers + n;
+    // OOD needs only the bottom of the FRI scratch area. Use its top
+    // for the 12 coefficient columns until the last evaluation finishes.
+    const size_t offset = q.offset - 3 * n;
+    U* chunks = ctx->pool + offset;
+    CHECK(cudaMemcpyAsync(powers, plan.powers, n * 4, cudaMemcpyHostToDevice, stream));
+    CHECK(cudaMemsetAsync(bad, 0xff, sizeof(U), stream));
+    split_quotient<<<blocks(4 * n), THREADS, 0, stream>>>(chunks, bad, ctx->pool, powers, plan.inv_n, n);
+    CHECK(cudaGetLastError());
+    CHECK(cudaMemcpyAsync(b.bad, bad, sizeof(U), cudaMemcpyDeviceToHost, stream));
+    CHECK(enqueue_batch(ctx, stream, q, false, chunks));
+    ctx->quotient_id = b.quotient_id;
+    ctx->quotient_offset = q.offset;
+    ctx->quotient_coeff_offset = offset;
+    return cudaSuccess;
+}
+
+static cudaError_t enqueue_interpolate(ZkholContext* ctx, size_t n, const U* const* inv, U inv_n,
+                                       const U* powers, U* const* out) {
+    cudaStream_t stream = ctx->stream;
+    U* data = ctx->pool;
+    U* scratch = data + 4 * n;
+    CHECK(enqueue_inverse(ctx, n, inv));
     scale_rows<<<blocks(4 * n), THREADS, 0, stream>>>(data, n, n, 4, inv_n, nullptr);
     CHECK(cudaGetLastError());
     CHECK(cudaMemcpyAsync(scratch, powers, n * 4, cudaMemcpyHostToDevice, stream));
@@ -136,7 +187,7 @@ int zkhol_cuda_rows(ZkholContext* ctx, const ZkholRows* b) {
     const bool logup = b->trace != nullptr;
     const auto* plan = b->interpolation;
     if (plan && (logup || !b->aux_id || plan->n != b->n || !plan->inverse ||
-                 !plan->powers || !plan->coefficients))
+                 !plan->powers || (!plan->coefficients && !b->quotient)))
         return cudaErrorInvalidValue;
     const auto* main = ctx->find_main(b->main_id);
     if (b->main_id && (logup || !b->aux_id || !main || main->rows != b->n ||
@@ -149,6 +200,16 @@ int zkhol_cuda_rows(ZkholContext* ctx, const ZkholRows* b) {
         b->main > 65536 || b->aux > 65536 || b->digests > b->aux || b->chip > 255 ||
         (!logup && (!b->points || !b->domain || b->domain > (1u << 27) || b->blowup > n)))
         return cudaErrorInvalidValue;
+    if (const auto* q = b->quotient) {
+        if (!plan || !b->bad || !b->quotient_id || b->blowup != 4 || b->domain * 4 != n ||
+            q->width != 12 || q->n != b->domain || q->n < 1024 || q->rows != n ||
+            q->tree != 2 || !q->digests || !q->forward || q->inverse || q->main_id || q->aux_id ||
+            q->offset < 9 * n)
+            return cudaErrorInvalidValue;
+        size_t upload = main ? 0 : b->main * n;
+        if (q->offset > ctx->aux_offset || 28 * n + upload > ctx->aux_offset - q->offset)
+            return -1;
+    }
     return submit(ctx, [&](cudaStream_t stream) {
         size_t matrix = (b->main + b->aux) * stride;
         // The scan hierarchy above the first level needs at most n elements.
@@ -197,7 +258,9 @@ int zkhol_cuda_rows(ZkholContext* ctx, const ZkholRows* b) {
         r.points = plan ? scratch : scratch + 4 * n;
         CHECK(cudaMemcpyAsync(r.points, b->points, n * 4, cudaMemcpyHostToDevice, stream));
         CHECK(launch_rows(stream, r, b->chip, b->main, b->aux, b->digests, false, ctx->row_threads(n)));
-        if (plan) {
+        if (b->quotient) {
+            CHECK(enqueue_quotient(ctx, *b));
+        } else if (plan) {
             CHECK(enqueue_interpolate(ctx, n, plan->inverse, plan->inv_n, plan->powers,
                                       plan->coefficients));
         } else {
@@ -360,11 +423,12 @@ __global__ void evaluate(const T* in, Ext* out, U n, U groups, EvalPowers powers
 static int evaluate_many(ZkholContext* ctx, const U* const* columns, size_t width, size_t n,
                          const U* points, size_t count, U* out, uint64_t id) {
     const auto* main = ctx->find_main(id);
-    if (id && !main && id != ctx->aux_id)
+    bool quotient = id && id == ctx->quotient_id;
+    if (id && !main && id != ctx->aux_id && !(quotient && ctx->quotient_coeff_offset))
         return -1;
-    const size_t offset = main ? main->offset : ctx->aux_offset;
+    const size_t offset = quotient ? ctx->quotient_coeff_offset : main ? main->offset : ctx->aux_offset;
     if (id && ((main ? main->rows : ctx->aux_rows) != 4 * n ||
-               (main ? main->width : ctx->aux_width) != width))
+               (quotient ? 12 : main ? main->width : ctx->aux_width) != width))
         return cudaErrorInvalidValue;
     static_assert(THREADS == 128, "seven reduction stages");
     if (n < THREADS || n > (1u << 27) || !width || width > UINT32_MAX / n || !count || count > 2)
@@ -379,7 +443,7 @@ static int evaluate_many(ZkholContext* ctx, const U* const* columns, size_t widt
         CHECK(ctx->reserve(words));
         const U* input = ctx->pool;
         if (id)
-            input += offset + (width + 16) * 4 * n;
+            input += quotient ? offset : offset + (width + 16) * 4 * n;
         else
             CHECK(upload_columns(ctx, ctx->pool, columns, width, n, n));
         Ext z[2] = {read_ext(points), count == 2 ? read_ext(points + 4) : Ext{}};
@@ -418,6 +482,13 @@ static int evaluate_many(ZkholContext* ctx, const U* const* columns, size_t widt
 int zkhol_cuda_evaluate_many(ZkholContext* ctx, const U* const* columns, size_t width, size_t n,
                              const U* points, size_t count, U* out) {
     return evaluate_many(ctx, columns, width, n, points, count, out, 0);
+}
+
+int zkhol_cuda_quotient_evaluate(ZkholContext* ctx, uint64_t id, size_t n,
+                                 const U* point, U* out) {
+    if (!id || id != ctx->quotient_id || !ctx->quotient_coeff_offset)
+        return -1;
+    return evaluate_many(ctx, nullptr, 12, n, point, 1, out, id);
 }
 
 int zkhol_cuda_aux_evaluate(ZkholContext* ctx, uint64_t id, size_t width, size_t n,

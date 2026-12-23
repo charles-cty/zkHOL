@@ -41,8 +41,8 @@ Check `active_cuda_device` in the hardware report. The `eligible` flag describes
 | --- | --- | --- |
 | Commitments | Inverse NTT, coset scaling, padding, forward NTT, Poseidon2 row hashes and Merkle layers | Absorb one root per commitment. Main, auxiliary and quotient matrices can stay in VRAM until query extraction. |
 | LogUp | Evaluate slots, invert denominators, sum rows and compute the exclusive prefix with a hierarchical scan | Gather AST digests from the DAG. Read the total. The fused path also returns the auxiliary root. |
-| AIR and quotient | Evaluate constraints on the coset. Interpolate the four coordinates and undo the coset shift. | Check the degree bound and split coefficients into chunks. |
-| OOD and DEEP | Evaluate both points in one pass over the coefficients. Reuse resident main and auxiliary coefficients. Evaluate both DEEP fractions per row. | Derive challenges and compute the common weights and weighted opening sums. |
+| AIR and quotient | Evaluate constraints, interpolate, check the degree and split the coefficients when the quotient fits. | Reject any degree violation before absorbing the root. Check downloaded coefficients on the fallback path. |
+| OOD and DEEP | Evaluate both points in one pass over the coefficients. Reuse resident main, auxiliary and quotient coefficients. Evaluate both DEEP fractions per row. | Derive challenges and compute the common weights and weighted opening sums. |
 | FRI | Commit and fold large layers. Gather values and authentication paths in query order. | Absorb roots, sample challenges, finish small layers and assemble openings. |
 
 Cargo generates kernels for all 17 chip types from the Rust `AirField` formulas in `zkhol-ir`. It also generates Poseidon2 constants from the Rust parameters. The two backends share NTT plans and use canonical BabyBear and Ext4 coordinates.
@@ -77,7 +77,13 @@ In SSD mode the host writes bounded batches of extended columns and updates the 
 
 For at least 16,384 extended rows, an in-memory chip can fuse LogUp with the auxiliary commitment. The scan writes slots and prefix columns directly into the buffer for the inverse NTT. This avoids downloading them and uploading the same data again. The `logup_commit` interval includes both stages. On the separate path, add the `logup` and `aux_commit` intervals for comparison.
 
-For a resident auxiliary commitment, AIR writes four packed coordinates per row into the upper half of an eight-column buffer. Interpolation unpacks into the lower half, then uses the upper half for scratch. Only the interpolated coefficients return to the host for the full degree check. The `air_interpolate` interval includes both operations and setup of the coset powers. On the separate path, `air` measures evaluation and `quotient` includes interpolation.
+For a resident auxiliary commitment, AIR writes four packed coordinates per row into the upper half of an eight-column buffer. Interpolation unpacks into the lower half, then uses the upper half for scratch.
+
+When a 4× extension and its quotient fit, a CUDA kernel scales all four coordinates and checks every coefficient in the range `[3N, 4N)`. It uses an unsigned atomic minimum to report the first nonzero coefficient in coordinate-major order. The host accepts only the all-ones success value after stream synchronization. Any violation aborts the proof before the transcript absorbs the quotient root.
+
+The same kernel writes the first three chunks as 12 columns of length `N` at the high end of the future FRI scratch area. The GPU uses them for the forward transform, commitment and evaluation at `z`. Only the degree check result and root return before sampling `z`. The columns expire when FRI reuses their storage. The quotient LDE and tree remain available for DEEP and openings. This saves a download of `16N` words and two uploads of `12N` words. It requires no larger allocation.
+
+The `air_interpolate_commit` interval covers AIR through commitment. The `Resident quotients` counter records the number of such jobs. For comparison, add `air_interpolate` and `quotient` on the path with a host degree check. On the separate path, add `air` and `quotient`.
 
 For OOD evaluation, each warp reads 128 coefficients in four contiguous groups of 32. Each lane combines four values with powers of the evaluation point. Five shuffle steps combine the partial sums. The reduction repeats on the group outputs until one value remains per column and point.
 
@@ -86,13 +92,13 @@ The following regions share the device pool. Offsets count field elements.
 | Region in address order | Lifetime |
 | --- | --- |
 | Shared scratch | Interpolation, OOD reductions, DEEP output and FRI use it in sequence. |
-| Quotient LDE and Merkle tree | After the host checks the degree bound, the GPU commits the 12 chunk columns. DEEP reads the LDE. Query extraction reads the rows and paths. |
+| Quotient LDE and Merkle tree | The GPU commits the 12 chunk columns. DEEP reads the LDE. Query extraction reads the rows and paths. |
 | Optional main LDE | For a host commitment, AIR uploads the columns and DEEP reuses them. |
 | Auxiliary LDE and Merkle tree | AIR, DEEP and query extraction share this commitment. |
 | Auxiliary coefficients | LogUp writes the evaluations. The inverse NTT overwrites them. OOD reads the coefficients. |
 | Current and later main slots | Each slot contains the LDE, tree, coefficients and original trace. |
 
-If the quotient region does not fit, the scheduler can still retain the auxiliary commitment and use host storage for the quotient. Separate generation IDs protect both regions. An overlapping write invalidates the affected generation. Replacement of an auxiliary commitment also invalidates its quotient. If a required generation is lost, the prover retries that chip on the CPU from the immutable source columns. The host checks the quotient degree before committing any chunks.
+If the quotient region does not fit, the scheduler can still retain the auxiliary commitment and use host storage for the quotient. Separate generation IDs protect both regions. An overlapping write invalidates the affected generation. Replacement of an auxiliary commitment also invalidates its quotient. If a required generation is lost, the prover retries that chip on the CPU from the immutable source columns. With host storage, Rust checks the full high-degree range before encoding the chunks.
 
 Under normal memory pressure, one Rayon task can prepare the next resident chip's AST digest columns with a separate RAM reservation.
 
@@ -109,7 +115,7 @@ cargo test --locked --release -p zkhol-cli --features cuda --test cuda -- --igno
 python3 scripts/compare_cuda.py target/release/zkhol --steps 4096 --runs 5
 ```
 
-The backend diagnostics open CUDA device 0 directly. They check all chip types against scalar formulas, including transition windows, inactive slots and partial scan blocks. They also check field boundary values, two-point evaluation, transforms, commitments, trace invalidation, duplicate queries, CPU retry and pool accounting. The FRI test compares all rounds and the final transcript with the CPU for 1, 24 and 256 queries. The main cache tests cover slot replacement, pool pressure, duplicate queries, CPU retry and rejection of invalid AIR input on the fused path. The SSD test compares both streaming modes with a resident CPU proof and checks rejection of an invalid trace. The CLI test uses one Rayon worker to exercise each CUDA stage, compares complete proof files byte for byte and verifies both against a separately exported statement.
+The backend diagnostics open CUDA device 0 directly. They check all chip types against scalar formulas, including transition windows, inactive slots and partial scan blocks. They also check field boundary values, two-point evaluation, transforms, commitments, trace invalidation, duplicate queries, CPU retry and pool accounting. The FRI test compares all rounds and the final transcript with the CPU for 1, 24 and 256 queries. The main cache tests cover slot replacement, pool pressure, duplicate queries, CPU retry and rejection of invalid AIR input on the fused path. The quotient tests compare the device result with host splitting, check the first invalid coefficient, fill the coefficient area while the tree stays live and test a pool that fits only the auxiliary commitment and FRI. The SSD test compares both streaming modes with a resident CPU proof and checks rejection of an invalid trace. The CLI test uses one Rayon worker to exercise each CUDA stage, compares complete proof files byte for byte and verifies both against a separately exported statement.
 
 The benchmark alternates CPU and CUDA runs of the same binary. To compare two CUDA builds on one device, add `--baseline /path/to/previous/zkhol`. Use the same environment for both binaries. The script discards one warm-up per mode and reports the median proving time and the ratio of the reference time to the new CUDA time. It rejects missing commitments, CUDA errors and changes to the segment count. Proving time excludes initialization and verification.
 

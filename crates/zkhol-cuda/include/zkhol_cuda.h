@@ -93,6 +93,11 @@ typedef struct {
     uint64_t trace_id; // Nonzero only for a complete immutable trace.
     // Optional inverse plan and four coefficient destinations for full AIR.
     const ZkholBatch* interpolation;
+    // Optional device degree check and commitment. Return the first bad
+    // coordinate-major coefficient index or UINT32_MAX on success.
+    const ZkholBatch* quotient;
+    uint64_t quotient_id;
+    uint32_t* bad;
 } ZkholRows;
 int zkhol_cuda_rows(ZkholContext*, const ZkholRows*);
 // Generate the auxiliary trace directly in the resident coefficient buffer.
@@ -114,6 +119,8 @@ int zkhol_cuda_deep(ZkholContext*, const ZkholDeep*);
 int zkhol_cuda_inverse(ZkholContext*, const uint32_t* in, uint32_t* out, size_t n);
 int zkhol_cuda_fold(ZkholContext*, const uint32_t* in, uint32_t* out, size_t n,
                     const uint32_t* gamma, uint32_t first, uint32_t step);
+int zkhol_cuda_quotient_evaluate(ZkholContext*, uint64_t id, size_t n,
+                                 const uint32_t* point, uint32_t* out);
 int zkhol_cuda_aux_evaluate(ZkholContext*, uint64_t id, size_t width, size_t n,
                             const uint32_t* points, uint32_t* out);
 int zkhol_cuda_evaluate(ZkholContext*, const uint32_t* const* columns, size_t width,

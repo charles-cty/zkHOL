@@ -86,6 +86,9 @@ pub(super) struct Rows {
     pub aux_id: u64,
     pub trace_id: u64,
     pub interpolation: *const Batch,
+    pub quotient: *const Batch,
+    pub quotient_id: u64,
+    pub bad: *mut u32,
 }
 
 #[repr(C)]
@@ -125,6 +128,13 @@ unsafe extern "C" {
         gamma: *const u32,
         first: u32,
         step: u32,
+    ) -> c_int;
+    pub fn zkhol_cuda_quotient_evaluate(
+        ctx: Handle,
+        id: u64,
+        n: usize,
+        point: *const u32,
+        out: *mut u32,
     ) -> c_int;
     pub fn zkhol_cuda_aux_evaluate(
         ctx: Handle,

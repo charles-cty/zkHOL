@@ -512,37 +512,41 @@ fn prove_attempt(
         }
         Ok(())
     };
+    let mut resident_quotient = None;
     let interpolated = if let Aux::Device(resident) = &aux_data {
-        let coefficients = {
-            let window;
-            let columns = match &main {
-                Prepared::Host(data) => {
-                    window = data.lde.window(0, lde_size, 0)?;
-                    window.as_slices()
-                }
-                Prepared::Device(_) => Vec::new(),
-            };
-            backend
-                .try_air_coefficients(
-                    resident,
-                    &zkhol_backend::AirBatch {
-                        lease: None,
-                        chip,
-                        main: &columns,
-                        aux: &[],
-                        points: &device_points,
-                        domain_size,
-                        blowup,
-                        g_last,
-                        challenges: &challenges,
-                    },
-                    plan_lde,
-                    &inv_shift_powers,
-                )
-                .ok_or(StarkError::AuxUnavailable)?
+        let window;
+        let columns = match &main {
+            Prepared::Host(data) => {
+                window = data.lde.window(0, lde_size, 0)?;
+                window.as_slices()
+            }
+            Prepared::Device(_) => Vec::new(),
         };
-        phase("air_interpolate");
-        Some(coefficients)
+        let batch = zkhol_backend::AirBatch {
+            lease: None,
+            chip,
+            main: &columns,
+            aux: &[],
+            points: &device_points,
+            domain_size,
+            blowup,
+            g_last,
+            challenges: &challenges,
+        };
+        if let Some(result) =
+            backend.try_air_commit(resident, &batch, plan_lde, &inv_shift_powers, &plans.powers)
+        {
+            resident_quotient =
+                Some(result.map_err(|bad_idx| StarkError::ConstraintViolation { chip, bad_idx })?);
+            phase("air_interpolate_commit");
+            None
+        } else {
+            let coefficients = backend
+                .try_air_coefficients(resident, &batch, plan_lde, &inv_shift_powers)
+                .ok_or(StarkError::AuxUnavailable)?;
+            phase("air_interpolate");
+            Some(coefficients)
+        }
     } else {
         backend
             .try_interpolate(&quot_evals_ext4, plan_lde, &inv_shift_powers)
@@ -555,7 +559,7 @@ fn prove_attempt(
         for (coord, coeffs) in per_coord.into_iter().enumerate() {
             split(coord, coeffs)?;
         }
-    } else {
+    } else if resident_quotient.is_none() {
         for coord in 0..4 {
             split(coord, interp_coord(coord))?;
         }
@@ -563,17 +567,20 @@ fn prove_attempt(
     drop(inv_shift_powers);
     drop(quot_evals_ext4);
 
-    let (quot_chunk_coeffs, quotient, quotient_root) = if let Aux::Device(aux) = &aux_data
+    let (quot_chunk_coeffs, quotient, quotient_root) = if let Some(q) = resident_quotient {
+        let root = q.root;
+        (None, Quotient::Device(q), root)
+    } else if let Aux::Device(aux) = &aux_data
         && let Some(q) =
             backend.try_commit_quotient(aux, &quot_chunk_coeffs, plan_lde, &plans.powers)
     {
         let root = q.root;
-        (quot_chunk_coeffs, Quotient::Device(q), root)
+        (Some(quot_chunk_coeffs), Quotient::Device(q), root)
     } else {
         let Commitment { coeffs, lde, tree } =
             plans.encode(quot_chunk_coeffs, backend, ssd_quot, stream_batch_cols)?;
         let root = tree.root();
-        (coeffs, Quotient::Host(lde, tree), root)
+        (Some(coeffs), Quotient::Host(lde, tree), root)
     };
 
     transcript.absorb_digest(&quotient_root);
@@ -606,9 +613,15 @@ fn prove_attempt(
             .ok_or(StarkError::AuxUnavailable)?,
     };
     drop(aux_coeffs);
-    let quot_at_z = backend
-        .try_evaluate(&quot_chunk_coeffs, z)
-        .unwrap_or_else(|| evaluate_columns(&quot_chunk_coeffs, z, parallel));
+    let quot_at_z = match (&quotient, &quot_chunk_coeffs) {
+        (_, Some(coeffs)) => backend
+            .try_evaluate(coeffs, z)
+            .unwrap_or_else(|| evaluate_columns(coeffs, z, parallel)),
+        (Quotient::Device(q), None) => backend
+            .try_evaluate_quotient(q, z)
+            .ok_or(StarkError::AuxUnavailable)?,
+        (Quotient::Host(..), None) => unreachable!(),
+    };
     drop(quot_chunk_coeffs);
 
     for &v in main_at_z
@@ -1081,6 +1094,7 @@ fn cuda_main_retry_matches_cpu_and_checks_high_coefficients() {
         );
     }
     assert_eq!(gpu.gpu_stats().air, 1);
+    assert_eq!(gpu.gpu_stats().resident_quotients, 1);
     cols[zkhol_ir::eq_cols::ACTIVE][n / 2] = F::TWO;
     assert!(matches!(
         prove(&cols, gpu, Some(Prepared::Device(commit(&cols)))),
