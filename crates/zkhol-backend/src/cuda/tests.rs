@@ -172,9 +172,14 @@ fn all_chip_kernels_match_scalar_constraints_and_slots() {
     let n = MIN_ROWS;
     let g_last = F::two_adic_generator(8).inv();
     let omega = F::two_adic_generator(10);
-    let points: Vec<_> = (0..n)
+    let mut points: Vec<_> = (0..n)
         .map(|i| F::new(GENERATOR) * omega.pow(i as u64))
         .collect();
+    // Exercise the standalone kernel's zero-denominator path as well
+    // as the coset points used by the prover.
+    points[2] = F::ONE;
+    points[3] = g_last;
+    points[4] = F::NEG_ONE;
     let row = |cols: &[Vec<F>], i: usize| {
         cols.iter()
             .map(|v| Ext4::from_base(v[i]))
@@ -199,9 +204,24 @@ fn all_chip_kernels_match_scalar_constraints_and_slots() {
                     challenges: &c,
                 })
                 .unwrap();
-            for i in [0, 1, 17, 127, 512, n - 4, n - 1] {
+            for i in [0, 1, 2, 3, 4, 17, 127, 512, n - 4, n - 1] {
                 let j = (i + 4) % stride;
-                let mut f = ConstraintFolder::new(points[i].into(), n / 4, g_last, c.lambda);
+                let mut f = if (2..=4).contains(&i) {
+                    let x = points[i];
+                    let inv = |value: F| Ext4::from_base(value.try_inv().unwrap_or(F::ZERO));
+                    ConstraintFolder {
+                        x: x.into(),
+                        g_last: g_last.into(),
+                        inv_zh: inv(x.pow((n / 4) as u64) - F::ONE),
+                        inv_first: inv(x - F::ONE),
+                        inv_last: inv(x - g_last),
+                        lambda: c.lambda,
+                        lambda_pow: Ext4::ONE,
+                        acc: Ext4::ZERO,
+                    }
+                } else {
+                    ConstraintFolder::new(points[i].into(), n / 4, g_last, c.lambda)
+                };
                 eval_chip_full_air(
                     chip,
                     &row(&main, i),
@@ -736,4 +756,63 @@ fn main_slots_survive_the_barrier_and_reject_stale_generations() {
     let plan = gpu.plan_main(&tables);
     assert!(plan[0].is_some() && plan[1].is_none());
     assert!(plan[0].as_ref().unwrap().pool_words < required);
+}
+
+#[test]
+#[ignore = "requires a CUDA device"]
+fn signed_sbox_and_wide_products_match_cpu_at_boundaries() {
+    let gpu = CudaBackend::open(0, 1 << 30).unwrap();
+    let values = [0, 1, 1 << 27, 1 << 30, P - 2, P - 1].map(F::new);
+    for width in [7, 8, 9, 38, 59, 128] {
+        let cols: Vec<Vec<F>> = (0..width)
+            .map(|j| {
+                (0..MIN_ROWS)
+                    .map(|i| values[(i + i / values.len() * j) % values.len()])
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            gpu.commit_matrix(&cols),
+            CpuSimdBackend.commit_matrix(&cols)
+        );
+    }
+    // The fourth coordinate of the first product sums four (P-1)^2
+    // terms. Its unreduced quotient exceeds a 32-bit word.
+    let gamma = Ext4([F::NEG_ONE; 4]);
+    let mut input = vec![Ext4::ZERO; MIN_ROWS];
+    input[0] = gamma;
+    for (i, slot) in input.iter_mut().enumerate().take(MIN_ROWS / 2).skip(1) {
+        *slot = Ext4(std::array::from_fn(|j| values[(i + j) % values.len()]));
+    }
+    let got = gpu.try_fold(&input, gamma, F::ONE, F::ONE).unwrap();
+    for (i, &v) in got.iter().enumerate() {
+        assert_eq!(v, input[i] * F::TWO.inv() + gamma * input[i]);
+    }
+    assert_eq!(gpu.gpu_stats().failures, 0);
+}
+
+#[test]
+#[ignore = "requires a CUDA device"]
+fn ntt_bands_cover_all_columns_and_tail_lengths() {
+    let gpu = CudaBackend::open(0, 1 << 30).unwrap();
+    for log_n in 17..=19 {
+        let n = 1 << log_n;
+        let mut cols = matrix(3, n);
+        let inverse = NttPlan::new(log_n);
+        let forward = NttPlan::new(log_n + 2);
+        let shift = F::new(GENERATOR);
+        let powers: Vec<_> = std::iter::successors(Some(F::ONE), |&x| Some(x * shift))
+            .take(n)
+            .collect();
+        let expected = CpuSimdBackend.coset_lde_columns(
+            &cols.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+            4,
+            shift,
+        );
+        let got = gpu
+            .try_extend(&mut cols, Some(&inverse), &forward, &powers)
+            .unwrap();
+        assert_eq!(got, expected, "log_n = {log_n}");
+    }
+    assert_eq!(gpu.gpu_stats().failures, 0);
 }

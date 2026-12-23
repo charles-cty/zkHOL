@@ -14,7 +14,22 @@ __device__ inline U power(U x, U n) {
     return result;
 }
 
-__device__ inline U inverse(U x) { return power(x, BB_P - 2); }
+// P - 2 has the bit pattern 1110 followed by nine groups of 111.
+// Start at x^14. Each iteration appends three ones. Zero maps to zero.
+__device__ inline U inverse(U x) {
+    static_assert(BB_P - 2 == (15u << 27) - 1, "BabyBear inverse exponent");
+    U x3 = bb_mul(bb_mul(x, x), x);
+    U x7 = bb_mul(bb_mul(x3, x3), x);
+    U acc = bb_mul(x7, x7);
+#pragma unroll 1
+    for (int i = 0; i < 9; ++i) {
+#pragma unroll
+        for (int j = 0; j < 3; ++j)
+            acc = bb_mul(acc, acc);
+        acc = bb_mul(acc, x7);
+    }
+    return acc;
+}
 
 // Canonical coordinates in F_p[X]/(X^4 - 11), in Rust Ext4 order.
 struct Ext {
@@ -48,12 +63,29 @@ __device__ inline Ext sub(Ext x, U y) { return sub(x, ext(y)); }
 __device__ inline Ext mul(Ext x, U y) { return {mul(x.a, y), mul(x.b, y), mul(x.c, y), mul(x.d, y)}; }
 __device__ inline Ext mul(U x, Ext y) { return mul(y, x); }
 
-// Limit instruction growth in the generated per-chip kernels.
+// Four products of canonical words fit in 64 bits because P < 2^31.
+// The reciprocal rounds down, so the quotient is exact or one too small.
+// The remainder is below 2P and fits in one word even when the quotient
+// itself needs 33 bits. Compute the subtraction modulo 2^32.
+__host__ __device__ inline U dot4(Ext x, U a, U b, U c, U d) {
+    uint64_t sum = uint64_t(x.a) * a + uint64_t(x.b) * b +
+                   uint64_t(x.c) * c + uint64_t(x.d) * d;
+#ifdef __CUDA_ARCH__
+    constexpr uint64_t reciprocal = UINT64_MAX / BB_P;
+    U q = static_cast<U>(__umul64hi(sum, reciprocal));
+    U r = static_cast<U>(sum) - q * BB_P;
+    return min(r, r - BB_P);
+#else
+    return sum % BB_P;
+#endif
+}
+
+// Reduce X^4 to 11 before the dot products. The three scaled words
+// are shared across the wrapped terms of the convolution.
 __host__ __device__ static __noinline__ Ext mul(Ext x, Ext y) {
-    return {add(mul(x.a, y.a), mul(11, add(add(mul(x.b, y.d), mul(x.c, y.c)), mul(x.d, y.b)))),
-            add(add(mul(x.a, y.b), mul(x.b, y.a)), mul(11, add(mul(x.c, y.d), mul(x.d, y.c)))),
-            add(add(mul(x.a, y.c), mul(x.b, y.b)), add(mul(x.c, y.a), mul(11, mul(x.d, y.d)))),
-            add(add(mul(x.a, y.d), mul(x.b, y.c)), add(mul(x.c, y.b), mul(x.d, y.a)))};
+    U b = mul(11, y.b), c = mul(11, y.c), d = mul(11, y.d);
+    return {dot4(x, y.a, d, c, b), dot4(x, y.b, y.a, d, c),
+            dot4(x, y.c, y.b, y.a, d), dot4(x, y.d, y.c, y.b, y.a)};
 }
 
 // The norm is zero only for zero. Map zero to zero as in Ext4::batch_inverse.

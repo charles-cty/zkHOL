@@ -25,7 +25,7 @@ enum Node {
     Binary(&'static str, Expr, Expr),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Expr {
     One,
     Power(&'static str, usize),
@@ -79,6 +79,44 @@ impl Kernel {
                 }
             },
         }
+    }
+}
+
+impl Expr {
+    fn operands(self, op: &str) -> Option<(Self, Self)> {
+        let Self::Local(i) = self else { return None };
+        LOCALS.with_borrow(|locals| match &locals[i] {
+            Some(Node::Binary(name, a, b)) if *name == op => Some((*a, *b)),
+            _ => None,
+        })
+    }
+
+    // Factor the common vanishing polynomial inverse out of the sum.
+    // Each lambda power stays attached to its original numerator.
+    // Terms with a different shape or denominator pass through unchanged.
+    fn factor_zh(mut self, inv_zh: Self) -> Self {
+        let mut terms = Vec::new();
+        while let Some((acc, term)) = self.operands("add") {
+            terms.push(term);
+            self = acc;
+        }
+        let mut numerator = Self::from_u32(0);
+        for term in terms.into_iter().rev() {
+            let (weight, value) = match term.operands("mul") {
+                Some((w @ Self::Power("lambda", _), v)) => (w, v),
+                _ => (Self::One, term),
+            };
+            if let Some((c, d)) = value.operands("mul")
+                && d == inv_zh
+            {
+                numerator += weight * c;
+            } else {
+                self += term;
+            }
+        }
+        // Emit the row constraints before the boundary terms. This avoids
+        // loading all LogUp slots at the start of the kernel.
+        numerator * inv_zh + self
     }
 }
 
@@ -173,9 +211,9 @@ fn kernel(chip: ChipKind, logup: bool, code: &mut String) -> (usize, usize) {
         let mut f = ConstraintFolder {
             x: expr("x"),
             g_last: expr("r.last"),
-            inv_zh: expr("inverse(bb_sub(power(x,r.domain),1))"),
-            inv_first: expr("inverse(bb_sub(x,1))"),
-            inv_last: expr("inverse(bb_sub(x,r.last))"),
+            inv_zh: expr("den.zh"),
+            inv_first: expr("den.first"),
+            inv_last: expr("den.last"),
             lambda: Expr::Power("lambda", 1),
             lambda_pow: Expr::from_u32(1),
             acc: Expr::from_u32(0),
@@ -193,6 +231,7 @@ fn kernel(chip: ChipKind, logup: bool, code: &mut String) -> (usize, usize) {
             &mut f,
             &mut Vec::new(),
         );
+        f.acc = f.acc.factor_zh(f.inv_zh);
         body.emit(f.acc);
         writeln!(body.code, "r.out[i] = {};", f.acc).unwrap();
     }
@@ -208,6 +247,7 @@ fn kernel(chip: ChipKind, logup: bool, code: &mut String) -> (usize, usize) {
     code.push_str("unsigned i = blockIdx.x*blockDim.x+threadIdx.x; if(i>=r.n) return;\n");
     if !logup {
         code.push_str("unsigned j=(i+r.blowup)%r.stride; unsigned x=r.points[i];\n");
+        code.push_str("const auto den=denominators(x,r.domain,r.last);\n");
     }
     LOCALS.with_borrow_mut(Vec::clear);
     code.push_str(&body.code);

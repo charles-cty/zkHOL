@@ -18,4 +18,23 @@ template <int B, int L> static Powers<B, L> make_powers(const Rows& r) {
     return p;
 }
 
+// The three denominators share a single inverse on the coset.
+// Preserve the field's inverse-of-zero behavior for arbitrary input points.
+struct Denominators {
+    U zh, first, last;
+};
+
+__device__ static __noinline__ Denominators denominators(U x, U domain, U last) {
+    U a = sub(power(x, domain), 1);
+    U b = sub(x, 1);
+    U c = sub(x, last);
+    U ab = mul(a, b);
+    U product = mul(ab, c);
+    if (!product)
+        return {inverse(a), inverse(b), inverse(c)};
+    U inv = inverse(product);
+    U inv_ab = mul(inv, c);
+    return {mul(inv_ab, b), mul(inv_ab, a), mul(inv, ab)};
+}
+
 #include "air.cuh"

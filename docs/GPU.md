@@ -47,9 +47,19 @@ Check `active_cuda_device` in the hardware report. The `eligible` flag describes
 
 Cargo generates kernels for all 17 chip types from the Rust `AirField` formulas in `zkhol-ir`. It also generates Poseidon2 constants from the Rust parameters. The two backends share NTT plans and use canonical BabyBear and Ext4 coordinates.
 
-## Scheduling and memory
+## Arithmetic kernels
 
-The GPU uses Barrett reduction for canonical products and Montgomery arithmetic inside Poseidon2. A 256-element shared memory tile handles the first eight NTT stages. Later stages use groups of 16, 8 or 4 elements per thread, with a radix-2 tail when needed. For a 4× LDE with at least 1,024 coefficients per column and available scratch space, the GPU applies the coset shift during bit reversal. It reverses only the input coefficients. The first two stages of the padded transform map each group of four values `[x, 0, 0, 0]` to `[x, x, x, x]`. The tile starts at the third stage. Other sizes and tight workspaces use explicit padding.
+The GPU keeps the Poseidon2 sponge in Montgomery form. Each S-box centers the sum of a state word and its round constant in the signed interval from `-P` to `P-2`. For a signed Montgomery product, the absolute value of the result is at most `P² / 2³² + P/2 < P`. This lets the four products in the seventh power use signed intermediates. The kernel restores the canonical range before the linear layer. The build checks the internal diagonal against the Rust constants. The kernel uses addition for the small factors and Shoup multiplication for the other powers of two.
+
+The extension field uses the relation `X⁴ = 11`. The GPU scales the wrapped coefficients first. Each output coordinate then uses a dot product of four canonical word pairs. The sum fits in 64 bits because `4(P-1)² < 2⁶⁴`. A single reciprocal reduction gives the canonical result. The tests include the maximum sum.
+
+The AIR generator collects terms with the common factor `1/(x^n-1)` and applies it once after the weighted sum. Each numerator retains its own challenge power. The generated code evaluates these terms before the boundary terms to shorten the lifetime of LogUp columns in registers. A single inversion gives all three inverse denominators at each coset point. The standalone kernel keeps its original zero handling for points outside the prover coset.
+
+For an NTT of at least 256 elements, the first pass uses a shared memory tile of 256, 512, 1,024 or 2,048 elements. The tile covers eight to eleven stages. The scheduler selects its size so the remaining stages form groups of five with an optional final group of four. Each thread processes 32 or 16 elements per group. Consecutive threads read consecutive words in each leg. The second grid dimension partitions the twiddles into bands of at least 256 values. Blocks can reuse each band across columns and butterfly groups. Smaller transforms use individual radix-2 stages.
+
+For a 4× LDE with at least 1,024 coefficients per column and available scratch space, the GPU applies the coset shift during bit reversal. It reverses only the input coefficients. The first two stages of the padded transform map each group of four values `[x, 0, 0, 0]` to `[x, x, x, x]`. The tile starts at the third stage. Other sizes and tight workspaces use explicit padding.
+
+## Scheduling and memory
 
 A single block builds the last Merkle levels once the parent count reaches 128. For independent AIR, LogUp, DEEP and hash rows, the backend chooses blocks of 32, 64 or 128 threads according to the number of rows per streaming multiprocessor (SM).
 

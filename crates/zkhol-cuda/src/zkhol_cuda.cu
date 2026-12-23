@@ -54,12 +54,15 @@ __global__ void kernel_ntt_stage(uint32_t* buf, const uint32_t* twiddles_monty, 
 template <unsigned Legs>
 __global__ void ntt_group(uint32_t* data, const uint32_t* tw, unsigned n, unsigned half,
                           size_t stride) {
-    unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
-    const unsigned per_col = n / Legs;
-    data += (t >> (__ffs(per_col) - 1)) * stride;
-    t &= per_col - 1;
-    const unsigned j = t & (half - 1);
-    data += (t - j) * Legs + j;
+    // Grid Y partitions the twiddles into contiguous bands. Adjacent
+    // blocks reuse a band across butterfly groups and across columns.
+    const unsigned t = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned band_bits = __ffs(gridDim.y) - 1;
+    const unsigned per_col = (n / Legs) >> band_bits;
+    const unsigned band = half >> band_bits;
+    const unsigned j = blockIdx.y * band + (t & (band - 1));
+    const unsigned group = (t & (per_col - 1)) >> (__ffs(band) - 1);
+    data += (t >> (__ffs(per_col) - 1)) * stride + group * (Legs * half) + j;
     uint32_t x[Legs];
 #pragma unroll
     for (unsigned i = 0; i < Legs; ++i)
@@ -116,33 +119,49 @@ __device__ __forceinline__ void permute(uint32_t* st) {
     for (int r = 0; r < 8; ++r) {
         if (r == 4) {
             for (int k = 0; k < 13; ++k) {
-                st[0] = bb_monty_sbox7(bb_add(st[0], INT_RC[k]));
+                st[0] = bb_monty_sbox7(st[0], INT_RC[k]);
+                // The first three diagonal entries are -2, 2 and 4.
+                // Sum lanes 1..15 while lane zero completes the S-box.
                 uint32_t sum = 0;
 #pragma unroll
-                for (int i = 0; i < 16; ++i)
+                for (int i = 1; i < 16; ++i)
                     sum = bb_add(sum, st[i]);
+                uint32_t first = bb_sub(sum, st[0]);
+                sum = bb_add(sum, st[0]);
+                st[0] = first;
+                st[1] = bb_add(sum, bb_add(st[1], st[1]));
+                uint32_t twice = bb_add(st[2], st[2]);
+                st[2] = bb_add(sum, bb_add(twice, twice));
 #pragma unroll
-                for (int i = 0; i < 16; ++i)
-                    st[i] = bb_add(sum, bb_monty_mul(st[i], DIAG[i]));
+                for (int i = 3; i < 16; ++i) {
+                    // Shoup multiplication by 2^i. The quotient estimate
+                    // rounds down by at most one for canonical inputs.
+                    uint32_t reciprocal = (1ull << (32 + i)) / BB_P64;
+                    uint32_t q = __umulhi(st[i], reciprocal);
+                    uint32_t r = (st[i] << i) - q * BB_P;
+                    st[i] = bb_add(sum, min(r, r - BB_P));
+                }
             }
         }
 #pragma unroll
         for (int i = 0; i < 16; ++i)
-            st[i] = bb_monty_sbox7(bb_add(st[i], EXT_RC[16 * r + i]));
+            st[i] = bb_monty_sbox7(st[i], EXT_RC[16 * r + i]);
         external_layer(st);
     }
 }
 
-__global__ void hash_rows(uint32_t* dst, const uint32_t* src, size_t rows, size_t width, bool packed) {
-    size_t row = blockIdx.x * blockDim.x + threadIdx.x;
+__global__ void hash_rows(uint32_t* dst, const uint32_t* src, unsigned rows, unsigned width, bool packed) {
+    unsigned row = blockIdx.x * blockDim.x + threadIdx.x;
     if (row >= rows)
         return;
     uint32_t st[16] = {};
     st[15] = bb_to_monty(width % BB_P);
-    for (size_t base = 0; base < width; base += 8) {
+    // The batch checks rows * width before launch.
+    for (unsigned block = 0; block < 1 + (width - 1) / 8; ++block) {
+        unsigned base = block * 8;
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            size_t c = base + i;
+            unsigned c = base + i;
             if (c < width) {
                 st[i] = bb_add(st[i], bb_to_monty(src[packed ? row * width + c : c * rows + row]));
             }
@@ -255,7 +274,7 @@ struct ZkholContext {
     uint32_t* pool;
     int sm_count;
     // Distinct asynchronous staging areas for inverse and forward plans.
-    uint32_t early[2][255];
+    uint32_t early[2][2047];
 
     // A cached trace occupies the end of the pool. A job that needs
     // any part of it invalidates the entry before it can write there.
@@ -517,26 +536,26 @@ __global__ void reverse_coset(uint32_t* out, const uint32_t* in, const uint32_t*
         out[y * pitch + rev * 32 + x] = tile[__brev(x) >> 27][__brev(y) >> 27];
 }
 
-// Each block transforms 256 consecutive bit-reversed values. Stage s
+// Each block transforms Tile consecutive bit-reversed values. Stage s
 // reads the exact host plan from packed offset (1 << s) - 1.
-template <bool Extend>
+template <bool Extend, unsigned Tile>
 __global__ void ntt_early(uint32_t* data, unsigned log_n, size_t stride, const uint32_t* twiddles,
                           const uint32_t* compact) {
-    __shared__ uint32_t tile[256];
+    __shared__ uint32_t tile[Tile];
     const unsigned t = threadIdx.x;
-    const unsigned start = blockIdx.x * 256;
+    const unsigned start = blockIdx.x * Tile;
     data += (start >> log_n) * stride + (start & ((1u << log_n) - 1));
     // In bit-reversed order each group is [x,0,0,0]. The first two
     // stages produce [x,x,x,x] for any valid NTT plan.
     if (Extend) {
         tile[t] = compact[(start + t) >> 2];
-        tile[t + 128] = compact[(start + t + 128) >> 2];
+        tile[t + Tile / 2] = compact[(start + t + Tile / 2) >> 2];
     } else {
         tile[t] = data[t];
-        tile[t + 128] = data[t + 128];
+        tile[t + Tile / 2] = data[t + Tile / 2];
     }
 #pragma unroll
-    for (unsigned half = Extend ? 4 : 1; half <= 128; half <<= 1) {
+    for (unsigned half = Extend ? 4 : 1; half <= Tile / 2; half <<= 1) {
         __syncthreads();
         unsigned j = t & (half - 1);
         unsigned left = 2 * t - j;
@@ -547,7 +566,16 @@ __global__ void ntt_early(uint32_t* data, unsigned log_n, size_t stride, const u
     }
     __syncthreads();
     data[t] = tile[t];
-    data[t + 128] = tile[t + 128];
+    data[t + Tile / 2] = tile[t + Tile / 2];
+}
+
+template <unsigned Tile>
+static void launch_early(cudaStream_t stream, uint32_t* data, unsigned log_n, size_t stride,
+                         size_t count, const uint32_t* twiddles, const uint32_t* compact) {
+    if (compact)
+        ntt_early<true, Tile><<<count / Tile, Tile / 2, 0, stream>>>(data, log_n, stride, twiddles, compact);
+    else
+        ntt_early<false, Tile><<<count / Tile, Tile / 2, 0, stream>>>(data, log_n, stride, twiddles, nullptr);
 }
 
 static cudaError_t transform(cudaStream_t stream, uint32_t* data, size_t n, size_t stride, size_t width,
@@ -567,29 +595,33 @@ static cudaError_t transform(cudaStream_t stream, uint32_t* data, size_t n, size
     }
     size_t half = 1;
     if (n >= 256) {
-        for (; half < 256; half *= 2)
+        // Absorb up to three tail stages in the first shared-memory
+        // pass. The remaining passes each cover four or five stages.
+        unsigned extra = (log_n - 8) % 5;
+        unsigned tile = 256u << (extra == 4 ? 0 : extra);
+        for (; half < tile; half *= 2)
             memcpy(early + half - 1, *twiddles++, half * sizeof(uint32_t));
-        CHECK(cudaMemcpyAsync(scratch, early, 255 * sizeof(uint32_t), cudaMemcpyHostToDevice, stream));
-        if (compact)
-            ntt_early<true><<<n * width / 256, 128, 0, stream>>>(data, log_n, stride, scratch, compact);
-        else
-            ntt_early<false><<<n * width / 256, 128, 0, stream>>>(data, log_n, stride, scratch, nullptr);
+        CHECK(cudaMemcpyAsync(scratch, early, (tile - 1) * sizeof(uint32_t), cudaMemcpyHostToDevice,
+                              stream));
+        auto launch = tile == 2048 ? launch_early<2048> : tile == 1024 ? launch_early<1024>
+                    : tile == 512 ? launch_early<512> : launch_early<256>;
+        launch(stream, data, log_n, stride, n * width, scratch, compact);
         CHECK(cudaGetLastError());
     }
-    // Each launch has n / legs >= 256 lanes per column. Twiddles for
-    // all fused stages occupy (legs - 1) * half words, strictly below n.
-    while (half >= 256 && 2 * half < n) {
-        const size_t legs = 8 * half < n ? 16 : 4 * half < n ? 8 : 4;
+    // A full group uses (legs - 1) * half twiddles, strictly below n.
+    while (half >= 256 && half < n) {
+        const size_t legs = 16 * half < n ? 32 : 16;
         for (size_t k = 1; k < legs; k *= 2)
             CHECK(cudaMemcpyAsync(scratch + (k - 1) * half, *twiddles++, k * half * 4,
                                   cudaMemcpyHostToDevice, stream));
-        unsigned grid = n * width / (legs * THREADS);
-        if (legs == 16)
-            ntt_group<16><<<grid, THREADS, 0, stream>>>(data, scratch, n, half, stride);
-        else if (legs == 8)
-            ntt_group<8><<<grid, THREADS, 0, stream>>>(data, scratch, n, half, stride);
+        // Both dimensions are integral because half is a power of two.
+        // Cap Y below the portable CUDA grid limit.
+        unsigned bands = std::min<size_t>(half / 256, 32768);
+        dim3 grid(n * width / (legs * THREADS * bands), bands);
+        if (legs == 32)
+            ntt_group<32><<<grid, THREADS, 0, stream>>>(data, scratch, n, half, stride);
         else
-            ntt_group<4><<<grid, THREADS, 0, stream>>>(data, scratch, n, half, stride);
+            ntt_group<16><<<grid, THREADS, 0, stream>>>(data, scratch, n, half, stride);
         CHECK(cudaGetLastError());
         half *= legs;
     }

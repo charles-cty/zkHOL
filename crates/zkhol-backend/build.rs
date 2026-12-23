@@ -27,11 +27,15 @@ fn main() {
     fs::write(out.join("air.cuh"), generate_air::generate()).unwrap();
     let c = constants();
     assert_eq!((WIDTH, ROUNDS_F, ROUNDS_P), (16, 8, 13));
+    // The CUDA internal layer uses shifts for the positive powers of two.
+    assert_eq!(c.int_diag_m1[0], -zkhol_field::BabyBear::TWO);
+    for i in 1..WIDTH {
+        assert_eq!(c.int_diag_m1[i].as_u32(), 1 << i);
+    }
     let mut header = String::new();
     for (name, values) in [
         ("EXT_RC", c.ext_rc_monty.as_flattened()),
         ("INT_RC", c.int_rc_monty.as_slice()),
-        ("DIAG", c.int_diag_m1_monty.as_slice()),
     ] {
         header.push_str(&format!("__constant__ uint32_t {name}[] = {{"));
         for v in values {

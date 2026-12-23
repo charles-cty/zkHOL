@@ -50,11 +50,24 @@ __device__ __forceinline__ uint32_t bb_to_monty(uint32_t x) {
     return bb_monty_mul(x, BB_MONTY_R2);
 }
 
-__device__ __forceinline__ uint32_t bb_monty_sbox7(uint32_t x) {
-    uint32_t x2 = bb_monty_mul(x, x);
-    uint32_t x3 = bb_monty_mul(x2, x);
-    uint32_t x4 = bb_monty_mul(x2, x2);
-    return bb_monty_mul(x3, x4);
+// Signed Montgomery products can feed the next S-box multiply directly.
+// For |a|, |b| <= P and signed m, |(ab - mP) / 2^32| is at most
+// P^2 / 2^32 + P/2 < P. Equal low words make the high-word difference exact.
+__device__ __forceinline__ int32_t bb_signed_monty(int32_t a, int32_t b) {
+    uint32_t lo = static_cast<uint32_t>(a) * static_cast<uint32_t>(b);
+    int32_t m = static_cast<int32_t>(lo * BB_MONTY_INV);
+    return __mulhi(a, b) - __mulhi(m, static_cast<int32_t>(BB_P));
+}
+
+// Center the sum of two canonical residues once. Only the final product
+// needs a canonical representative for the following linear layer.
+__device__ __forceinline__ uint32_t bb_monty_sbox7(uint32_t value, uint32_t rc) {
+    int32_t x = static_cast<int32_t>(value + rc - BB_P);
+    int32_t x2 = bb_signed_monty(x, x);
+    int32_t x3 = bb_signed_monty(x2, x);
+    int32_t x4 = bb_signed_monty(x2, x2);
+    uint32_t x7 = static_cast<uint32_t>(bb_signed_monty(x3, x4));
+    return min(x7, x7 + BB_P);
 }
 
 } // namespace zkhol
