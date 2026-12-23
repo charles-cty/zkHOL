@@ -35,6 +35,8 @@ Use trusted input or an isolated VM. Upstream classifies [the C checker](https:/
 
 ## Measure preprocessing
 
+Use the [paired CPU and CUDA benchmark](HOLTRACE_PERFORMANCE.md) for complete proof and independent verification times. The profile includes source rule counts, witness counts, active and padded rows, column counts and per-chip times.
+
 Set `ZKHOL_PROFILE=1` to print elapsed times to standard error on either backend.
 
 ```bash

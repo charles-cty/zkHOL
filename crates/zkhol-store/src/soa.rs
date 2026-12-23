@@ -196,7 +196,18 @@ impl SoaTable {
                 .checked_next_power_of_two()
                 .ok_or(SsdError::InvalidColumn)?,
         )?;
+        let active = self.num_rows;
         self.pad_to_power_of_two(min_rows);
+        if std::env::var_os("ZKHOL_PROFILE").is_some() {
+            eprintln!(
+                "[table] {} active={} padded={} cols={} bytes={}",
+                self.name,
+                active,
+                self.num_rows,
+                self.num_cols(),
+                self.num_rows * self.num_cols() * 4
+            );
+        }
         Ok(())
     }
 

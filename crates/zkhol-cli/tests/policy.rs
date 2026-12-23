@@ -294,3 +294,25 @@ fn holtrace_is_checked_by_default_for_statements_and_proofs() {
         false,
     );
 }
+
+#[test]
+fn review_file_uses_compact_json_at_the_wire_limit() {
+    let mut kernel = zkhol_hol::HolKernel::new();
+    let script =
+        zkhol_hol::execute_holp_script(&mut kernel, "(refl a (const T bool)) (export a)").unwrap();
+    let mut statement =
+        zkhol_ir::PublicStatement::from_kernel(&kernel, &[], &script.exported_theorems);
+    let limit = 16 << 20;
+    statement.exported_theorems[0].pretty.clear();
+    let overhead = serde_json::to_vec(&statement).unwrap().len();
+    statement.exported_theorems[0].pretty = "x".repeat(limit - overhead);
+    let encoded = zkhol_verifier::statement_json(&statement, true).unwrap();
+    assert_eq!(encoded.len(), limit);
+    assert_eq!(
+        serde_json::from_slice::<zkhol_ir::PublicStatement>(&encoded).unwrap(),
+        statement
+    );
+    statement.exported_theorems[0].pretty.push('x');
+    assert!(zkhol_verifier::statement_json(&statement, true).is_err());
+    assert!(zkhol_verifier::statement_json(&statement, false).is_err());
+}

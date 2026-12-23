@@ -243,7 +243,7 @@ fn main() -> Result<()> {
                     &script_res.exported_theorems,
                 );
                 anyhow::ensure!(statement.validate(), "invalid public theory or CV program");
-                std::fs::write(&output, serde_json::to_vec_pretty(&statement)?)?;
+                std::fs::write(&output, zkhol_verifier::statement_json(&statement, true)?)?;
                 zkhol_verifier::print_axioms(&statement.axioms_used);
                 println!(
                     "[zkHOL] Review and pin {} independently of proof files",
@@ -252,6 +252,16 @@ fn main() -> Result<()> {
                 return Ok(());
             }
             let rt = rt.unwrap();
+            if std::env::var_os("ZKHOL_PROFILE").is_some() {
+                eprintln!(
+                    "[witness] steps={} terms={} maps={} substitutions={} hypothesis_ops={}",
+                    kernel.steps().len(),
+                    kernel.terms.dag.len(),
+                    kernel.terms.inst_maps().len(),
+                    kernel.terms.subst_witnesses().len(),
+                    kernel.hyps.ops.len()
+                );
+            }
             let lowering = Instant::now();
             let fri_cfg = FriConfig {
                 blowup: 4,
@@ -285,12 +295,17 @@ fn main() -> Result<()> {
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or_else(|| std::path::Path::new("."));
+            let serialize = Instant::now();
             let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
             let bytes =
                 zkhol_verifier::encode_into(&proof, std::io::BufWriter::new(tmp.as_file_mut()))?;
             tmp.persist(&output)
                 .with_context(|| format!("failed to write {}", output.display()))?;
             if std::env::var_os("ZKHOL_PROFILE").is_some() {
+                eprintln!(
+                    "[zkHOL] Serialize and persist {:.2} ms",
+                    serialize.elapsed().as_secs_f64() * 1000.0
+                );
                 eprintln!(
                     "[zkHOL] Import {:.2} ms | Compute witness {:.2} ms | Lowering {:.2} ms | Prove {:.2} ms | Finalize {:.2} ms",
                     (imported - t0).as_secs_f64() * 1000.0,

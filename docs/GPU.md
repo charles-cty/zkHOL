@@ -39,10 +39,10 @@ Check `active_cuda_device` in the hardware report. The `eligible` flag describes
 
 | Stage | Device work | Host work |
 | --- | --- | --- |
-| Commitments | Inverse NTT, coset scaling, padding, forward NTT, Poseidon2 row hashes and Merkle layers | Keep coefficients, extended columns and nodes for openings. A request for just the root transfers one digest. |
+| Commitments | Inverse NTT, coset scaling, padding, forward NTT, Poseidon2 row hashes and Merkle layers | Keep main and quotient matrices for openings. Large auxiliary matrices can remain on the device. A request for just the root transfers one digest. |
 | LogUp | Evaluate slots, invert denominators, sum rows and compute the exclusive prefix with a hierarchical scan | Gather AST digests from the DAG. Retain the auxiliary columns and total. |
 | AIR and quotient | Evaluate constraints on the coset. Interpolate the four coordinates and undo the coset shift. | Check the degree bound and split coefficients into chunks. |
-| OOD and DEEP | Upload each main and auxiliary coefficient matrix once for both points. Evaluate both DEEP fractions per row. | Derive challenges and compute the common weights and weighted opening sums. |
+| OOD and DEEP | Evaluate both points in one pass over the coefficients. Reuse resident auxiliary coefficients. Evaluate both DEEP fractions per row. | Derive challenges and compute the common weights and weighted opening sums. |
 | FRI | Commit and fold large layers. Gather values and authentication paths in query order. | Absorb roots, sample challenges, finish small layers and assemble openings. |
 
 Cargo generates kernels for all 17 chip types from the Rust `AirField` formulas in `zkhol-ir`. It also generates Poseidon2 constants from the Rust parameters. The two backends share NTT plans and use canonical BabyBear and Ext4 coordinates.
@@ -59,7 +59,9 @@ At 8192 or more input values, FRI tries to keep its large layers and trees in VR
 
 In SSD mode the host writes bounded batches of extended columns and updates the incremental row hashes. The GPU can transform each batch, build the tree and process AIR and DEEP windows. AIR windows include the next transition rows. The final window wraps to the first rows.
 
-A busy stream, a small job or a job above the memory limit selects the CPU. On device failure the prover discards partial output, recomputes from the original inputs and disables further submissions for this runtime.
+For at least 16,384 extended rows, an in-memory auxiliary commitment can keep its coefficients, LDE and tree in the pool. AIR uploads the main LDE next to the auxiliary LDE. DEEP reads both and uploads only the additional quotient columns and evaluation parameters. The host receives the auxiliary root, OOD values and requested openings. Overlapping writes invalidate the generation. A lost generation triggers a fresh CPU attempt for that chip before the caller accepts a proof. Under normal memory pressure, one Rayon task can prepare the next resident chip's AST digest columns with a separate RAM reservation.
+
+Jobs with at least 16,384 rows wait for a busy stream. Smaller jobs can select the CPU. Jobs above the pool limit use the host path. On device failure the prover discards partial output, recomputes from the original inputs and disables further submissions for this runtime.
 
 ## Validation
 
@@ -77,6 +79,8 @@ The backend diagnostics open CUDA device 0 directly. They check all chip types a
 The benchmark alternates CPU and CUDA runs of the same binary. To compare two CUDA builds on one device, add `--baseline /path/to/previous/zkhol`. Use the same environment for both binaries. The script discards one warm-up per mode and reports the median proving time and the ratio of the reference time to the new CUDA time. It rejects missing commitments, CUDA errors and changes to the segment count. Proving time excludes initialization and verification.
 
 ## Local results
+
+See [HOLTrace performance](HOLTRACE_PERFORMANCE.md) for real proofs, paired timings, device profiles and current size limits. The results below use the separate Fibonacci benchmark.
 
 The test system used WSL, CUDA 12.9, a GT 1030 (sm_61, 4 GiB) and a Ryzen 5 5600 with 12 CPU threads. Automatic selection skips this GPU. The tests used `ZKHOL_CUDA_ARCH=61` and `ZKHOL_CUDA_DEVICE=0`.
 

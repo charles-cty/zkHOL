@@ -62,12 +62,47 @@ pub fn encode(proof: &ZkHolProof) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+// Stop writing as soon as either representation exceeds the v5 limit.
+// Large expanded terms can use more space for indentation than for data.
+#[derive(Default)]
+struct StatementBuffer(Vec<u8>);
+
+impl std::io::Write for StatementBuffer {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() > MAX_STATEMENT - self.0.len() {
+            return Err(std::io::ErrorKind::FileTooLarge.into());
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Produce JSON that the independent v5 reader can load. Prefer indentation
+/// for review files. Proofs always use the compact representation.
+pub fn statement_json(statement: &PublicStatement, pretty: bool) -> Result<Vec<u8>> {
+    let mut out = StatementBuffer::default();
+    if pretty && let Err(err) = serde_json::to_writer_pretty(&mut out, statement) {
+        if err.io_error_kind() != Some(std::io::ErrorKind::FileTooLarge) {
+            return Err(err.into());
+        }
+        out.0.clear();
+    }
+    if out.0.is_empty() {
+        serde_json::to_writer(&mut out, statement)
+            .context("cannot encode statement within the v5 size limit")?;
+    }
+    serde_json::from_slice::<PublicStatement>(&out.0)
+        .context("statement exceeds v5 nesting limit")?;
+    Ok(out.0)
+}
+
 /// Stream the binary tail without keeping a second proof in memory.
 pub fn encode_into(proof: &ZkHolProof, mut out: impl std::io::Write) -> Result<usize> {
-    let statement = serde_json::to_vec(&proof.statement)?;
-    ensure!(statement.len() <= MAX_STATEMENT, "statement too large");
-    serde_json::from_slice::<PublicStatement>(&statement)
-        .context("statement exceeds v5 nesting limit")?;
+    let statement = statement_json(&proof.statement, false)?;
     let mut leaves = Vec::new();
     flatten(&proof.tree, &mut leaves);
     let body = (&proof.fri_cfg, proof.root_digest, leaves);
