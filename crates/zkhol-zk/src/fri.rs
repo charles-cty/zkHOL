@@ -71,7 +71,65 @@ pub fn fri_prove(
     assert!(m0.is_power_of_two());
     assert!(cfg.blowup.is_power_of_two());
     assert!(m0 >= cfg.blowup);
-    let n = m0 / cfg.blowup;
+    if cfg.supported() {
+        let mut tail = None;
+        let prefix = backend.try_fri_prefix(
+            &evals,
+            shift,
+            transcript,
+            cfg.num_queries,
+            &mut |small, shift, trial| {
+                let (proof, indices) =
+                    prove_layers(small, shift, cfg, trial, &zkhol_backend::CpuSimdBackend, m0);
+                tail = Some(proof);
+                indices
+            },
+        );
+        if let Some(prefix) = prefix {
+            let mut proof = tail.expect("resident FRI requires a completed CPU tail");
+            let mut packed = prefix.openings.as_slice();
+            let mut indices = Vec::with_capacity(cfg.num_queries);
+            for query in &mut proof.queries {
+                indices.push(query.initial_idx);
+                let mut rounds = Vec::with_capacity(prefix.roots.len() + query.rounds.len());
+                for r in 0..prefix.roots.len() {
+                    let depth = m0.ilog2() as usize - r;
+                    let (data, rest) = packed.split_at(1 + 2 * depth);
+                    packed = rest;
+                    rounds.push(FriQueryRound {
+                        val: Ext4(data[0][..4].try_into().unwrap()),
+                        sib_val: Ext4(data[0][4..].try_into().unwrap()),
+                        val_proof: MerkleProof {
+                            siblings: data[1..=depth].to_vec(),
+                        },
+                        sib_proof: MerkleProof {
+                            siblings: data[depth + 1..].to_vec(),
+                        },
+                    });
+                }
+                rounds.append(&mut query.rounds);
+                query.rounds = rounds;
+            }
+            debug_assert!(packed.is_empty());
+            proof.layer_roots.splice(0..0, prefix.roots);
+            return (proof, indices);
+        }
+    }
+    prove_layers(evals, shift, cfg, transcript, backend, m0)
+}
+
+// A tail proof samples in the original domain. Reduction modulo each half
+// maps those indices to the same positions as folding the preceding layers.
+#[cfg(feature = "prover")]
+fn prove_layers(
+    evals: Vec<Ext4>,
+    shift: BabyBear,
+    cfg: &FriConfig,
+    transcript: &mut Transcript,
+    backend: &dyn ComputeBackend,
+    m0: usize,
+) -> (FriProof, Vec<usize>) {
+    let n = evals.len() / cfg.blowup;
     let num_rounds = n.trailing_zeros() as usize;
 
     let inv_two = BabyBear::TWO.inv();
@@ -103,6 +161,12 @@ pub fn fri_prove(
         // Consecutive inverse points form a geometric progression.
         let base_inv_x = cur_shift.inv() * inv_two;
         let step = omega.inv();
+        if let Some(next) = backend.try_fold(&cur, gamma, base_inv_x, step) {
+            layers.push(cur);
+            cur = next;
+            cur_shift = cur_shift.square();
+            continue;
+        }
         let mut next = vec![Ext4::ZERO; half];
         if half >= 2048 {
             const CHUNK: usize = 512;
@@ -113,10 +177,11 @@ pub fn fri_prove(
                     let start = chunk_idx * CHUNK;
                     let len = dst.len();
                     let mut inv_x = base_inv_x * step.pow(start as u64);
-                    for (out, (&pos, &neg)) in dst
-                        .iter_mut()
-                        .zip(left[start..start + len].iter().zip(&right[start..start + len]))
-                    {
+                    for (out, (&pos, &neg)) in dst.iter_mut().zip(
+                        left[start..start + len]
+                            .iter()
+                            .zip(&right[start..start + len]),
+                    ) {
                         let even = (pos + neg).mul_base(inv_two);
                         let odd = (pos - neg).mul_base(inv_x);
                         *out = even + gamma * odd;
@@ -280,4 +345,39 @@ pub fn fri_verify(
     }
 
     Some(verified_layer0)
+}
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+#[ignore = "requires an active CUDA device"]
+fn cuda_resident_fri_matches_all_cpu_rounds() {
+    use zkhol_backend::{CpuSimdBackend, HeterogeneousRuntime};
+    let rt = HeterogeneousRuntime::auto(None).unwrap();
+    let shift = BabyBear::new(31);
+    let omega = BabyBear::two_adic_generator(13);
+    let evals: Vec<_> = std::iter::successors(Some(shift), |&x| Some(x * omega))
+        .take(8192)
+        .map(|x| Ext4([x, x.square(), x.pow(137), x.pow(2047)]))
+        .collect();
+    for num_queries in [1, 24, 256] {
+        let config = FriConfig {
+            blowup: 4,
+            num_queries,
+        };
+        let mut cpu = Transcript::new(b"resident-fri");
+        let mut gpu = cpu.clone();
+        let mut verifier = cpu.clone();
+        let before = rt.backend.gpu_stats().resident_folds;
+        let expected = fri_prove(evals.clone(), shift, &config, &mut cpu, &CpuSimdBackend);
+        let actual = fri_prove(evals.clone(), shift, &config, &mut gpu, rt.backend.as_ref());
+        assert!(rt.backend.gpu_stats().resident_folds > before);
+        assert_eq!(cpu.challenge_ext4(), gpu.challenge_ext4());
+        assert_eq!(expected.1, actual.1);
+        assert!(serde_json::to_vec(&expected.0).unwrap() == serde_json::to_vec(&actual.0).unwrap());
+        let opened = fri_verify(&actual.0, evals.len(), shift, &config, &mut verifier).unwrap();
+        for (idx, value) in opened {
+            assert_eq!(value, evals[idx]);
+        }
+    }
+    assert_eq!(rt.backend.gpu_stats().failures, 0);
 }

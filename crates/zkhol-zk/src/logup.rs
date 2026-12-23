@@ -37,6 +37,30 @@ impl ChipAuxTrace {
         let width = chip.num_aux_cols();
         let d = chip.num_aux_digests();
         let mut cols = vec![vec![F::ZERO; n]; width];
+        if backend.gpu_available(n) {
+            // Gather the irregular AST lookups on the host. The device needs
+            // only the selected digests, independent of the size of the DAG.
+            if d != 0 {
+                let mut row = vec![F::ZERO; main.len()];
+                for i in 0..n {
+                    for (dst, col) in row.iter_mut().zip(main) {
+                        *dst = col[i];
+                    }
+                    for (j, digest) in digests.row_digests(chip, &row).iter().enumerate() {
+                        for k in 0..4 {
+                            cols[4 * j + k][i] = digest.0[k];
+                        }
+                    }
+                }
+            }
+            if let Some(claimed_sum) = backend.try_logup(chip, main, &mut cols, alpha, beta) {
+                return Self { cols, claimed_sum };
+            }
+            // A failed download may have populated inactive slots.
+            for col in &mut cols[4 * d..] {
+                col.fill(F::ZERO);
+            }
+        }
         // Each task writes a disjoint range of every output column.
         let mut blocks: Vec<Vec<&mut [F]>> = (0..n.div_ceil(BLOCK))
             .map(|_| Vec::with_capacity(width))

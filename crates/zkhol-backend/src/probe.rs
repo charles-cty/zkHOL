@@ -49,6 +49,9 @@ pub struct HardwarePlan {
     pub total_ram_mib: u64,
     pub available_ram_mib: u64,
     pub detected_gpus: Vec<GpuDeviceInfo>,
+    /// CUDA-visible ordinal and name of the initialized device.
+    #[serde(default)]
+    pub active_cuda_device: Option<String>,
     pub selected_compute_tier: ComputeTier,
     pub ssd_streaming_enabled: bool,
     pub recommended_ram_budget_mib: u64,
@@ -84,6 +87,7 @@ impl HardwarePlan {
             total_ram_mib,
             available_ram_mib,
             detected_gpus,
+            active_cuda_device: None,
             selected_compute_tier,
             ssd_streaming_enabled: true,
             recommended_ram_budget_mib,
@@ -98,7 +102,9 @@ impl HardwarePlan {
         } else {
             "Scalar"
         };
-        let gpu_desc = if self.detected_gpus.is_empty() {
+        let gpu_desc = if let Some(active) = &self.active_cuda_device {
+            active.clone()
+        } else if self.detected_gpus.is_empty() {
             "None selected".to_string()
         } else {
             self.detected_gpus

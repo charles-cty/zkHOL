@@ -1,4 +1,4 @@
-pub mod air;
+pub use zkhol_ir::air;
 pub mod fri;
 #[cfg(feature = "prover")]
 pub mod logup;

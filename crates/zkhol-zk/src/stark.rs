@@ -13,9 +13,9 @@ use crate::fri::{FriConfig, FriProof, fri_verify};
 use crate::logup::ChipAuxTrace;
 use crate::merkle::{MerkleProof, MerkleTree};
 #[cfg(feature = "prover")]
-use rayon::prelude::*;
-#[cfg(feature = "prover")]
 use coset::{Challenges, Coset, Deep};
+#[cfg(feature = "prover")]
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 #[cfg(feature = "prover")]
@@ -224,6 +224,14 @@ pub(crate) fn prove_prepared(
         at_z: &'a [Ext4],
         at_gz: &'a [Ext4],
     }
+    let lease = match (&main_lde, &aux_lde) {
+        (prepare::Matrix::Memory(main), prepare::Matrix::Memory(aux))
+            if backend.gpu_available(domain_size) =>
+        {
+            Some(zkhol_backend::TraceLease::new(main, aux))
+        }
+        _ => None,
+    };
     let traverse = |deep: Option<Composition<'_>>| -> Result<Vec<Ext4>, StarkError> {
         let mut stride = main_lde.stride(lde_size).min(aux_lde.stride(lde_size));
         if let Some(d) = &deep {
@@ -231,13 +239,20 @@ pub(crate) fn prove_prepared(
         }
         let mut out = Vec::new();
         for start in (0..lde_size).step_by(stride) {
-            let halo = if deep.is_none() { blowup } else { 0 };
+            // Full-domain windows wrap in place. Only partial windows need
+            // extra rows, including when main is resident and aux is on SSD.
+            let halo = if deep.is_none() && stride < lde_size {
+                blowup
+            } else {
+                0
+            };
             let main = main_lde.window(start, stride, halo)?;
             let aux = aux_lde.window(start, stride, halo)?;
             let main_slices = main.as_slices();
             let aux_slices = aux.as_slices();
             let first = shift * omega_lde.pow(start as u64);
             let coset = Coset {
+                lease: lease.as_ref(),
                 chip,
                 main: &main_slices,
                 aux: &aux_slices,
@@ -251,16 +266,19 @@ pub(crate) fn prove_prepared(
             let tile = if let Some(d) = &deep {
                 let quotient = d.quotient.window(start, stride, 0)?;
                 let quot_slices = quotient.as_slices();
-                coset.deep(&Deep {
-                    quotient: &quot_slices,
-                    z: d.z,
-                    gz: d.gz,
-                    eta: d.eta,
-                    at_z: d.at_z,
-                    at_gz: d.at_gz,
-                })
+                coset.deep(
+                    &Deep {
+                        quotient: &quot_slices,
+                        z: d.z,
+                        gz: d.gz,
+                        eta: d.eta,
+                        at_z: d.at_z,
+                        at_gz: d.at_gz,
+                    },
+                    backend,
+                )
             } else {
-                coset.quotient(&challenges)
+                coset.quotient(&challenges, backend)
             };
             if stride == lde_size {
                 return Ok(tile);
@@ -282,7 +300,7 @@ pub(crate) fn prove_prepared(
             .collect();
     let mut quot_chunk_coeffs: Vec<Vec<BabyBear>> =
         (0..NUM_QUOTIENT_CHUNKS * 4).map(|_| Vec::new()).collect();
-    let interp_coord = |coord: usize| -> Result<Vec<BabyBear>, StarkError> {
+    let interp_coord = |coord: usize| {
         let mut buf: Vec<BabyBear> = quot_evals_ext4.iter().map(|e| e.0[coord]).collect();
         if parallel && lde_size >= 1024 {
             plan_lde.inverse_column(&mut buf);
@@ -291,8 +309,11 @@ pub(crate) fn prove_prepared(
         }
         let mut scaled = vec![BabyBear::ZERO; lde_size];
         zkhol_field::simd::mul_slice(&mut scaled, &buf, &inv_shift_powers);
-        drop(buf);
-        for (j, value) in scaled
+        scaled
+    };
+    // Check the same degree bound before splitting either backend's result.
+    let mut split = |coord: usize, coeffs: Vec<BabyBear>| -> Result<(), StarkError> {
+        for (j, value) in coeffs
             .iter()
             .enumerate()
             .skip(NUM_QUOTIENT_CHUNKS * domain_size)
@@ -301,26 +322,25 @@ pub(crate) fn prove_prepared(
                 return Err(StarkError::ConstraintViolation { chip, bad_idx: j });
             }
         }
-        Ok(scaled)
+        for chunk in 0..NUM_QUOTIENT_CHUNKS {
+            let start = chunk * domain_size;
+            quot_chunk_coeffs[chunk * 4 + coord] = coeffs[start..start + domain_size].to_vec();
+        }
+        Ok(())
     };
-    if parallel && lde_size >= 1024 && stream_mode == StreamMode::None {
-        let per_coord: Vec<Vec<BabyBear>> = (0..4)
-            .into_par_iter()
-            .map(interp_coord)
-            .collect::<Result<_, _>>()?;
+    let interpolated = backend
+        .try_interpolate(&quot_evals_ext4, plan_lde, &inv_shift_powers)
+        .or_else(|| {
+            (parallel && lde_size >= 1024 && stream_mode == StreamMode::None)
+                .then(|| (0..4).into_par_iter().map(interp_coord).collect())
+        });
+    if let Some(per_coord) = interpolated {
         for (coord, coeffs) in per_coord.into_iter().enumerate() {
-            for chunk in 0..NUM_QUOTIENT_CHUNKS {
-                let start = chunk * domain_size;
-                quot_chunk_coeffs[chunk * 4 + coord] = coeffs[start..start + domain_size].to_vec();
-            }
+            split(coord, coeffs)?;
         }
     } else {
         for coord in 0..4 {
-            let coeffs = interp_coord(coord)?;
-            for chunk in 0..NUM_QUOTIENT_CHUNKS {
-                let start = chunk * domain_size;
-                quot_chunk_coeffs[chunk * 4 + coord] = coeffs[start..start + domain_size].to_vec();
-            }
+            split(coord, interp_coord(coord))?;
         }
     }
     drop(inv_shift_powers);
@@ -340,13 +360,21 @@ pub(crate) fn prove_prepared(
     let gz = z.mul_base(g);
 
     let parallel = parallel && domain_size >= 256;
-    let main_at_z = evaluate_columns(&main_coeffs, z, parallel);
-    let main_at_gz = evaluate_columns(&main_coeffs, gz, parallel);
+    let evaluate_pair = |cols: &[Vec<BabyBear>]| {
+        backend.try_evaluate_pair(cols, [z, gz]).unwrap_or_else(|| {
+            (
+                evaluate_columns(cols, z, parallel),
+                evaluate_columns(cols, gz, parallel),
+            )
+        })
+    };
+    let (main_at_z, main_at_gz) = evaluate_pair(&main_coeffs);
     drop(main_coeffs);
-    let aux_at_z = evaluate_columns(&aux_coeffs, z, parallel);
-    let aux_at_gz = evaluate_columns(&aux_coeffs, gz, parallel);
+    let (aux_at_z, aux_at_gz) = evaluate_pair(&aux_coeffs);
     drop(aux_coeffs);
-    let quot_at_z = evaluate_columns(&quot_chunk_coeffs, z, parallel);
+    let quot_at_z = backend
+        .try_evaluate(&quot_chunk_coeffs, z)
+        .unwrap_or_else(|| evaluate_columns(&quot_chunk_coeffs, z, parallel));
     drop(quot_chunk_coeffs);
 
     for &v in main_at_z
@@ -639,4 +667,76 @@ pub fn verify_chip_stark(
     }
 
     Ok(())
+}
+
+#[cfg(all(test, feature = "cuda"))]
+#[test]
+#[ignore = "requires an active CUDA device"]
+fn cuda_spilled_proof_matches_cpu_and_rejects_bad_degree() {
+    use zkhol_backend::{ComputeTier, CpuSimdBackend, HeterogeneousRuntime};
+    use zkhol_field::BabyBear as F;
+
+    let rt = HeterogeneousRuntime::auto(None).unwrap();
+    assert_eq!(rt.backend.tier(), ComputeTier::Tier0GpuCuda);
+    let cfg = FriConfig::default();
+    let digests = AstDigestLookup {
+        type_digests: Vec::new(),
+        term_digests: Vec::new(),
+        hyp_digests: Vec::new(),
+    };
+    let zeta = Ext4::from_u32(3);
+    let alpha = Ext4::from_u32(5);
+    let beta = Ext4([F::TWO, F::ONE, F::ZERO, F::ZERO]);
+    let mut bytes = vec![
+        vec![F::ONE; 256],
+        (0..256).map(F::new).collect(),
+        vec![F::TWO; 256],
+    ];
+    let prove = |chip, cols: &[Vec<F>], backend: &dyn ComputeBackend, mode| {
+        let plans = Plans::new(cols[0].len(), cfg.blowup);
+        let slices: Vec<_> = cols.iter().map(Vec::as_slice).collect();
+        prove_prepared(
+            chip,
+            &slices,
+            &digests,
+            zeta,
+            alpha,
+            beta,
+            &cfg,
+            backend,
+            &plans,
+            None,
+            true,
+            mode,
+            Some(&rt.ssd),
+            2,
+        )
+    };
+    // A 256-row byte table fits in one window. The larger equality
+    // table crosses a tile boundary and wraps back to the first tile.
+    let mut eq = vec![vec![F::ONE; 2048]; ChipKind::EqTable.num_cols()];
+    eq[zkhol_ir::eq_cols::LHS_ID] = (0..2048).map(F::new).collect();
+    for (chip, cols) in [(ChipKind::ByteTable, &bytes), (ChipKind::EqTable, &eq)] {
+        let cpu = prove(chip, cols, &CpuSimdBackend, StreamMode::None).unwrap();
+        for mode in [StreamMode::AuxOnly, StreamMode::All] {
+            let proof = prove(chip, cols, rt.backend.as_ref(), mode).unwrap();
+            verify_chip_stark(&proof, zeta, alpha, beta, &cfg).unwrap();
+            assert!(serde_json::to_vec(&proof).unwrap() == serde_json::to_vec(&cpu).unwrap());
+        }
+    }
+    assert!(rt.budget.stats().total_ssd_reads > 0);
+    bytes[1][127] = F::ZERO;
+    assert!(matches!(
+        prove(
+            ChipKind::ByteTable,
+            &bytes,
+            rt.backend.as_ref(),
+            StreamMode::All
+        ),
+        Err(StarkError::ConstraintViolation { .. })
+    ));
+    let stats = rt.backend.gpu_stats();
+    assert_eq!(stats.air, 7);
+    assert_eq!(stats.interpolations, 5);
+    assert_eq!(stats.failures, 0);
 }

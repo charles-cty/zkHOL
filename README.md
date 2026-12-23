@@ -34,7 +34,7 @@ Instead of mimicking a von Neumann stack or register CPU, zkHOL compiles **HOL+*
 5. **Hash-Consed DAG + Hybrid AoS/SoA + 3-Tier Heterogeneous Compute (`crates/zkhol-store`, `crates/zkhol-backend`, `crates/zkhol-cuda`)**
    - **Core Storage**: Content-addressed `HashConsDag` (AoS construction) transposed into 64-byte cache-line aligned `SoaTable` columnar matrices.
    - **Adaptive `MemoryBudget` & 3-Tier Hierarchy**:
-     - **Tier 0 (GPU + VRAM)**: Optional `cuda` feature for batched NTT, coset LDE, Poseidon2 and Merkle commitments. Device selection uses `GpuEligibilityPolicy` ($\text{cc} \ge 7.5$ & $\text{VRAM} \ge 6\text{ GiB}$; entry-level GPUs like **GT 1030** are automatically skipped).
+     - **Tier 0 (GPU + VRAM)** runs NTT, coset LDE, Poseidon2 commitments, LogUp, AIR, quotient interpolation, OOD, DEEP, FRI folding and query extraction on NVIDIA GPUs with the optional `cuda` feature. Automatic selection requires compute capability 7.5 or later and at least 6 GiB of VRAM. It skips low-end devices such as the GT 1030. See the [CUDA guide](docs/GPU.md) for device selection and multi-architecture builds.
      - **Tier 1 (CPU + RAM + SIMD)**: Runtime dispatch to AVX-512F (16 lanes), AVX2 (8 lanes), or portable scalar kernels. Rayon distributes chips, NTT/LDE columns, LogUp blocks, Poseidon2/Merkle hashes, AIR, OOD and DEEP batches.
      - **Tier 2 (SSD Streaming, Non-Compute)**: CRC32-verified disk-backed `SsdStreamStore` that spills cold tables and streams oversized LDE matrices in checked tiles.
 
@@ -52,6 +52,9 @@ cargo run --release -p zkhol-cli -- hardware-info
 # Optional NVIDIA build with the CUDA toolkit
 cargo run --release -p zkhol-cli --features cuda -- hardware-info
 cargo run --release -p zkhol-cli --features cuda -- bench --steps 4095 --fib-n 20
+
+# Optional native targets for Turing, Ada and Blackwell, plus PTX (CUDA 12.8+)
+ZKHOL_CUDA_ARCH=75,89,120 cargo build --locked --release -p zkhol-cli --features cuda
 
 # Run end-to-end showcase (Isabelle/HOL typeclasses + overloading + fib(20) coprocessor + segmented STARK)
 cargo run --release -p zkhol-cli -- demo
@@ -92,9 +95,9 @@ For an optional restriction to HOL Light's standard axioms of extensionality, ch
 | `crates/zkhol-store` | `HashConsDag`, 64-byte aligned `SoaTable`, adaptive `MemoryBudget`, `SsdStreamStore` |
 | `crates/zkhol-hol` | HOL+ kernel, Isabelle/HOL sorts/typeclasses/arities, arXiv:2002.10212 overloading checker, `.holp` & HOLTrace importers |
 | `crates/zkhol-compute` | Verified `cv_compute` coprocessor (`CvVal`, CBV evaluator, arithmetic witnesses, HOL+ bridge) |
-| `crates/zkhol-ir` | Typed Relational SSA Proof IR lowering, Lookup Bus planner, topological DAG segmenter |
+| `crates/zkhol-ir` | Typed relational SSA proof IR, shared AIR constraints, lookup buses and DAG segmentation |
 | `crates/zkhol-backend` | 3-tier hardware prober, GT1030 rejection policy, `CpuSimdBackend`, `CudaBackend`, `HeterogeneousRuntime` |
-| `crates/zkhol-cuda` | Optional CUDA C++ BabyBear / NTT / Poseidon2 Merkle kernels + C ABI header |
+| `crates/zkhol-cuda` | CUDA C++ BabyBear, Ext4, transform, commitment and prover kernels with a C ABI |
 | `crates/zkhol-zk` | Multi-chip AIR, LogUp auxiliary traces, FRI PCS, DEEP-ALI STARK prover/verifier, binary aggregation tree |
 | `crates/zkhol-verifier` | Standalone v5 wire codec and policy verifier (`zkhol-verify`) |
 | `crates/zkhol-cli` | `zkhol` CLI (`hardware-info`, `prove`, `verify`, `demo`, `bench`) |

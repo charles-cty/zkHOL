@@ -1,10 +1,10 @@
 # CUDA proving
 
-The optional CUDA backend runs batched BabyBear transforms and Poseidon2 commitments. The default build uses the CPU. Both builds produce the same transparent v5 format. The standalone verifier has no CUDA dependency.
+Enable the `cuda` feature on `zkhol-cli` or `zkhol-zk` to run the main STARK computations on one NVIDIA GPU. The default build uses the CPU. Both builds write the same transparent v5 proof format. The standalone verifier uses only the CPU.
 
 ## Build and select a device
 
-Install an NVIDIA driver, the CUDA toolkit with `nvcc`, and a compatible C++ compiler. Put `nvcc` and `nvidia-smi` on PATH. The build uses the static CUDA runtime. Set `NVCC` to select a specific toolkit. The default target includes sm_75 and PTX for newer cards. For a local build, set `ZKHOL_CUDA_ARCH` to the numeric target, for example `89` for sm_89.
+Install the NVIDIA driver, a CUDA toolkit with `nvcc` and a compatible C++ compiler. Put `nvcc` on PATH or set `NVCC` to its path. The build uses the static CUDA runtime. The default target includes sm_75 and PTX for newer cards. The driver can compile PTX when it first loads the program.
 
 ```sh
 cargo build --locked --release -p zkhol-cli --features cuda
@@ -13,36 +13,82 @@ target/release/zkhol bench --steps 4095 --fib-n 20
 ZKHOL_CPU_ONLY=1 target/release/zkhol bench --steps 4095 --fib-n 20
 ```
 
-The runtime first checks the devices reported by `nvidia-smi`. It then checks the CUDA-visible devices in CUDA order. Set `CUDA_VISIBLE_DEVICES` to restrict or reorder them. The first device that passes policy and loads the kernels gets the work. It must have compute capability 7.5 or later and at least 6 GiB of reported VRAM. The denylist excludes the GT 1030. The runtime stays on the CPU when the effective RAM target is below 128 MiB to leave room for driver allocations. Set `ZKHOL_CPU_ONLY` to any value to skip CUDA initialization.
+Set `ZKHOL_CUDA_ARCH` at build time to a single compute capability or a comma-separated list. The following build includes native code for sm_75, sm_89 (including the RTX 4090) and sm_120 (including the RTX 5090). It also includes PTX for the lowest target. Other compatible GPUs can use that PTX. Use CUDA 12.8 or later for sm_120. Check the targets that your toolkit supports with `nvcc --list-gpu-code`.
 
-`hardware-info` reports the initialized tier. Check the final `CUDA batches`, `Fused commitments` and `CUDA errors` counters to see how much work reached the device. Small proofs can use only the CPU even when CUDA initialization succeeds.
+```sh
+ZKHOL_CUDA_ARCH=75,89,120 cargo build --locked --release -p zkhol-cli --features cuda
+cuobjdump -lelf target/release/zkhol
+cuobjdump -all -lptx target/release/zkhol
+```
+
+The runtime uses `nvidia-smi` for the hardware report when available. It checks CUDA-visible devices in CUDA order. Set `CUDA_VISIBLE_DEVICES` to restrict or reorder them. Automatic selection requires compute capability 7.5 or later, at least 6 GiB of reported VRAM, and a device outside the denylist. The runtime selects the first eligible device that loads the kernels.
+
+Set `ZKHOL_CUDA_DEVICE` to a CUDA-visible ordinal to select a specific device. This overrides the automatic performance thresholds and denylist. The device must support the compiled kernels. A missing or incompatible selection gives a diagnostic and CPU fallback. The CPU takes precedence when `ZKHOL_CPU_ONLY` is set or when the effective RAM target is below 128 MiB.
+
+For example, use CUDA 12.9 to test a GT 1030 on device 0. The default target cannot run on this card.
+
+```sh
+ZKHOL_CUDA_ARCH=61 cargo build --locked --release -p zkhol-cli --features cuda
+ZKHOL_CUDA_DEVICE=0 target/release/zkhol hardware-info
+ZKHOL_CUDA_DEVICE=0 target/release/zkhol bench --steps 4095 --fib-n 20
+```
+
+Check `active_cuda_device` in the hardware report. The `eligible` flag describes automatic selection. The final proving report lists successful CUDA batches, fused commitments, errors, allocated VRAM and successful jobs for each arithmetic stage. A zero count can occur for a small proof or when a different task is using the stream. `Resident folds` counts FRI rounds that kept their trees in VRAM. `Reused trace bytes` counts the bytes that DEEP did not need to upload again. Set `ZKHOL_PROFILE=1` for host elapsed time per job, including transfers, synchronization and the CPU tail of resident FRI jobs.
 
 ## Work distribution
 
-- For a resident matrix with at least 1024 extended rows, the backend tries to run inverse NTT, coset scaling, zero padding, forward NTT, row hashing and all Merkle layers on the device. Quotient chunks already contain coefficients and skip the inverse transform. The host retains the coefficients, extended columns and tree for openings.
-- Cargo generates the CUDA constants from the Rust Poseidon2 parameters. Both paths use the same NTT plans, row length encoding, digest order and tree indices. FRI uses the same device code for extension-field commitments.
-- A runtime owns one nonblocking stream and one reusable allocation. The allocation grows on demand up to 75% of free VRAM at device initialization. The pool counter excludes driver memory. Transfers use `cudaMemcpyAsync`. The host waits for the stream before it reuses buffers. Pageable host memory can limit overlap.
-- Other Rayon tasks use the CPU when the stream is busy. Small matrices, vectors below 262144 elements and jobs that exceed the pool limit also use the CPU. The CPU handles AIR evaluation, LogUp, quotient interpolation, OOD evaluation, DEEP and FRI folding. In SSD mode the CPU transforms one column at a time. CUDA can still hash row tiles and build the tree.
-- The runtime reserves additional RAM for interpolation output. It keeps the original input until a complete batch succeeds. A CUDA error triggers CPU recomputation and disables further device submissions for that runtime.
+| Stage | Device work | Host work |
+| --- | --- | --- |
+| Commitments | Inverse NTT, coset scaling, padding, forward NTT, Poseidon2 row hashes and Merkle layers | Keep coefficients, extended columns and nodes for openings. A request for just the root transfers one digest. |
+| LogUp | Evaluate slots, invert denominators, sum rows and compute the exclusive prefix with a hierarchical scan | Gather AST digests from the DAG. Retain the auxiliary columns and total. |
+| AIR and quotient | Evaluate constraints on the coset. Interpolate the four coordinates and undo the coset shift. | Check the degree bound and split coefficients into chunks. |
+| OOD and DEEP | Upload each main and auxiliary coefficient matrix once for both points. Evaluate both DEEP fractions per row. | Derive challenges and compute the common weights and weighted opening sums. |
+| FRI | Commit and fold large layers. Gather values and authentication paths in query order. | Absorb roots, sample challenges, finish small layers and assemble openings. |
 
-These thresholds are initial scheduling choices. Measure them on the target system.
+Cargo generates kernels for all 17 chip types from the Rust `AirField` formulas in `zkhol-ir`. It also generates Poseidon2 constants from the Rust parameters. The two backends share NTT plans and use canonical BabyBear and Ext4 coordinates.
+
+## Scheduling and memory
+
+The GPU uses Barrett reduction for canonical products and Montgomery arithmetic inside Poseidon2. A 256-element shared memory tile handles the first eight NTT stages. A single block builds the last Merkle levels once the parent count reaches 128. For independent AIR, LogUp, DEEP and hash rows, the backend chooses blocks of 32, 64 or 128 threads according to the number of rows per streaming multiprocessor (SM).
+
+The scheduler tries LogUp and OOD jobs from 256 rows, transforms and coset jobs from 1024 extended rows, and FRI folds from 1024 input values. Standalone vector operations start at 262144 elements. Each runtime owns one nonblocking stream and one reusable allocation. The pool grows up to 75% of free VRAM at initialization. The counter excludes driver memory. The backend can reserve up to 1/128 of the host RAM target, capped at 4 MiB, for pinned transfers. It packs short columns into batches. If the reservation or allocation fails, it copies columns separately. All jobs drain pending transfers before returning.
+
+For full in-memory matrices, AIR can place the extended trace at the end of the device pool. DEEP reuses it only while the same immutable columns remain in the same order. Overlapping jobs invalidate the entry before writing. The CPU keeps the original inputs for retries.
+
+At 8192 or more input values, FRI tries to keep its large layers and trees in VRAM. The pool must fit 160 bytes per input value plus the query indices and packed openings. The GPU sends one root per round, then a small layer to the CPU. Its length is 16 times the SM count, rounded up to a power of two and limited to 512 through 4096. The CPU finishes the remaining folds and samples indices over the original domain. The GPU sends only the requested pairs and paths. The prover commits the trial transcript after a successful transfer. If the pool is too small, the prover can still use individual GPU commitments and folds.
+
+In SSD mode the host writes bounded batches of extended columns and updates the incremental row hashes. The GPU can transform each batch, build the tree and process AIR and DEEP windows. AIR windows include the next transition rows. The final window wraps to the first rows.
+
+A busy stream, a small job or a job above the memory limit selects the CPU. On device failure the prover discards partial output, recomputes from the original inputs and disables further submissions for this runtime.
 
 ## Validation
 
-Run these checks on a machine with an eligible device.
+Run these checks with a compatible device. For a manual selection, export the same `ZKHOL_CUDA_ARCH` and `ZKHOL_CUDA_DEVICE` values before running Cargo and the benchmark.
 
 ```sh
 cargo test --locked --release -p zkhol-backend --features cuda -- --include-ignored
+cargo test --locked --release -p zkhol-zk --features cuda --lib cuda_ -- --ignored
 cargo test --locked --release -p zkhol-cli --features cuda --test cuda -- --ignored --nocapture
 python3 scripts/compare_cuda.py target/release/zkhol --steps 4096 --runs 5
 ```
 
-The backend diagnostics explicitly open CUDA device 0 and require a compatible compilation target. They check vector operations, transforms, partial hash blocks, complete trees, CPU fallback and pool accounting. The CLI test uses normal selection. It requires successful fused commitments, compares the complete proof files byte for byte and verifies both against a separately exported statement.
+The backend diagnostics open CUDA device 0 directly. They check all chip types against scalar formulas, including transition windows, inactive slots and partial scan blocks. They also check field boundary values, two-point evaluation, transforms, commitments, trace invalidation, duplicate queries, CPU retry and pool accounting. The FRI test compares all rounds and the final transcript with the CPU for 1, 24 and 256 queries. The SSD test compares both streaming modes with a resident CPU proof and checks rejection of an invalid trace. The CLI test uses one Rayon worker to exercise each CUDA stage, compares complete proof files byte for byte and verifies both against a separately exported statement.
 
-The benchmark alternates CPU and CUDA runs of the same binary. It discards one warm-up per mode and reports the median proving time and CPU time divided by CUDA time. It rejects missing GPU work, CUDA errors and changes to the segment count. Proving time excludes initialization and verification.
+The benchmark alternates CPU and CUDA runs of the same binary. To compare two CUDA builds on one device, add `--baseline /path/to/previous/zkhol`. Use the same environment for both binaries. The script discards one warm-up per mode and reports the median proving time and the ratio of the reference time to the new CUDA time. It rejects missing commitments, CUDA errors and changes to the segment count. Proving time excludes initialization and verification.
 
-## Local diagnostic result
+## Local results
 
-A separate test build selected a GT 1030 (sm_61, 4096 MiB) with CUDA 12.9 on WSL. It used a temporary device selection override. The normal build rejected that card. The test compared CPU and GPU proof files for a 512-step chain with two segments and a 4096-step chain with one segment. Both pairs were identical. The standalone verifier accepted the 4096-step GPU proof against its pinned statement.
+The test system used WSL, CUDA 12.9, a GT 1030 (sm_61, 4 GiB) and a Ryzen 5 5600 with 12 CPU threads. Automatic selection skips this GPU. The tests used `ZKHOL_CUDA_ARCH=61` and `ZKHOL_CUDA_DEVICE=0`.
 
-With the 4096-step benchmark, a Ryzen 5 5600 and 12 CPU threads, the median of five proving times was 63.37 ms on the CPU and 241.86 ms with the GT 1030. This result supports the exclusion of that card. Performance on eligible hardware remains unmeasured.
+Each row shows median proving times over five measured runs after warm-up. Each proof used one segment and the Fibonacci workload with `--fib-n 20`. The reference was the CUDA prover with all arithmetic stages enabled before the kernel, transfer and residency changes.
+
+| HOL+ steps | Previous CUDA | Updated CUDA | Speedup over previous CUDA |
+| ---: | ---: | ---: | ---: |
+| 4096 | 348.12 ms | 141.80 ms | 2.46× |
+| 16384 | 1126.68 ms | 480.79 ms | 2.34× |
+
+In a separate CPU comparison, the CPU was faster on this system. At 4096 steps the median was 58.20 ms on the CPU and 132.71 ms on the GPU. At 16384 steps it was 189.81 ms on the CPU and 485.49 ms on the GPU.
+
+The multi-architecture build contained native sm_75, sm_89 and sm_120 images and compute_75 PTX. The sm_61 build also passed a forced PTX JIT run. Performance on the RTX 4090 and RTX 5090 remains unmeasured.
+
+The 512-step two-segment proof, the 4096-step single-segment proof and a 4097-step proof with a Fibonacci computation produced identical bytes on CPU and CUDA. The standalone CPU verifier accepted the largest proof against a separately exported statement. Compute Sanitizer reported no memory errors or shared-memory hazards in the backend, resident FRI and SSD tests.

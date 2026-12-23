@@ -7,6 +7,7 @@ description = "Lookup-centric multi-table BabyBear STARK prover/verifier (LogUp 
 
 [features]
 default = ["prover"]
+cuda = ["prover", "zkhol-backend/cuda"]
 prover = ["dep:zkhol-backend", "dep:rayon", "dep:zkhol-store", "zkhol-ir/lowering"]
 
 [dependencies]

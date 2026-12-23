@@ -14,6 +14,7 @@ use zkhol_field::{
 use zkhol_ir::{ChipKind, SlotEval};
 
 pub(super) struct Coset<'a> {
+    pub lease: Option<&'a zkhol_backend::TraceLease<'a>>,
     pub chip: ChipKind,
     pub main: &'a [&'a [F]],
     pub aux: &'a [&'a [F]],
@@ -23,13 +24,8 @@ pub(super) struct Coset<'a> {
     pub g_last: F,
 }
 
-pub(super) struct Challenges {
-    pub claimed_sum: Ext4,
-    pub zeta: Ext4,
-    pub alpha: Ext4,
-    pub beta: Ext4,
-    pub lambda: Ext4,
-}
+pub(super) use zkhol_backend::Challenges;
+use zkhol_backend::{AirBatch, ComputeBackend, DeepBatch};
 
 /// Linearize the eta-weighted openings once, rather than per coset point.
 /// The main/aux part of f(x) is common to both numerators.
@@ -40,6 +36,26 @@ pub(super) struct Deep<'a> {
     pub eta: Ext4,
     pub at_z: &'a [Ext4],
     pub at_gz: &'a [Ext4],
+}
+
+impl Deep<'_> {
+    fn linearize(&self) -> (Vec<Ext4>, Ext4, Ext4) {
+        let common = self.at_gz.len();
+        assert_eq!(self.at_z.len(), common + self.quotient.len());
+        let mut power = Ext4::ONE;
+        let mut z_sum = Ext4::ZERO;
+        let mut gz_sum = Ext4::ZERO;
+        let mut weights = Vec::with_capacity(self.at_z.len());
+        for (k, &v) in self.at_z.iter().enumerate() {
+            z_sum += v * power;
+            if k < common {
+                gz_sum += self.at_gz[k] * power;
+            }
+            weights.push(power);
+            power *= self.eta;
+        }
+        (weights, z_sum, gz_sum)
+    }
 }
 
 #[inline(always)]
@@ -215,7 +231,20 @@ unsafe fn deep_tile_avx512(
 }
 
 impl Coset<'_> {
-    pub fn quotient(&self, c: &Challenges) -> Vec<Ext4> {
+    pub fn quotient(&self, c: &Challenges, backend: &dyn ComputeBackend) -> Vec<Ext4> {
+        if let Some(values) = backend.try_quotient(&AirBatch {
+            lease: self.lease,
+            chip: self.chip,
+            main: self.main,
+            aux: self.aux,
+            points: &self.points,
+            domain_size: self.domain_size,
+            blowup: self.blowup,
+            g_last: self.g_last,
+            challenges: c,
+        }) {
+            return values;
+        }
         #[cfg(target_arch = "x86_64")]
         if simd::has_avx512() && self.points.len().is_multiple_of(16) {
             return self.quotient_for::<Packed16>(c, |ctx, sc, b, dst| unsafe {
@@ -274,7 +303,30 @@ impl Coset<'_> {
         out
     }
 
-    pub fn deep(&self, d: &Deep<'_>) -> Vec<Ext4> {
+    pub fn deep(&self, d: &Deep<'_>, backend: &dyn ComputeBackend) -> Vec<Ext4> {
+        if backend.gpu_available(self.domain_size) {
+            let columns: Vec<_> = self
+                .main
+                .iter()
+                .chain(self.aux)
+                .chain(d.quotient)
+                .copied()
+                .collect();
+            let (weights, z_sum, gz_sum) = d.linearize();
+            if let Some(values) = backend.try_deep(&DeepBatch {
+                lease: self.lease,
+                columns: &columns,
+                common: self.main.len() + self.aux.len(),
+                points: &self.points,
+                weights: &weights,
+                z: d.z,
+                gz: d.gz,
+                z_sum,
+                gz_sum,
+            }) {
+                return values;
+            }
+        }
         #[cfg(target_arch = "x86_64")]
         if simd::has_avx512() && self.points.len().is_multiple_of(16) {
             return self.deep_for::<Packed16>(d, |ctx, den, start, dst| unsafe {
@@ -296,20 +348,9 @@ impl Coset<'_> {
         run_tile: impl Fn(&DeepCtx<'_, V>, &mut Vec<Ext4>, usize, &mut [Ext4]) + Sync,
     ) -> Vec<Ext4> {
         let common = self.main.len() + self.aux.len();
-        assert_eq!(d.at_gz.len(), common);
-        assert_eq!(d.at_z.len(), common + d.quotient.len());
-        let mut power = Ext4::ONE;
-        let mut z_sum = Ext4::ZERO;
-        let mut gz_sum = Ext4::ZERO;
-        let mut weights = Vec::with_capacity(d.at_z.len());
-        for (k, &v) in d.at_z.iter().enumerate() {
-            z_sum += v * power;
-            if k < common {
-                gz_sum += d.at_gz[k] * power;
-            }
-            weights.push(Pack::<V>::from_ext(power));
-            power *= d.eta;
-        }
+        assert_eq!(common, d.at_gz.len());
+        let (powers, z_sum, gz_sum) = d.linearize();
+        let weights: Vec<_> = powers.into_iter().map(Pack::<V>::from_ext).collect();
         let ctx = DeepCtx {
             coset: self,
             quotient: d.quotient,

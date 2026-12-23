@@ -3,7 +3,10 @@ mod cuda;
 pub mod engine;
 pub mod probe;
 
-pub use engine::{ComputeBackend, CpuSimdBackend, EncodedMatrix, GpuStats, HeterogeneousRuntime};
+pub use engine::{
+    AirBatch, Challenges, ComputeBackend, CpuSimdBackend, DeepBatch, EncodedMatrix, FriPrefix,
+    FriTail, GpuStats, HeterogeneousRuntime, TraceLease,
+};
 pub use probe::{
     ComputeTier, GpuDeviceInfo, GpuEligibilityPolicy, HardwarePlan, evaluate_gpu_eligibility,
 };
@@ -35,9 +38,13 @@ mod tests {
         #[cfg(not(feature = "cuda"))]
         assert_eq!(rt.backend.tier(), ComputeTier::Tier1CpuSimd);
         if rt.backend.tier() == ComputeTier::Tier0GpuCuda {
-            assert!(rt.plan.detected_gpus.iter().any(|device| device.eligible));
+            assert!(rt.plan.active_cuda_device.is_some());
+            if std::env::var_os("ZKHOL_CUDA_DEVICE").is_none() {
+                assert!(rt.plan.detected_gpus.iter().any(|device| device.eligible));
+            }
             assert!(rt.budget.max_vram_bytes() > 0);
         } else {
+            assert!(rt.plan.active_cuda_device.is_none());
             assert_eq!(rt.budget.max_vram_bytes(), 0);
         }
         let small = HeterogeneousRuntime::auto(Some(64)).unwrap();

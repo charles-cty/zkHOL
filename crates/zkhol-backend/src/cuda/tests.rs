@@ -20,6 +20,8 @@ fn matrix(width: usize, rows: usize) -> Vec<Vec<F>> {
 fn device_equivalence() {
     let gpu = CudaBackend::open(0, 1 << 30).expect("CUDA device 0");
     let budget = gpu.budget.clone();
+    let staging = if gpu._staging.is_some() { 4 << 20 } else { 0 };
+    assert_eq!(budget.stats().reserved_bytes, staging);
     let cpu = CpuSimdBackend;
     let input = matrix(2, MIN_VECTOR + 5);
     let (a, b) = (&input[0], &input[1]);
@@ -35,6 +37,18 @@ fn device_equivalence() {
         assert_eq!(out, reference);
     }
 
+    let edges = [0, 1, 2, (1 << 30) - 1, 1 << 30, P - 3, P - 2, P - 1].map(F::new);
+    let x: Vec<_> = (0..a.len()).map(|i| edges[i % edges.len()]).collect();
+    let y: Vec<_> = (0..a.len())
+        .map(|i| edges[(i / edges.len()) % edges.len()])
+        .collect();
+    assert!(gpu.vector(&mut out, &x, &y, 2));
+    assert!(
+        out.iter()
+            .zip(x.iter().zip(&y))
+            .all(|(&v, (&x, &y))| v == x * y)
+    );
+
     for width in [1, 4, 8, 9, 17, 32] {
         let cols = matrix(width, MIN_ROWS);
         let leaves = cpu.hash_matrix_rows(&cols);
@@ -47,7 +61,7 @@ fn device_equivalence() {
         .map(|i| Ext4([a[i], b[i], F::ONE, F::NEG_ONE]))
         .collect();
     assert_eq!(gpu.commit_ext4(&ext), cpu.commit_ext4(&ext));
-    assert_eq!(gpu.gpu_stats().batches, 22);
+    assert_eq!(gpu.gpu_stats().batches, 23);
 
     for (log_n, log_blowup) in [(0, 10), (8, 2), (10, 0), (12, 2)] {
         let n = 1 << log_n;
@@ -76,12 +90,13 @@ fn device_equivalence() {
             assert_eq!(actual.nodes, tree);
         }
     }
-    assert_eq!(gpu.gpu_stats().batches, 34);
+    assert_eq!(gpu.gpu_stats().batches, 35);
     assert_eq!(gpu.gpu_stats().encodings, 8);
     assert_eq!(gpu.gpu_stats().failures, 0);
-    assert_eq!(budget.stats().reserved_bytes, 0);
+    assert_eq!(budget.stats().reserved_bytes, staging);
     assert!(budget.stats().live_vram_bytes > 0);
     drop(gpu);
+    assert_eq!(budget.stats().reserved_bytes, 0);
     assert_eq!(budget.stats().live_vram_bytes, 0);
 }
 
@@ -131,4 +146,310 @@ fn declines_jobs_without_mutating_inputs() {
     assert_eq!(gpu.gpu_stats().batches, 0);
     assert_eq!(gpu.gpu_stats().failures, 0);
     assert_eq!(gpu.budget.stats().live_vram_bytes, 0);
+}
+
+fn challenge(i: u32) -> Ext4 {
+    Ext4(std::array::from_fn(|k| {
+        F::new((i + k as u32).wrapping_mul(0x9e3779b9))
+    }))
+}
+
+#[test]
+#[ignore = "requires a CUDA device"]
+fn all_chip_kernels_match_scalar_constraints_and_slots() {
+    use zkhol_ir::{
+        air::{ConstraintFolder, eval_chip_full_air},
+        eval_chip_logup_slots,
+    };
+    let gpu = CudaBackend::open(0, 1 << 30).unwrap();
+    let c = crate::Challenges {
+        claimed_sum: challenge(3),
+        zeta: challenge(11),
+        alpha: challenge(19),
+        beta: challenge(27),
+        lambda: challenge(35),
+    };
+    let n = MIN_ROWS;
+    let g_last = F::two_adic_generator(8).inv();
+    let omega = F::two_adic_generator(10);
+    let points: Vec<_> = (0..n)
+        .map(|i| F::new(GENERATOR) * omega.pow(i as u64))
+        .collect();
+    let row = |cols: &[Vec<F>], i: usize| {
+        cols.iter()
+            .map(|v| Ext4::from_base(v[i]))
+            .collect::<Vec<_>>()
+    };
+    for chip in ChipKind::ALL {
+        let main = matrix(chip.num_cols(), n + 4);
+        let mut aux = matrix(chip.num_aux_cols(), n + 4);
+        for stride in [n, n + 4] {
+            let m: Vec<_> = main.iter().map(|col| &col[..stride]).collect();
+            let a: Vec<_> = aux.iter().map(|col| &col[..stride]).collect();
+            let values = gpu
+                .try_quotient(&AirBatch {
+                    lease: None,
+                    chip,
+                    main: &m,
+                    aux: &a,
+                    points: &points,
+                    domain_size: n / 4,
+                    blowup: 4,
+                    g_last,
+                    challenges: &c,
+                })
+                .unwrap();
+            for i in [0, 1, 17, 127, 512, n - 4, n - 1] {
+                let j = (i + 4) % stride;
+                let mut f = ConstraintFolder::new(points[i].into(), n / 4, g_last, c.lambda);
+                eval_chip_full_air(
+                    chip,
+                    &row(&main, i),
+                    &row(&main, j),
+                    &row(&aux, i),
+                    &row(&aux, j),
+                    c.claimed_sum,
+                    c.zeta,
+                    c.alpha,
+                    c.beta,
+                    &mut f,
+                );
+                assert_eq!(values[i], f.acc, "AIR {chip:?} row {i}, stride {stride}");
+            }
+        }
+        let m: Vec<_> = main.iter().map(Vec::as_slice).collect();
+        let total = gpu.try_logup(chip, &m, &mut aux, c.alpha, c.beta).unwrap();
+        let get = |k: usize, i: usize| Ext4(std::array::from_fn(|j| aux[4 * k + j][i]));
+        let mut phi = Ext4::ZERO;
+        for i in 0..n + 4 {
+            let digs: Vec<_> = (0..chip.num_aux_digests()).map(|k| get(k, i)).collect();
+            let slots = eval_chip_logup_slots(chip, &row(&main, i), &digs, c.alpha, c.beta);
+            assert_eq!(
+                get(digs.len() + slots.len(), i),
+                phi,
+                "prefix {chip:?} row {i}"
+            );
+            for (k, s) in slots.iter().enumerate() {
+                let q = if s.gate.is_zero() || s.denom.is_zero() {
+                    Ext4::ZERO
+                } else {
+                    s.mult / s.denom
+                };
+                assert_eq!(get(digs.len() + k, i), q, "slot {chip:?} {k} row {i}");
+                phi += q;
+            }
+        }
+        assert_eq!(total, phi);
+    }
+    assert_eq!(gpu.gpu_stats().failures, 0);
+}
+
+#[test]
+#[ignore = "requires a CUDA device"]
+fn extension_field_kernels_match_cpu() {
+    let gpu = CudaBackend::open(0, 1 << 30).unwrap();
+    let z = challenge(1);
+    let values: Vec<_> = (0..MIN_ROWS)
+        .map(|i| {
+            if i % 13 == 0 {
+                Ext4::ZERO
+            } else {
+                challenge(i as u32)
+            }
+        })
+        .collect();
+    assert_eq!(
+        gpu.batch_inverse_ext4(&values),
+        Ext4::batch_inverse(&values)
+    );
+    assert_eq!(gpu.gpu_stats().batches, 1);
+    let plan = NttPlan::new(10);
+    let powers: Vec<_> = (0..MIN_ROWS).map(|i| F::new(31).pow(i as u64)).collect();
+    let coeffs = gpu.try_interpolate(&values, &plan, &powers).unwrap();
+    for (k, col) in coeffs.iter().enumerate() {
+        let mut expected: Vec<_> = values.iter().map(|x| x.0[k]).collect();
+        plan.inverse(&mut expected);
+        for (x, &p) in expected.iter_mut().zip(&powers) {
+            *x *= p;
+        }
+        assert_eq!(col, &expected);
+    }
+    for n in [256, 1024, 16385] {
+        let cols = matrix(5, n);
+        let gz = challenge(7);
+        let (at_z, at_gz) = gpu.try_evaluate_pair(&cols, [z, gz]).unwrap();
+        assert_eq!(at_z, zkhol_field::ntt::evaluate_columns(&cols, z, false));
+        assert_eq!(at_gz, zkhol_field::ntt::evaluate_columns(&cols, gz, false));
+        assert_eq!(
+            gpu.try_evaluate(&cols, z).unwrap(),
+            zkhol_field::ntt::evaluate_columns(&cols, z, false)
+        );
+    }
+    let first = F::new(11);
+    let step = F::new(31);
+    let folded = gpu.try_fold(&values, z, first, step).unwrap();
+    for (i, &v) in folded.iter().enumerate() {
+        let (a, b) = (values[i], values[i + folded.len()]);
+        assert_eq!(
+            v,
+            (a + b) * F::TWO.inv() + z * (a - b) * (first * step.pow(i as u64))
+        );
+    }
+    let cols: Vec<_> = coeffs.iter().map(Vec::as_slice).collect();
+    let weights = [challenge(2), challenge(3), challenge(4), challenge(5)];
+    let b = DeepBatch {
+        lease: None,
+        columns: &cols,
+        common: 3,
+        points: &powers,
+        weights: &weights,
+        z,
+        gz: challenge(6),
+        z_sum: challenge(7),
+        gz_sum: challenge(8),
+    };
+    let deep = gpu.try_deep(&b).unwrap();
+    for (i, &p) in powers.iter().enumerate() {
+        let x = Ext4::from_base(p);
+        let trace: Ext4 = (0..3).map(|k| weights[k] * cols[k][i]).sum();
+        assert_eq!(
+            deep[i],
+            (trace + weights[3] * cols[3][i] - b.z_sum) / (x - b.z)
+                + (trace - b.gz_sum) / (x - b.gz)
+        );
+    }
+    assert_eq!(gpu.gpu_stats().failures, 0);
+}
+
+#[test]
+#[ignore = "requires a CUDA device"]
+fn root_and_streaming_batches_match_resident_encoding() {
+    let gpu = CudaBackend::open(0, 1 << 30).unwrap();
+    let inverse = NttPlan::new(8);
+    let forward = NttPlan::new(10);
+    let powers: Vec<_> = (0..256).map(|i| F::new(GENERATOR).pow(i)).collect();
+    let mut cols = matrix(11, 256);
+    let input: Vec<_> = cols.iter().map(Vec::as_slice).collect();
+    let expected = CpuSimdBackend.coset_lde_columns(&input, 4, F::new(GENERATOR));
+    let root = gpu.try_root(&input, &inverse, &forward, &powers).unwrap();
+    assert_eq!(root, CpuSimdBackend.commit_matrix(&expected)[1]);
+    let mut coefficients = cols.clone();
+    for col in &mut coefficients {
+        inverse.inverse(col);
+    }
+    for plan in [Some(&inverse), None] {
+        for (batch, want) in cols.chunks_mut(4).zip(expected.chunks(4)) {
+            assert_eq!(
+                gpu.try_extend(batch, plan, &forward, &powers).unwrap(),
+                want
+            );
+        }
+        assert_eq!(cols, coefficients);
+    }
+    assert_eq!(gpu.gpu_stats().failures, 0);
+}
+
+#[test]
+#[ignore = "requires a CUDA device"]
+fn trace_reuse_requires_the_original_columns_and_intact_storage() {
+    let gpu = CudaBackend::open(0, 1 << 30).unwrap();
+    let chip = ChipKind::ByteTable;
+    let n = MIN_ROWS;
+    let main = matrix(chip.num_cols(), n);
+    let aux = matrix(chip.num_aux_cols(), n);
+    let quotient = matrix(12, n);
+    let lease = crate::TraceLease::new(&main, &aux);
+    let common = main.len() + aux.len();
+    let mut columns: Vec<_> = main
+        .iter()
+        .chain(&aux)
+        .chain(&quotient)
+        .map(Vec::as_slice)
+        .collect();
+    let points: Vec<_> = (0..n).map(|i| F::new(i as u32 + 31)).collect();
+    let weights: Vec<_> = (0..columns.len()).map(|k| challenge(k as u32)).collect();
+    let air = || {
+        gpu.try_quotient(&AirBatch {
+            lease: Some(&lease),
+            chip,
+            main: &main.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+            aux: &aux.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+            points: &points,
+            domain_size: n / 4,
+            blowup: 4,
+            g_last: F::two_adic_generator(8).inv(),
+            challenges: &crate::Challenges {
+                claimed_sum: challenge(1),
+                zeta: challenge(2),
+                alpha: challenge(3),
+                beta: challenge(4),
+                lambda: challenge(5),
+            },
+        })
+        .unwrap();
+    };
+    let deep = |columns: &[&[F]], cache: bool| {
+        gpu.try_deep(&DeepBatch {
+            lease: cache.then_some(&lease),
+            columns,
+            common,
+            points: &points,
+            weights: &weights,
+            z: challenge(6),
+            gz: challenge(7),
+            z_sum: challenge(8),
+            gz_sum: challenge(9),
+        })
+        .unwrap()
+    };
+    let reference = deep(&columns, false);
+    air();
+    gpu.try_evaluate_pair(&main, [challenge(1), challenge(2)])
+        .unwrap();
+    assert_eq!(deep(&columns, true), reference);
+    let bytes = (common * n * 4) as u64;
+    assert_eq!(gpu.gpu_stats().trace_reused_bytes, bytes);
+    // This job overwrites the cached region.
+    gpu.commit_matrix(&matrix(40, n));
+    assert_eq!(deep(&columns, true), reference);
+    assert_eq!(gpu.gpu_stats().trace_reused_bytes, bytes);
+    air();
+    columns.swap(0, 1);
+    let different = deep(&columns, true);
+    assert_ne!(different, reference);
+    assert_eq!(different, deep(&columns, false));
+    assert_eq!(gpu.gpu_stats().trace_reused_bytes, bytes);
+    assert_eq!(gpu.gpu_stats().failures, 0);
+}
+
+#[test]
+#[ignore = "requires a CUDA device"]
+fn fri_duplicate_queries_and_busy_retry() {
+    let gpu = CudaBackend::open(0, 1 << 30).unwrap();
+    let evals: Vec<_> = (0..8192).map(challenge).collect();
+    let mut transcript = Transcript::new(b"fri-retry");
+    let mut expected = transcript.clone();
+    {
+        let _busy = gpu.device.lock().unwrap();
+        assert!(
+            gpu.try_fri_prefix(
+                &evals,
+                F::ONE,
+                &mut transcript,
+                2,
+                &mut |_, _, _| unreachable!()
+            )
+            .is_none()
+        );
+    }
+    assert_eq!(transcript.challenge_ext4(), expected.challenge_ext4());
+    let result = gpu
+        .try_fri_prefix(&evals, F::ONE, &mut transcript, 2, &mut |_, _, _| {
+            vec![8191, 8191]
+        })
+        .unwrap();
+    let (first, second) = result.openings.split_at(result.openings.len() / 2);
+    assert_eq!(first, second);
+    assert_eq!(first[0][..4], evals[4095].0);
+    assert_eq!(first[0][4..], evals[8191].0);
 }

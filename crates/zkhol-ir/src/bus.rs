@@ -73,7 +73,7 @@ impl BusId {
 }
 
 /// Exact RLC denominator over F_{p^4} used identically by BOTH:
-///   1. AIR constraints in `zkhol-zk/src/air.rs`
+///   1. AIR constraints in `zkhol-ir/src/air.rs`
 ///   2. Aux trace builder in `zkhol-zk/src/logup.rs`
 ///   3. Verifier's `PublicStatement::public_logup_sum()`
 ///

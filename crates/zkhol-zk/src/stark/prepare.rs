@@ -3,7 +3,7 @@ use zkhol_store::{SpilledMatrix, SsdError, SsdStreamStore};
 
 use crate::merkle::MerkleTree;
 use rayon::prelude::*;
-use zkhol_backend::{ComputeBackend, ComputeTier};
+use zkhol_backend::ComputeBackend;
 use zkhol_field::{BabyBear as F, Digest, GENERATOR, NttPlan, poseidon2::RowHashState};
 
 pub(crate) struct Plans {
@@ -41,7 +41,15 @@ impl Plans {
     /// Compute only the Merkle root of the main LDE matrix using bounded in-memory
     /// column streaming (`RowHashState`) with zero SSD I/O and no retained coefficients
     /// or full Merkle tree.
-    pub fn commit_root_only(&self, cols: &[&[F]], max_batch_cols: usize) -> Digest {
+    pub fn commit_root_only(
+        &self,
+        cols: &[&[F]],
+        max_batch_cols: usize,
+        backend: &dyn ComputeBackend,
+    ) -> Digest {
+        if let Some(root) = backend.try_root(cols, &self.n, &self.lde, &self.powers) {
+            return root;
+        }
         let lde_n = self.lde.n;
         let batch_cols = max_batch_cols.clamp(1, 8);
         let mut hasher = RowHashState::new(lde_n, cols.len());
@@ -58,10 +66,8 @@ impl Plans {
         };
         for chunk in cols.chunks(batch_cols) {
             if chunk.len() > 1 && self.n.n >= 64 {
-                let batch: Vec<Vec<F>> = chunk
-                    .par_iter()
-                    .map(|c| transform_one(c, false))
-                    .collect();
+                let batch: Vec<Vec<F>> =
+                    chunk.par_iter().map(|c| transform_one(c, false)).collect();
                 hasher.absorb_columns(&batch);
             } else {
                 for c in chunk {
@@ -92,7 +98,7 @@ impl Plans {
         ssd: Option<&Arc<SsdStreamStore>>,
         stream_batch_cols: usize,
     ) -> Result<Commitment, SsdError> {
-        if ssd.is_none() && backend.tier() == ComputeTier::Tier0GpuCuda {
+        if backend.gpu_available(self.n.n) {
             let owned = eval_slices.iter().map(|c| c.to_vec()).collect();
             return self.prepare(owned, true, backend, ssd, stream_batch_cols);
         }
@@ -136,8 +142,8 @@ impl Plans {
                 },
             });
         }
-        if interpolate {
-            let invert = |c: &mut Vec<F>| self.n.inverse_column(c);
+        let invert = |c: &mut Vec<F>| self.n.inverse_column(c);
+        if interpolate && ssd.is_none() {
             if self.n.n >= 256 {
                 coeffs.par_iter_mut().for_each(invert)
             } else {
@@ -161,12 +167,25 @@ impl Plans {
                 }
                 col
             };
-            for chunk in coeffs.chunks(batch_cols) {
+            for chunk in coeffs.chunks_mut(batch_cols) {
+                if let Some(cols) = backend.try_extend(
+                    chunk,
+                    interpolate.then_some(&self.n),
+                    &self.lde,
+                    &self.powers,
+                ) {
+                    for col in &cols {
+                        writer.push_column(col)?;
+                    }
+                    hasher.absorb_columns(&cols);
+                    continue;
+                }
+                if interpolate {
+                    chunk.par_iter_mut().for_each(invert);
+                }
                 if chunk.len() > 1 && self.n.n >= 64 {
-                    let cols: Vec<Vec<F>> = chunk
-                        .par_iter()
-                        .map(|c| extend_col(c, false))
-                        .collect();
+                    let cols: Vec<Vec<F>> =
+                        chunk.par_iter().map(|c| extend_col(c, false)).collect();
                     for col in &cols {
                         writer.push_column(col)?;
                     }

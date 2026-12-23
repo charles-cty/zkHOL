@@ -13,7 +13,7 @@ pub const CONST_EQ_ID: u32 = 0;
 
 /// Single algebraically specified LogUp slot evaluated identically by:
 ///   1. `zkhol-zk/src/logup.rs` (when building the auxiliary trace)
-///   2. `zkhol-zk/src/air.rs` (when checking AIR constraints on coset LDE and at OOD point `z`)
+///   2. `zkhol-ir/src/air.rs` (when checking AIR constraints on coset LDE and at OOD point `z`)
 #[derive(Clone, Debug)]
 pub struct SlotEval<E = Ext4> {
     pub bus: BusId,

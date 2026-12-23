@@ -10,7 +10,7 @@ name = "zkhol"
 path = "src/main.rs"
 
 [features]
-cuda = ["zkhol-backend/cuda"]
+cuda = ["zkhol-backend/cuda", "zkhol-zk/cuda"]
 
 [dependencies]
 anyhow.workspace = true

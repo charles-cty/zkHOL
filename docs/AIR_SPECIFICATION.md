@@ -1,6 +1,6 @@
 # AIR and public boundaries — v5
 
-The scalar OOD verifier and packed prover use `AirField`. Chip-specific constraints are in `zkhol-zk/src/air.rs`, `zkhol-zk/src/air/relations.rs` and `zkhol-ir/src/semantics/{logic,vm}.rs` under `crates/`. Slot evaluation is shared with witness construction via `slot_specs.rs` and `semantics/mod.rs`.
+The scalar OOD verifier and packed prover use `AirField`. Chip-specific constraints are in `zkhol-ir/src/air.rs`, `zkhol-ir/src/air/relations.rs` and `zkhol-ir/src/semantics/{logic,vm}.rs` under `crates/`. Slot evaluation is shared with witness construction via `slot_specs.rs` and `semantics/mod.rs`.
 
 ## Contracts
 

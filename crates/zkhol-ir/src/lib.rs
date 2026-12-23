@@ -1,3 +1,4 @@
+pub mod air;
 pub mod ast_hash;
 pub mod bus;
 #[cfg(feature = "lowering")]

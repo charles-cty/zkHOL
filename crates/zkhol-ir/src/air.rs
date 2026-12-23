@@ -1,7 +1,7 @@
 mod relations;
 
 use zkhol_field::{AirField, BabyBear, Ext4};
-use zkhol_ir::{
+use crate::{
     ChipKind, EMPTY_HYPS_ID, SlotEval, TAG_ABS, TAG_BVAR, TAG_COMB, TAG_CONST, TAG_FVAR,
     TY_BOOL_ID, byte_cols, compute_cols, eq_cols, eval_chip_logup_slots_into, hash_abs_fields,
     hash_bvar_fields, hash_comb_fields, hash_const_fields, hash_fvar_fields, hash_hyp_cons_fields,
@@ -145,7 +145,7 @@ pub fn eval_chip_full_air(
 /// already been assembled into extension elements in digest/slot/phi order.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-pub(crate) fn eval_air_with_buf<E: AirField>(
+pub fn eval_air_with_buf<E: AirField>(
     chip: ChipKind,
     cur_main: &[E],
     next_main: &[E],
@@ -200,7 +200,7 @@ fn eval_chip_main_and_ast_air<E: AirField>(
     f: &mut ConstraintFolder<E>,
 ) {
     let one = E::from_u32(1);
-    zkhol_ir::semantics::constrain(chip, cur, next, f);
+    crate::semantics::constrain(chip, cur, next, f);
     match chip {
         ChipKind::TypeTable => {
             let active = cur[type_cols::ACTIVE];
@@ -590,7 +590,7 @@ fn eval_chip_main_and_ast_air<E: AirField>(
     }
 }
 
-impl<E: AirField> zkhol_ir::semantics::Check<E> for ConstraintFolder<E> {
+impl<E: AirField> crate::semantics::Check<E> for ConstraintFolder<E> {
     fn zero(&mut self, x: E) {
         self.assert_zero_everywhere(x);
     }

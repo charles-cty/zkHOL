@@ -2,7 +2,7 @@
 //! are derived here from the same case selectors that choose the recurrence.
 use super::ConstraintFolder;
 use zkhol_field::AirField;
-use zkhol_ir::{
+use crate::{
     EMPTY_HYPS_ID, TAG_ABS, TAG_BVAR, TAG_COMB, TAG_CONST, TAG_FVAR, compute_cols as c,
     hyp_cols as h, sort_cols as k, subst_cols as s,
 };

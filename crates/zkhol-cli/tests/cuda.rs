@@ -3,13 +3,20 @@
 use std::{fs, process::Command};
 
 #[test]
-#[ignore = "requires an eligible CUDA device"]
+#[ignore = "requires an active CUDA device"]
 fn proof_bytes_match_with_active_cuda() {
+    compare_proofs(512, "256");
+    compare_proofs(4096, "4096");
+}
+
+fn compare_proofs(steps: usize, segment_rows: &str) {
     let dir = tempfile::tempdir().unwrap();
     let run = |args: &[&str], cpu: bool| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_zkhol"));
         command
             .current_dir(dir.path())
+            // Serialize chip tasks so a busy stream cannot mask a missing kernel.
+            .env("RAYON_NUM_THREADS", "1")
             .args(args)
             .env_remove("ZKHOL_CPU_ONLY");
         if cpu {
@@ -24,11 +31,11 @@ fn proof_bytes_match_with_active_cuda() {
         String::from_utf8(output.stdout).unwrap()
     };
     let mut src = String::from("(refl r0 (var x num))\n");
-    for i in 1..512 {
+    for i in 1..steps {
         let prev = i - 1;
         src.push_str(&format!("(trans r{i} r{prev} r{prev})\n"));
     }
-    src.push_str("(export r511)\n");
+    src.push_str(&format!("(export r{})\n", steps - 1));
     fs::write(dir.path().join("chain.holp"), src).unwrap();
     run(
         &[
@@ -46,7 +53,7 @@ fn proof_bytes_match_with_active_cuda() {
                 "prove",
                 "chain.holp",
                 "--max-segment-rows",
-                "256",
+                segment_rows,
                 "-o",
                 name,
             ],
@@ -58,7 +65,31 @@ fn proof_bytes_match_with_active_cuda() {
         } else {
             assert!(log.contains("Tier0GpuCuda"));
             assert!(log.contains("CUDA errors: 0"));
-            assert!(log.contains("Fused commitments: ") && !log.contains("Fused commitments: 0"));
+            let mut stages = vec![
+                "Fused commitments",
+                "CUDA LogUp",
+                "AIR",
+                "Interpolation",
+                "OOD",
+                "DEEP",
+                "FRI folds",
+            ];
+            if steps >= 2048 {
+                stages.extend(["Resident folds", "Reused trace bytes"]);
+            }
+            for stage in stages {
+                let (_, count) = log.split_once(&format!("{stage}: ")).unwrap();
+                assert!(
+                    count
+                        .split_whitespace()
+                        .next()
+                        .unwrap()
+                        .parse::<u64>()
+                        .unwrap()
+                        > 0,
+                    "{stage}"
+                );
+            }
         }
         run(&["verify", name, "--statement", "expected.json"], true);
     }

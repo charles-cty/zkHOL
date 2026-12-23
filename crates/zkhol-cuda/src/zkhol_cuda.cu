@@ -1,4 +1,5 @@
 #include "zkhol_cuda.h"
+#include <algorithm>
 #include "babybear.cuh"
 #include <cuda_runtime.h>
 #include <string.h>
@@ -82,19 +83,19 @@ __device__ __forceinline__ void permute(uint32_t* st) {
     for (int r = 0; r < 8; ++r) {
         if (r == 4) {
             for (int k = 0; k < 13; ++k) {
-                st[0] = bb_sbox7(bb_add(st[0], INT_RC[k]));
+                st[0] = bb_monty_sbox7(bb_add(st[0], INT_RC[k]));
                 uint32_t sum = 0;
 #pragma unroll
                 for (int i = 0; i < 16; ++i)
                     sum = bb_add(sum, st[i]);
 #pragma unroll
                 for (int i = 0; i < 16; ++i)
-                    st[i] = bb_add(sum, bb_mul(st[i], DIAG[i]));
+                    st[i] = bb_add(sum, bb_monty_mul(st[i], DIAG[i]));
             }
         }
 #pragma unroll
         for (int i = 0; i < 16; ++i)
-            st[i] = bb_sbox7(bb_add(st[i], EXT_RC[16 * r + i]));
+            st[i] = bb_monty_sbox7(bb_add(st[i], EXT_RC[16 * r + i]));
         external_layer(st);
     }
 }
@@ -104,35 +105,31 @@ __global__ void hash_rows(uint32_t* dst, const uint32_t* src, size_t rows, size_
     if (row >= rows)
         return;
     uint32_t st[16] = {};
-    st[15] = width % BB_P;
+    st[15] = bb_to_monty(width % BB_P);
     for (size_t base = 0; base < width; base += 8) {
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             size_t c = base + i;
             if (c < width) {
-                st[i] = bb_add(st[i], src[packed ? row * width + c : c * rows + row]);
+                st[i] = bb_add(st[i], bb_to_monty(src[packed ? row * width + c : c * rows + row]));
             }
         }
         permute(st);
     }
 #pragma unroll
     for (int i = 0; i < 8; ++i)
-        dst[8 * row + i] = st[i];
+        dst[8 * row + i] = bb_monty_mul(st[i], 1);
 }
 
-__global__ void kernel_merkle_layer(uint32_t* parents, const uint32_t* children, size_t num_parents) {
-    size_t p = blockIdx.x * blockDim.x + threadIdx.x;
-    if (p >= num_parents)
-        return;
-
+__device__ __forceinline__ void compress_parent(uint32_t* parents, const uint32_t* children, size_t p) {
     const uint32_t* left = children + (p * 16);
     const uint32_t* right = left + 8;
 
     uint32_t st[16];
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        st[i] = left[i];
-        st[i + 8] = right[i];
+        st[i] = bb_to_monty(left[i]);
+        st[i + 8] = bb_to_monty(right[i]);
     }
 
     permute(st);
@@ -140,7 +137,22 @@ __global__ void kernel_merkle_layer(uint32_t* parents, const uint32_t* children,
     uint32_t* out = parents + (p * 8);
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        out[i] = bb_add(st[i], left[i]);
+        out[i] = bb_add(bb_monty_mul(st[i], 1), left[i]);
+    }
+}
+
+__global__ void kernel_merkle_layer(uint32_t* parents, const uint32_t* children, size_t num_parents) {
+    size_t p = blockIdx.x * blockDim.x + threadIdx.x;
+    if (p < num_parents)
+        compress_parent(parents, children, p);
+}
+
+// Once one block can cover a layer, barriers replace inter-kernel dependencies.
+__global__ void merkle_top(uint32_t* nodes, unsigned count) {
+    for (; count; count >>= 1) {
+        if (threadIdx.x < count)
+            compress_parent(nodes + 8 * count, nodes + 16 * count, threadIdx.x);
+        __syncthreads();
     }
 }
 
@@ -156,7 +168,7 @@ int zkhol_cuda_query_device(int device_id, ZkholCudaDeviceInfo* out_info) {
         return static_cast<int>(err);
 
     out_info->device_id = device_id;
-    strncpy(out_info->name, prop.name, sizeof(out_info->name) - 1);
+    memcpy(out_info->name, prop.name, sizeof(out_info->name) - 1);
     out_info->cc_major = prop.major;
     out_info->cc_minor = prop.minor;
     out_info->total_vram_bytes = static_cast<uint64_t>(prop.totalGlobalMem);
@@ -208,8 +220,27 @@ struct ZkholContext {
     size_t limit;
     size_t allocated;
     uint32_t* pool;
+    int sm_count;
+    // Distinct asynchronous staging areas for inverse and forward plans.
+    uint32_t early[2][255];
+
+    // A cached trace occupies the end of the pool. A job that needs
+    // any part of it invalidates the entry before it can write there.
+    uint64_t trace_id = 0, trace_reused = 0;
+    size_t trace_offset = 0, trace_words = 0;
+    uint32_t* staging = nullptr;
+    size_t staging_words = 0;
+
+    // Independent heavy rows can use smaller blocks to spread short
+    // grids across the SMs. Keep four warps per block for large grids.
+    unsigned row_threads(size_t rows) const {
+        size_t per_sm = rows / sm_count;
+        return per_sm >= 256 ? 128 : per_sm >= 128 ? 64 : 32;
+    }
 
     cudaError_t reserve(size_t words) {
+        if (words > trace_offset)
+            trace_id = 0;
         if (words > limit / sizeof(uint32_t))
             return cudaErrorMemoryAllocation;
         const size_t bytes = words * sizeof(uint32_t);
@@ -236,20 +267,34 @@ struct ZkholContext {
             return err_;                                                                                \
     } while (0)
 
-int zkhol_cuda_count(int* count) { return cudaGetDeviceCount(count); }
-const char* zkhol_cuda_error(int code) { return cudaGetErrorString(static_cast<cudaError_t>(code)); }
-size_t zkhol_cuda_allocated(const ZkholContext* ctx) { return ctx->allocated; }
+int zkhol_cuda_count(int* count) {
+    return cudaGetDeviceCount(count);
+}
+const char* zkhol_cuda_error(int code) {
+    return cudaGetErrorString(static_cast<cudaError_t>(code));
+}
+int zkhol_cuda_sm_count(const ZkholContext* ctx) {
+    return ctx->sm_count;
+}
+uint64_t zkhol_cuda_trace_reused(const ZkholContext* ctx) {
+    return ctx->trace_reused;
+}
+size_t zkhol_cuda_allocated(const ZkholContext* ctx) {
+    return ctx->allocated;
+}
 
 int zkhol_cuda_open(int device, ZkholContext** out, size_t* limit_bytes) {
     CHECK(cudaSetDevice(device));
     cudaFuncAttributes attr;
     CHECK(cudaFuncGetAttributes(&attr, hash_rows));
+    int sm_count;
+    CHECK(cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, device));
     size_t available, total;
     CHECK(cudaMemGetInfo(&available, &total));
     cudaStream_t stream;
     CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     *limit_bytes = available / 4 * 3;
-    *out = new (std::nothrow) ZkholContext{device, stream, *limit_bytes, 0, nullptr};
+    *out = new (std::nothrow) ZkholContext{device, stream, *limit_bytes, 0, nullptr, sm_count, {}};
     if (!*out) {
         cudaStreamDestroy(stream);
         return cudaErrorMemoryAllocation;
@@ -257,9 +302,20 @@ int zkhol_cuda_open(int device, ZkholContext** out, size_t* limit_bytes) {
     return cudaSuccess;
 }
 
+int zkhol_cuda_stage(ZkholContext* ctx, size_t bytes) {
+    if (ctx->staging || !bytes)
+        return cudaErrorInvalidValue;
+    CHECK(cudaSetDevice(ctx->device));
+    CHECK(cudaMallocHost(&ctx->staging, bytes));
+    ctx->staging_words = bytes / sizeof(uint32_t);
+    return cudaSuccess;
+}
+
 void zkhol_cuda_close(ZkholContext* ctx) {
     cudaSetDevice(ctx->device);
     cudaStreamDestroy(ctx->stream);
+    if (ctx->staging)
+        cudaFreeHost(ctx->staging);
     if (ctx->pool)
         cudaFree(ctx->pool);
     delete ctx;
@@ -276,7 +332,9 @@ template <class F> static int submit(ZkholContext* ctx, F enqueue) {
 }
 
 static constexpr int THREADS = 128;
-static unsigned blocks(size_t n) { return (n + THREADS - 1) / THREADS; }
+static unsigned blocks(size_t n, unsigned threads = THREADS) {
+    return (n + threads - 1) / threads;
+}
 
 __global__ void kernel_vec_sub(uint32_t* out, const uint32_t* a, const uint32_t* b, size_t n) {
     size_t i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -313,12 +371,13 @@ int zkhol_cuda_vector(ZkholContext* ctx, uint32_t* out, const uint32_t* a, const
 }
 
 __global__ void reverse_rows(uint32_t* data, size_t n, size_t stride, size_t width) {
-    size_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n * width)
         return;
-    data += (i / n) * stride;
-    i %= n;
-    size_t j = __brev(static_cast<unsigned>(i)) >> (__clz(static_cast<unsigned>(n)) + 1);
+    unsigned log_n = __ffs(static_cast<unsigned>(n)) - 1;
+    data += (i >> log_n) * stride;
+    i &= n - 1;
+    unsigned j = __brev(i) >> (32 - log_n);
     if (i < j) {
         uint32_t tmp = data[i];
         data[i] = data[j];
@@ -331,17 +390,54 @@ __global__ void scale_rows(uint32_t* data, size_t n, size_t stride, size_t width
     size_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n * width)
         return;
-    size_t j = (i / n) * stride + i % n;
-    data[j] = bb_mul(data[j], powers ? powers[i % n] : factor);
+    unsigned col = static_cast<unsigned>(i) >> (__ffs(static_cast<unsigned>(n)) - 1);
+    size_t row = i & (n - 1);
+    size_t j = col * stride + row;
+    data[j] = bb_mul(data[j], powers ? powers[row] : factor);
+}
+
+// Each block transforms 256 consecutive bit-reversed values. Stage s
+// reads the exact host plan from packed offset (1 << s) - 1.
+__global__ void ntt_early(uint32_t* data, unsigned log_n, size_t stride, const uint32_t* twiddles) {
+    __shared__ uint32_t tile[256];
+    const unsigned t = threadIdx.x;
+    const unsigned start = blockIdx.x * 256;
+    data += (start >> log_n) * stride + (start & ((1u << log_n) - 1));
+    tile[t] = data[t];
+    tile[t + 128] = data[t + 128];
+#pragma unroll
+    for (unsigned half = 1; half <= 128; half <<= 1) {
+        __syncthreads();
+        unsigned j = t & (half - 1);
+        unsigned left = 2 * t - j;
+        uint32_t u = tile[left];
+        uint32_t v = bb_monty_mul(tile[left + half], twiddles[half - 1 + j]);
+        tile[left] = bb_add(u, v);
+        tile[left + half] = bb_sub(u, v);
+    }
+    __syncthreads();
+    data[t] = tile[t];
+    data[t + 128] = tile[t + 128];
 }
 
 static cudaError_t transform(cudaStream_t stream, uint32_t* data, size_t n, size_t stride, size_t width,
-                             uint32_t* scratch, const uint32_t* const* twiddles) {
+                             uint32_t* scratch, const uint32_t* const* twiddles, uint32_t* early) {
     if (n == 1)
         return cudaSuccess;
     reverse_rows<<<blocks(n * width), THREADS, 0, stream>>>(data, n, stride, width);
     CHECK(cudaGetLastError());
-    for (size_t half = 1; half < n; half *= 2) {
+    size_t half = 1;
+    if (n >= 256) {
+        for (; half < 256; half *= 2)
+            memcpy(early + half - 1, *twiddles++, half * sizeof(uint32_t));
+        CHECK(cudaMemcpyAsync(scratch, early, 255 * sizeof(uint32_t), cudaMemcpyHostToDevice, stream));
+        unsigned log_n = 0;
+        for (size_t len = n; len > 1; len >>= 1)
+            ++log_n;
+        ntt_early<<<n * width / 256, 128, 0, stream>>>(data, log_n, stride, scratch);
+        CHECK(cudaGetLastError());
+    }
+    for (; half < n; half *= 2) {
         CHECK(cudaMemcpyAsync(scratch, *twiddles++, half * 4, cudaMemcpyHostToDevice, stream));
         kernel_ntt_stage<<<blocks(n / 2 * width), THREADS, 0, stream>>>(data, scratch, n, half, stride,
                                                                         width);
@@ -350,10 +446,65 @@ static cudaError_t transform(cudaStream_t stream, uint32_t* data, size_t n, size
     return cudaSuccess;
 }
 
-static cudaError_t download(cudaStream_t stream, uint32_t* const* out, const uint32_t* data, size_t n,
-                            const ZkholBatch& b) {
-    for (size_t j = 0; j < b.width; ++j) {
-        CHECK(cudaMemcpyAsync(out[j], data + j * b.rows, n * 4, cudaMemcpyDeviceToHost, stream));
+// Batch short columns to amortize CUDA submission and page pinning.
+// Reuse the staging allocation only after the previous transfer completes.
+// The device pitch includes any zero padding for the forward transform.
+static cudaError_t upload_columns(ZkholContext* ctx, uint32_t* data, const uint32_t* const* cols,
+                                  size_t width, size_t n, size_t stride) {
+    const size_t chunk = ctx->staging_words / n;
+    if (width < 4 || chunk < 4) {
+        for (size_t j = 0; j < width; ++j)
+            CHECK(
+                cudaMemcpyAsync(data + j * stride, cols[j], n * 4, cudaMemcpyHostToDevice, ctx->stream));
+        return cudaSuccess;
+    }
+    for (size_t start = 0; start < width; start += chunk) {
+        size_t count = std::min(chunk, width - start);
+        for (size_t j = 0; j < count; ++j)
+            memcpy(ctx->staging + j * n, cols[start + j], n * 4);
+        CHECK(cudaMemcpy2DAsync(data + start * stride, stride * 4, ctx->staging, n * 4, n * 4, count,
+                                cudaMemcpyHostToDevice, ctx->stream));
+        if (start + count < width)
+            CHECK(cudaStreamSynchronize(ctx->stream));
+    }
+    // Each job has at most one column upload. The final chunk remains
+    // untouched until a download on the same stream or the end of the job.
+    return cudaSuccess;
+}
+
+static cudaError_t download(ZkholContext* ctx, uint32_t* const* out, const uint32_t* data, size_t width,
+                            size_t n, size_t stride) {
+    const size_t chunk = ctx->staging_words / n;
+    if (width < 4 || chunk < 4) {
+        for (size_t j = 0; j < width; ++j)
+            CHECK(
+                cudaMemcpyAsync(out[j], data + j * stride, n * 4, cudaMemcpyDeviceToHost, ctx->stream));
+        return cudaSuccess;
+    }
+    for (size_t start = 0; start < width; start += chunk) {
+        size_t count = std::min(chunk, width - start);
+        CHECK(cudaMemcpy2DAsync(ctx->staging, n * 4, data + start * stride, stride * 4, n * 4, count,
+                                cudaMemcpyDeviceToHost, ctx->stream));
+        CHECK(cudaStreamSynchronize(ctx->stream));
+        for (size_t j = 0; j < count; ++j)
+            memcpy(out[start + j], ctx->staging + j * n, n * 4);
+    }
+    return cudaSuccess;
+}
+
+static cudaError_t build_tree(ZkholContext* ctx, uint32_t* nodes, size_t rows) {
+    cudaStream_t stream = ctx->stream;
+    CHECK(cudaMemsetAsync(nodes, 0, 32, stream));
+    size_t k = rows / 2;
+    for (; k > THREADS; k >>= 1) {
+        unsigned threads = ctx->row_threads(k);
+        kernel_merkle_layer<<<blocks(k, threads), threads, 0, stream>>>(nodes + 8 * k, nodes + 16 * k,
+                                                                        k);
+        CHECK(cudaGetLastError());
+    }
+    if (k) {
+        merkle_top<<<1, THREADS, 0, stream>>>(nodes, k);
+        CHECK(cudaGetLastError());
     }
     return cudaSuccess;
 }
@@ -384,50 +535,48 @@ static cudaError_t enqueue_batch(ZkholContext* ctx, cudaStream_t stream, const Z
     if (!b.packed) {
         if (b.n < rows)
             CHECK(cudaMemsetAsync(data, 0, matrix * 4, stream));
-        for (size_t j = 0; j < width; ++j) {
-            CHECK(
-                cudaMemcpyAsync(data + j * rows, b.columns[j], b.n * 4, cudaMemcpyHostToDevice, stream));
-        }
+        CHECK(upload_columns(ctx, data, b.columns, width, b.n, rows));
     } else if (!leaves) {
         CHECK(cudaMemcpyAsync(data, b.packed, matrix * 4, cudaMemcpyHostToDevice, stream));
     }
     if (b.inverse) {
-        CHECK(transform(stream, data, b.n, rows, width, scratch, b.inverse));
+        CHECK(transform(stream, data, b.n, rows, width, scratch, b.inverse, ctx->early[0]));
         scale_rows<<<blocks(b.n * width), THREADS, 0, stream>>>(data, b.n, rows, width, b.inv_n,
                                                                 nullptr);
         CHECK(cudaGetLastError());
         if (b.coefficients)
-            CHECK(download(stream, b.coefficients, data, b.n, b));
+            CHECK(download(ctx, b.coefficients, data, width, b.n, rows));
     }
     if (b.forward) {
         CHECK(cudaMemcpyAsync(scratch, b.powers, b.n * 4, cudaMemcpyHostToDevice, stream));
         scale_rows<<<blocks(b.n * width), THREADS, 0, stream>>>(data, b.n, rows, width, 0, scratch);
         CHECK(cudaGetLastError());
-        CHECK(transform(stream, data, rows, rows, width, scratch, b.forward));
+        CHECK(transform(stream, data, rows, rows, width, scratch, b.forward, ctx->early[1]));
     }
     if (b.digests) {
         uint32_t* dst = scratch + (b.tree ? 8 * rows : 0);
         if (leaves) {
             CHECK(cudaMemcpyAsync(dst, b.packed, rows * 32, cudaMemcpyHostToDevice, stream));
         } else {
-            hash_rows<<<blocks(rows), THREADS, 0, stream>>>(dst, data, rows, width, b.packed != nullptr);
+            unsigned threads = ctx->row_threads(rows);
+            hash_rows<<<blocks(rows, threads), threads, 0, stream>>>(dst, data, rows, width,
+                                                                     b.packed != nullptr);
             CHECK(cudaGetLastError());
         }
-        if (b.tree) {
-            CHECK(cudaMemsetAsync(scratch, 0, 32, stream));
-            for (size_t k = rows / 2; k; k /= 2) {
-                kernel_merkle_layer<<<blocks(k), THREADS, 0, stream>>>(scratch + 8 * k, scratch + 16 * k,
-                                                                       k);
-                CHECK(cudaGetLastError());
-            }
-        }
-        CHECK(cudaMemcpyAsync(b.digests, scratch, hashes * 4, cudaMemcpyDeviceToHost, stream));
+        if (b.tree)
+            CHECK(build_tree(ctx, scratch, rows));
+        if (b.tree == 2)
+            CHECK(cudaMemcpyAsync(b.digests, scratch + 8, 32, cudaMemcpyDeviceToHost, stream));
+        else
+            CHECK(cudaMemcpyAsync(b.digests, scratch, hashes * 4, cudaMemcpyDeviceToHost, stream));
     }
     if (b.extended)
-        CHECK(download(stream, b.extended, data, rows, b));
+        CHECK(download(ctx, b.extended, data, width, rows, rows));
     return cudaSuccess;
 }
 
 int zkhol_cuda_batch(ZkholContext* ctx, const ZkholBatch* batch) {
     return submit(ctx, [&](cudaStream_t stream) { return enqueue_batch(ctx, stream, *batch); });
 }
+
+#include "prover.cuh"

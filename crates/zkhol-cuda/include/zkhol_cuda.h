@@ -36,7 +36,11 @@ int zkhol_cuda_merkle_layer(uint32_t* d_parents, const uint32_t* d_children, siz
 typedef struct ZkholContext ZkholContext;
 int zkhol_cuda_count(int* count);
 int zkhol_cuda_open(int device, ZkholContext** out, size_t* limit_bytes);
+// Optional pinned host memory for batched column transfers.
+int zkhol_cuda_stage(ZkholContext* ctx, size_t bytes);
 void zkhol_cuda_close(ZkholContext* ctx);
+int zkhol_cuda_sm_count(const ZkholContext* ctx);
+uint64_t zkhol_cuda_trace_reused(const ZkholContext* ctx);
 size_t zkhol_cuda_allocated(const ZkholContext* ctx);
 const char* zkhol_cuda_error(int code);
 
@@ -47,7 +51,7 @@ int zkhol_cuda_vector(ZkholContext* ctx, uint32_t* out, const uint32_t* a, const
 // Column-major input with optional inverse NTT and coset extension.
 // The twiddle arrays contain log2(length) pointers, one per stage.
 // For prehashed leaves or row-major Ext4, supply packed instead of columns.
-// Output digests contain either rows leaves or a complete 2*rows tree.
+// tree selects leaves (0), the complete 2*rows tree (1), or just the root (2).
 typedef struct {
     size_t width, n, rows;
     const uint32_t* const* columns;
@@ -62,6 +66,53 @@ typedef struct {
     int tree;
 } ZkholBatch;
 int zkhol_cuda_batch(ZkholContext* ctx, const ZkholBatch* batch);
+
+// Ext4 values use four consecutive canonical BabyBear words.
+// Row batches read main followed by aux (only digest columns for LogUp).
+// With trace != NULL, write slots and phi to trace, and the total to out.
+// Otherwise write n quotient evaluations to out. Stride includes any halo.
+typedef struct {
+    size_t chip, main, aux, digests, n, stride, domain, blowup;
+    const uint32_t* const* columns;
+    const uint32_t* points;
+    uint32_t* const* trace;
+    uint32_t* out;
+    uint32_t params[5][4]; // alpha, beta, claim, zeta, lambda
+    uint32_t last;
+    uint64_t trace_id; // Nonzero only for a complete immutable trace.
+} ZkholRows;
+int zkhol_cuda_rows(ZkholContext*, const ZkholRows*);
+
+typedef struct {
+    size_t n, width, common;
+    const uint32_t* const* columns;
+    const uint32_t* points;
+    const uint32_t* weights;
+    uint32_t* out;
+    uint32_t params[4][4]; // z, gz, weighted sum at z, weighted sum at gz
+    uint64_t trace_id; // Must identify the same common columns as in ZkholRows.
+} ZkholDeep;
+int zkhol_cuda_deep(ZkholContext*, const ZkholDeep*);
+int zkhol_cuda_inverse(ZkholContext*, const uint32_t* in, uint32_t* out, size_t n);
+int zkhol_cuda_fold(ZkholContext*, const uint32_t* in, uint32_t* out, size_t n,
+                    const uint32_t* gamma, uint32_t first, uint32_t step);
+int zkhol_cuda_evaluate(ZkholContext*, const uint32_t* const* columns, size_t width,
+                        size_t n, const uint32_t* point, uint32_t* out);
+// Evaluate at one or two points in a single upload. Outputs are point-major.
+int zkhol_cuda_evaluate_many(ZkholContext*, const uint32_t* const* columns, size_t width,
+                             size_t n, const uint32_t* points, size_t count, uint32_t* out);
+int zkhol_cuda_interpolate(ZkholContext*, const uint32_t* in, size_t n,
+                           const uint32_t* const* inverse, uint32_t inv_n,
+                           const uint32_t* powers, uint32_t* const* out);
+
+// Resident FRI prefix. Serialize the entire begin/step/open sequence.
+// Reserve extra words for indices and packed openings. Each step returns
+// either the next root or m/2 Ext4 values for the CPU tail.
+int zkhol_cuda_fri_begin(ZkholContext*, size_t n, size_t extra, const uint32_t* in, uint32_t* root);
+int zkhol_cuda_fri_step(ZkholContext*, size_t n, size_t m, const uint32_t* gamma,
+                        uint32_t first, uint32_t step, uint32_t* root, uint32_t* tail);
+int zkhol_cuda_fri_open(ZkholContext*, size_t n, unsigned rounds, unsigned count,
+                        const uint32_t* indices, uint32_t* out);
 
 #ifdef __cplusplus
 }

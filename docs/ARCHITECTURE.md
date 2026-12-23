@@ -68,4 +68,4 @@ Inspired by *"Fast, Verified Computation for HOL ITPs"* (`cv_compute`), ground e
   Tier 2: SSD Streaming (Non-Compute: CRC32-verified chunked column spill & tiled streaming)
 ```
 
-The [CUDA backend](GPU.md) can combine interpolation, coset extension and commitment in one device batch. The CPU retains the complete output for openings. The runtime can retry from the original inputs if the device fails.
+The [CUDA backend](GPU.md) can combine interpolation, coset extension and commitment in one device batch. It also evaluates LogUp slots and prefix sums, the AIR quotient, quotient coefficients, out-of-domain openings, DEEP composition and FRI folds. The build generates the AIR and LogUp kernels from the shared Rust formulas in `zkhol-ir`. The host controls the transcript and checks the degree bound. The GPU can reuse the immutable extended trace between AIR and DEEP. It can keep large FRI layers and trees until the CPU samples the queries. It then returns the requested values and paths. The backend selects thread block sizes and the FRI handoff from the work size and the device SM count. Each device job can retry on the CPU from its original inputs.

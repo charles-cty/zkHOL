@@ -117,6 +117,17 @@ fn memory_report(rt: &HeterogeneousRuntime) {
             mib(stats.live_vram_bytes),
             mib(stats.max_vram_bytes)
         );
+        println!(
+            "CUDA LogUp: {} | AIR: {} | Interpolation: {} | OOD: {} | DEEP: {} | FRI folds: {} | Resident folds: {} | Reused trace bytes: {}",
+            gpu.logup,
+            gpu.air,
+            gpu.interpolations,
+            gpu.evaluations,
+            gpu.deep,
+            gpu.folds,
+            gpu.resident_folds,
+            gpu.trace_reused_bytes
+        );
     }
     println!(
         "Peak RSS: {:.2} MiB | Peak tables: {:.2} MiB | Peak planned: {:.2} MiB | SSD writes: {:.2} MiB | SSD reads: {:.2} MiB",

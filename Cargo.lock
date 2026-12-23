@@ -704,6 +704,7 @@ dependencies = [
  "serde",
  "thiserror",
  "zkhol-field",
+ "zkhol-ir",
  "zkhol-store",
 ]
 

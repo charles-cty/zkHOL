@@ -1,4 +1,4 @@
-"""Compare CPU and CUDA proving with a single CUDA-enabled zkHOL binary."""
+"""Compare CUDA proving with CPU proving or a previous CUDA build."""
 
 import argparse
 import json
@@ -19,7 +19,7 @@ def measure(binary, steps, gpu):
          "--segment-rows", str(steps)], text=True, env=env,
     )
     if gpu:
-        if ("Tier0GpuCuda" not in out or "CUDA errors: 0" not in out
+        if ("Tier0GpuCuda" not in out or not re.search(r"CUDA errors: 0\b", out)
                 or not re.search(r"Fused commitments: [1-9]", out)):
             raise RuntimeError(f"Need successful CUDA commitments. Output follows.\n{out}")
     elif "Tier1CpuSimd" not in out:
@@ -32,20 +32,23 @@ def measure(binary, steps, gpu):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", nargs="?", default="target/release/zkhol")
+    parser.add_argument("--baseline", help="Compare against this CUDA binary instead of the CPU.")
     parser.add_argument("--steps", type=int, default=4096)
     parser.add_argument("--runs", type=int, default=5)
     args = parser.parse_args()
     if args.steps < 256 or args.steps & (args.steps - 1) or args.runs < 1:
         parser.error("Use a power of two >= 256 and a positive run count.")
-    times = {"cpu": [], "cuda": []}
+    reference = "baseline" if args.baseline else "cpu"
+    times = {reference: [], "cuda": []}
     for run in range(args.runs + 1):
         for tier in (times if run % 2 else reversed(times)):
-            elapsed = measure(args.binary, args.steps, tier == "cuda")
+            binary = args.baseline if tier == "baseline" else args.binary
+            elapsed = measure(binary, args.steps, tier != "cpu")
             if run:
                 times[tier].append(elapsed)
     medians = {tier: median(values) for tier, values in times.items()}
     print(json.dumps({"steps": args.steps, "samples_ms": times, "median_ms": medians,
-                      "speedup": medians["cpu"] / medians["cuda"]}))
+                      "speedup": medians[reference] / medians["cuda"]}))
 
 
 if __name__ == "__main__":

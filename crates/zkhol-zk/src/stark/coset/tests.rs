@@ -36,6 +36,7 @@ fn all_chips_match_scalar_ood_and_deep_formulas() {
         let aux_slices: Vec<&[F]> = aux.iter().map(Vec::as_slice).collect();
         let quot_slices: Vec<&[F]> = quotient.iter().map(Vec::as_slice).collect();
         let coset = Coset {
+            lease: None,
             domain_size: n,
             chip,
             main: &main_slices,

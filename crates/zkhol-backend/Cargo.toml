@@ -6,13 +6,15 @@ license.workspace = true
 description = "3-tier heterogeneous compute backend (GPU/VRAM policy -> CPU+AVX2 SIMD -> SSD Streaming) for zkHOL"
 
 [features]
-cuda = ["dep:cc", "dep:zkhol-field"]
+cuda = ["dep:cc", "dep:zkhol-field", "dep:zkhol-ir"]
 
 [build-dependencies]
+zkhol-ir = { path = "../zkhol-ir", default-features = false, optional = true }
 cc = { version = "1", optional = true }
 zkhol-field = { workspace = true, optional = true }
 
 [dependencies]
+zkhol-ir = { path = "../zkhol-ir", default-features = false }
 rayon.workspace = true
 serde.workspace = true
 thiserror.workspace = true

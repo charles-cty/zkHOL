@@ -148,7 +148,10 @@ pub(super) fn prove(
             let p = plan(&mut plans, rt, n, cost, cfg)?;
             let pressure = rt.budget.pressure();
             let want_cache = !was_spilled
-                && matches!(pressure, MemoryPressure::Normal | MemoryPressure::LimitCache)
+                && matches!(
+                    pressure,
+                    MemoryPressure::Normal | MemoryPressure::LimitCache
+                )
                 && rt.budget.available() >= cost.main + largest + digest_bytes;
             let cols = tbl.all_col_slices().unwrap();
             let (root, cached) = if want_cache {
@@ -165,13 +168,13 @@ pub(super) fn prove(
                     Err(_) => {
                         let _permit = rt.budget.try_reserve(cost.root_only, chip.name())?;
                         let batch = stream_batch_cols(rt.budget.pressure());
-                        (p.commit_root_only(&cols, batch), None)
+                        (p.commit_root_only(&cols, batch, rt.backend.as_ref()), None)
                     }
                 }
             } else {
                 let batch = stream_batch_cols(pressure);
                 let _permit = rt.budget.try_reserve(cost.root_only, chip.name())?;
-                (p.commit_root_only(&cols, batch), None)
+                (p.commit_root_only(&cols, batch, rt.backend.as_ref()), None)
             };
             transcript.absorb_u64(seg.segment_id as u64);
             transcript.absorb_u64(*chip as u64);
@@ -184,7 +187,13 @@ pub(super) fn prove(
             }));
             // Evict optional cached commitments before spilling an active table to SSD.
             if !was_spilled && rt.budget.available() < largest + digest_bytes {
-                evict_for(&mut entries, &mut plans, rt, largest + digest_bytes, Some(n));
+                evict_for(
+                    &mut entries,
+                    &mut plans,
+                    rt,
+                    largest + digest_bytes,
+                    Some(n),
+                );
             }
             if was_spilled
                 || rt.budget.available() < largest + digest_bytes
@@ -200,7 +209,8 @@ pub(super) fn prove(
 
     if profile {
         eprintln!(
-            "CPU main commitments {:.2} ms, {} cached, {} NTT plans",
+            "{} main commitments {:.2} ms, {} cached, {} NTT plans",
+            rt.backend.name(),
             start.elapsed().as_secs_f64() * 1000.,
             entries
                 .iter()
@@ -337,7 +347,8 @@ pub(super) fn prove(
             }
             if profile {
                 eprintln!(
-                    "CPU {} rows={} cached={} mode={:?} {:.2} ms",
+                    "{} {} rows={} cached={} mode={:?} {:.2} ms",
+                    rt.backend.name(),
                     kind.name(),
                     table.num_rows(),
                     _cached_permit.is_some(),

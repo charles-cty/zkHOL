@@ -1,7 +1,8 @@
 use crate::probe::{ComputeTier, GpuEligibilityPolicy, HardwarePlan};
 use rayon::prelude::*;
 use std::sync::Arc;
-use zkhol_field::{BabyBear, Digest, Ext4, NttPlan, coset_lde_fast, poseidon2, simd};
+use zkhol_field::{BabyBear, Digest, Ext4, NttPlan, Transcript, coset_lde_fast, poseidon2, simd};
+use zkhol_ir::ChipKind;
 use zkhol_store::{MemoryBudget, SsdError, SsdStreamStore};
 
 pub struct EncodedMatrix {
@@ -9,17 +10,115 @@ pub struct EncodedMatrix {
     pub nodes: Vec<Digest>,
 }
 
+/// One packed pair of Ext4 values followed by both paths, in query-major,
+/// then round-major order. Each path starts at the leaf level.
+pub struct FriPrefix {
+    pub roots: Vec<Digest>,
+    pub openings: Vec<Digest>,
+}
+
+/// Finish the small layers on the CPU and sample indices in the original domain.
+/// This runs with the device reserved. Use the CPU backend inside the callback.
+pub type FriTail<'a> = dyn FnMut(Vec<Ext4>, BabyBear, &mut Transcript) -> Vec<usize> + 'a;
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct GpuStats {
     pub batches: u64,
     pub encodings: u64,
     pub failures: u64,
+    pub logup: u64,
+    pub air: u64,
+    pub interpolations: u64,
+    pub evaluations: u64,
+    pub deep: u64,
+    pub folds: u64,
+    pub resident_folds: u64,
+    pub trace_reused_bytes: u64,
+}
+
+/// Identifies a single immutable pair of complete LDE matrices. Holding
+/// these borrows prevents mutation or address reuse between AIR and DEEP.
+pub struct TraceLease<'a> {
+    #[cfg(feature = "cuda")]
+    id: u64,
+    columns: [&'a [Vec<BabyBear>]; 2],
+}
+
+impl<'a> TraceLease<'a> {
+    pub fn new(main: &'a [Vec<BabyBear>], aux: &'a [Vec<BabyBear>]) -> Self {
+        #[cfg(feature = "cuda")]
+        let id = {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT: AtomicU64 = AtomicU64::new(1);
+            NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |i| i.checked_add(1))
+                .expect("trace identifier exhausted")
+        };
+        Self {
+            #[cfg(feature = "cuda")]
+            id,
+            columns: [main, aux],
+        }
+    }
+
+    pub fn matches(&self, input: &[&[BabyBear]]) -> bool {
+        input.len() == self.columns[0].len() + self.columns[1].len()
+            && self
+                .columns
+                .into_iter()
+                .flatten()
+                .zip(input)
+                .all(|(expected, &actual)| std::ptr::eq(expected.as_slice(), actual))
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn key(&self, columns: &[&[BabyBear]]) -> u64 {
+        if self.matches(columns) { self.id } else { 0 }
+    }
+}
+
+/// One coset window. A tiled matrix includes the next blowup rows as a halo.
+pub struct AirBatch<'a> {
+    pub lease: Option<&'a TraceLease<'a>>,
+    pub chip: ChipKind,
+    pub main: &'a [&'a [BabyBear]],
+    pub aux: &'a [&'a [BabyBear]],
+    pub points: &'a [BabyBear],
+    pub domain_size: usize,
+    pub blowup: usize,
+    pub g_last: BabyBear,
+    pub challenges: &'a Challenges,
+}
+
+pub struct Challenges {
+    pub claimed_sum: Ext4,
+    pub zeta: Ext4,
+    pub alpha: Ext4,
+    pub beta: Ext4,
+    pub lambda: Ext4,
+}
+
+/// Columns before common occur in both DEEP numerators.
+pub struct DeepBatch<'a> {
+    pub lease: Option<&'a TraceLease<'a>>,
+    pub columns: &'a [&'a [BabyBear]],
+    pub common: usize,
+    pub points: &'a [BabyBear],
+    pub weights: &'a [Ext4],
+    pub z: Ext4,
+    pub gz: Ext4,
+    pub z_sum: Ext4,
+    pub gz_sum: Ext4,
 }
 
 /// Unified compute backend interface supporting Tier-0 (CUDA GPU) and Tier-1 (CPU + AVX2 SIMD).
 pub trait ComputeBackend: Send + Sync {
     fn tier(&self) -> ComputeTier;
     fn name(&self) -> &'static str;
+
+    /// Nonblocking hint before preparing device-specific input buffers.
+    fn gpu_available(&self, _rows: usize) -> bool {
+        false
+    }
 
     fn gpu_stats(&self) -> GpuStats {
         GpuStats::default()
@@ -34,6 +133,96 @@ pub trait ComputeBackend: Send + Sync {
         _forward: &NttPlan,
         _powers: &[BabyBear],
     ) -> Option<EncodedMatrix> {
+        None
+    }
+
+    /// Compute a commitment with only the root transferred back to the host.
+    fn try_root(
+        &self,
+        _cols: &[&[BabyBear]],
+        _inverse: &NttPlan,
+        _forward: &NttPlan,
+        _powers: &[BabyBear],
+    ) -> Option<Digest> {
+        None
+    }
+
+    /// Bounded column batch for the streaming commitment path. Follows
+    /// the same input preservation contract as try_encode.
+    fn try_extend(
+        &self,
+        _cols: &mut [Vec<BabyBear>],
+        _inverse: Option<&NttPlan>,
+        _forward: &NttPlan,
+        _powers: &[BabyBear],
+    ) -> Option<Vec<Vec<BabyBear>>> {
+        None
+    }
+
+    /// Fill slot and prefix columns after the caller has gathered the digests.
+    /// The caller discards the output if a transfer fails.
+    fn try_logup(
+        &self,
+        _chip: ChipKind,
+        _main: &[&[BabyBear]],
+        _aux: &mut [Vec<BabyBear>],
+        _alpha: Ext4,
+        _beta: Ext4,
+    ) -> Option<Ext4> {
+        None
+    }
+
+    fn try_quotient(&self, _batch: &AirBatch<'_>) -> Option<Vec<Ext4>> {
+        None
+    }
+
+    /// Interpolate all four coordinates and undo the coset shift.
+    fn try_interpolate(
+        &self,
+        _values: &[Ext4],
+        _plan: &NttPlan,
+        _powers: &[BabyBear],
+    ) -> Option<Vec<Vec<BabyBear>>> {
+        None
+    }
+
+    fn try_evaluate(&self, _cols: &[Vec<BabyBear>], _point: Ext4) -> Option<Vec<Ext4>> {
+        None
+    }
+
+    fn try_evaluate_pair(
+        &self,
+        _cols: &[Vec<BabyBear>],
+        _points: [Ext4; 2],
+    ) -> Option<(Vec<Ext4>, Vec<Ext4>)> {
+        None
+    }
+
+    fn try_deep(&self, _batch: &DeepBatch<'_>) -> Option<Vec<Ext4>> {
+        None
+    }
+
+    /// Keep large layers and their Merkle trees on device until queries are
+    /// known. A failed submission leaves the transcript unchanged.
+    fn try_fri_prefix(
+        &self,
+        _evals: &[Ext4],
+        _shift: BabyBear,
+        _transcript: &mut Transcript,
+        _queries: usize,
+        _finish: &mut FriTail<'_>,
+    ) -> Option<FriPrefix> {
+        None
+    }
+
+    /// first = 1/(2*shift), step = 1/omega.
+    fn try_fold(
+        &self,
+        _values: &[Ext4],
+        _gamma: Ext4,
+        _first: BabyBear,
+        _step: BabyBear,
+    ) -> Option<Vec<Ext4>> {
         None
     }
 
@@ -178,7 +367,7 @@ impl HeterogeneousRuntime {
             allow_gpu: cfg!(feature = "cuda") && std::env::var_os("ZKHOL_CPU_ONLY").is_none(),
             ..Default::default()
         };
-        let plan = HardwarePlan::detect(&policy);
+        let mut plan = HardwarePlan::detect(&policy);
         let requested = ram_budget_mib.unwrap_or(plan.recommended_ram_budget_mib);
         let bytes = requested.checked_mul(1 << 20).ok_or_else(|| {
             std::io::Error::new(
@@ -194,13 +383,10 @@ impl HeterogeneousRuntime {
             )
         };
         #[cfg(feature = "cuda")]
-        let (backend, budget) = crate::cuda::select(&plan, &policy, bytes).unwrap_or_else(cpu);
+        let (backend, budget) = crate::cuda::select(&mut plan, &policy, bytes).unwrap_or_else(cpu);
         #[cfg(not(feature = "cuda"))]
         let (backend, budget) = cpu();
-        let plan = HardwarePlan {
-            selected_compute_tier: backend.tier(),
-            ..plan
-        };
+        plan.selected_compute_tier = backend.tier();
         let ssd = Arc::new(SsdStreamStore::new_temp(budget.clone())?);
         Ok(Self {
             plan,
