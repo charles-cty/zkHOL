@@ -181,7 +181,6 @@ impl RelationalIrProgram {
         let mut consumers = Consumers::new();
         let hyp_op_consumers = &mut consumers.ops;
         let mut thm_consumers = vec![0u32; kernel.steps().len() + 1];
-        let mut subst_consumers: HashMap<u32, u32> = HashMap::new();
         let mut compute_consumers: HashMap<(u32, u32, u32, u32), u32> = HashMap::new();
 
         // 1a. TypeTable self-consumers (TCon args)
@@ -227,14 +226,6 @@ impl RelationalIrProgram {
         // 1d. SortClassTable consumers (type_id)
         for w in kernel.sorts.witnesses() {
             type_dig_consumers[w.type_id.raw() as usize] += 1;
-        }
-
-        // 1e. Every recursive substitution reads both typed terms and their structures.
-        for sw in kernel.terms.subst_witnesses() {
-            for id in [sw.src_term.raw(), sw.dst_term.raw()] {
-                term_dig_consumers[id as usize] += 1;
-                term_struct_consumers[id as usize] += 1;
-            }
         }
 
         // Helper to register an EqTerm consumption
@@ -339,7 +330,10 @@ impl RelationalIrProgram {
                     };
                     term_struct_consumers[redex.raw() as usize] += 1;
                     term_struct_consumers[lam.raw() as usize] += 1;
-                    *subst_consumers.entry(step.aux2).or_insert(0) += 1;
+                    let TermKey::Abs { body, .. } = *kernel.terms.get(lam) else {
+                        unreachable!()
+                    };
+                    extra.subst_reads[kernel.terms.open_root(TermId::new(step.aux2), body)] += 1;
                 }
                 RuleTag::Assume => {
                     *hyp_op_consumers
@@ -399,9 +393,7 @@ impl RelationalIrProgram {
                         ))
                         .or_insert(0) += 1;
                 }
-                RuleTag::InstType | RuleTag::Inst => {
-                    *subst_consumers.entry(step.aux1).or_insert(0) += 1;
-                }
+                RuleTag::InstType | RuleTag::Inst => {} // Counted with the hypothesis images.
                 RuleTag::DefineConst | RuleTag::DefineType => {
                     if step.rule == RuleTag::DefineType {
                         term_dig_consumers[p1.unwrap().concl.raw() as usize] += 1;
@@ -435,8 +427,7 @@ impl RelationalIrProgram {
         }
 
         // Count each distinct recursive operation's outgoing lookups exactly once.
-        let mut unique_hyp_ops = Vec::new();
-        let mut seen_hyp_ops = HashSet::new();
+        let mut unique_hyp_ops = Vec::with_capacity(kernel.hyps.ops.len());
         for op in &kernel.hyps.ops {
             let key = (
                 op.kind as u32,
@@ -445,15 +436,40 @@ impl RelationalIrProgram {
                 op.result.raw(),
                 op.var_ty.raw(),
             );
-            if seen_hyp_ops.insert(key) {
-                unique_hyp_ops.push((key, consumers.hyp_row(kernel, op)));
-            }
+            unique_hyp_ops.push((key, consumers.hyp_row(kernel, op)));
         }
         for (key, row) in &mut unique_hyp_ops {
             row[hyp_cols::OP_MULT] = BabyBear::new(consumers.ops.get(key).copied().unwrap_or(0));
         }
 
         // ---------------------------------------------------------------------
+        // Include NotFv and ABS roots. Only live providers read term
+        // digests and structures, regardless of their incoming multiplicity.
+        let witnesses = kernel.terms.subst_witnesses();
+        for (w, count) in witnesses.iter().zip(&mut extra.subst_reads) {
+            if w.kind == SubstKind::CloseFVar && w.depth == 0 {
+                let key = (
+                    w.close_ty.raw(),
+                    w.aux_param,
+                    w.src_term.raw(),
+                    w.dst_term.raw(),
+                );
+                *count += consumers.closes.remove(&key).unwrap_or(0);
+            }
+        }
+        kernel.terms.propagate_subst_reads(&mut extra.subst_reads);
+        let mut subst_rows = 0;
+        for (w, &count) in witnesses.iter().zip(&extra.subst_reads) {
+            if count == 0 {
+                continue;
+            }
+            subst_rows += 1;
+            for id in [w.src_term.raw(), w.dst_term.raw()] {
+                term_dig_consumers[id as usize] += 1;
+                term_struct_consumers[id as usize] += 1;
+            }
+        }
+
         // Pass 2: Materialize the 9 SoA tables across topological segments.
         // ---------------------------------------------------------------------
         let total_steps = kernel.steps().len();
@@ -698,44 +714,16 @@ impl RelationalIrProgram {
                 let mut subst_tbl = SoaTable::try_new(
                     format!("seg{seg_idx}_SubstTable"),
                     ChipKind::SubstTable.col_names(),
-                    kernel.terms.subst_witnesses().len(),
+                    subst_rows,
                     budget.clone(),
                 )?;
-                // Each traversal emits one contiguous postorder group. Non-root
-                // occurrences are consumed once by their immediate parent, even
-                // when the same term occurs more than once in a shared DAG.
-                for group in kernel
-                    .terms
-                    .subst_witnesses()
-                    .chunk_by(|a, b| a.subst_id == b.subst_id)
-                {
-                    let (root, children) = group.split_last().unwrap();
-                    let address = extra.addr.get(&root.subst_id).copied();
-                    for child in children {
-                        let mut row = consumers.subst_row(kernel, child, 1);
-                        if let Some(addr) = address {
-                            row[subst_cols::SUBST_ID] = BabyBear::new(addr);
-                        }
-                        subst_tbl.try_push_row(&row)?;
+                for (w, &count) in witnesses.iter().zip(&extra.subst_reads) {
+                    if count == 0 {
+                        continue;
                     }
-                    let mult = if root.kind == SubstKind::CloseFVar {
-                        let key = (
-                            root.close_ty.raw(),
-                            root.aux_param,
-                            root.src_term.raw(),
-                            root.dst_term.raw(),
-                        );
-                        consumers.closes.remove(&key).unwrap_or(0)
-                    } else {
-                        subst_consumers.get(&root.subst_id).copied().unwrap_or(0)
-                    };
-                    let mut row = consumers.subst_row(
-                        kernel,
-                        root,
-                        mult + u32::from(extra.hyp_roots.contains(&root.subst_id)),
-                    );
-                    if let Some(addr) = address {
-                        row[subst_cols::SUBST_ID] = BabyBear::new(addr);
+                    let mut row = consumers.subst_row(kernel, w, count);
+                    if matches!(w.kind, SubstKind::TermSubst | SubstKind::TypeInst) {
+                        row[subst_cols::SUBST_ID] = BabyBear::new(extra.addr[w.subst_id as usize]);
                     }
                     subst_tbl.try_push_row(&row)?;
                 }
@@ -1182,23 +1170,33 @@ impl AstDigestLookup {
 
     /// Extract the exact auxiliary AST digest vector `digs` for a single main-trace row of `chip`.
     pub fn row_digests(&self, chip: ChipKind, row: &[BabyBear]) -> Vec<Ext4> {
-        if row[0].is_zero() {
-            return vec![Ext4::ZERO; chip.num_aux_digests()];
+        let mut out = vec![Ext4::ZERO; chip.num_aux_digests()];
+        self.fill_digests(chip, |j| row[j], &mut out);
+        out
+    }
+
+    /// Read only columns used by the digest lookups. The caller reuses the
+    /// output buffer for all rows of a chip.
+    pub fn fill_digests(&self, chip: ChipKind, col: impl Fn(usize) -> BabyBear, out: &mut [Ext4]) {
+        assert_eq!(out.len(), chip.num_aux_digests());
+        if col(0).is_zero() {
+            out.fill(Ext4::ZERO);
+            return;
         }
         match chip {
             ChipKind::TypeTable => {
-                let tid = row[type_cols::TYPE_ID].as_u32();
-                let a0 = row[type_cols::ARG0].as_u32();
-                let a1 = row[type_cols::ARG1].as_u32();
-                vec![self.type_d(tid), self.type_d(a0), self.type_d(a1)]
+                let tid = col(type_cols::TYPE_ID).as_u32();
+                let a0 = col(type_cols::ARG0).as_u32();
+                let a1 = col(type_cols::ARG1).as_u32();
+                out.copy_from_slice(&[self.type_d(tid), self.type_d(a0), self.type_d(a1)])
             }
             ChipKind::TermTable => {
-                let tid = row[term_cols::TERM_ID].as_u32();
-                let ty = row[term_cols::TY_ID].as_u32();
-                let is_comb = !row[term_cols::IS_COMB].is_zero();
-                let is_abs = !row[term_cols::IS_ABS].is_zero();
-                let a0 = row[term_cols::ARG0].as_u32();
-                let a1 = row[term_cols::ARG1].as_u32();
+                let tid = col(term_cols::TERM_ID).as_u32();
+                let ty = col(term_cols::TY_ID).as_u32();
+                let is_comb = !col(term_cols::IS_COMB).is_zero();
+                let is_abs = !col(term_cols::IS_ABS).is_zero();
+                let a0 = col(term_cols::ARG0).as_u32();
+                let a1 = col(term_cols::ARG1).as_u32();
                 let d0 = if is_comb {
                     self.term_d(a0)
                 } else if is_abs {
@@ -1211,41 +1209,41 @@ impl AstDigestLookup {
                 } else {
                     Ext4::ZERO
                 };
-                vec![self.term_d(tid), self.type_d(ty), d0, d1]
+                out.copy_from_slice(&[self.term_d(tid), self.type_d(ty), d0, d1])
             }
-            ChipKind::EqTable => Vec::new(),
+            ChipKind::EqTable => (),
             ChipKind::HypSetTable => {
                 let is_node =
-                    !row[hyp_cols::IS_EMPTY].is_zero() || !row[hyp_cols::IS_CONS].is_zero();
+                    !col(hyp_cols::IS_EMPTY).is_zero() || !col(hyp_cols::IS_CONS).is_zero();
                 if !is_node {
-                    vec![Ext4::ZERO; 3]
+                    out.fill(Ext4::ZERO)
                 } else {
-                    let sid = row[hyp_cols::SET_ID].as_u32();
-                    let head = row[hyp_cols::HEAD_TERM].as_u32();
-                    let tail = row[hyp_cols::TAIL_SET].as_u32();
-                    vec![self.hyp_d(sid), self.term_d(head), self.hyp_d(tail)]
+                    let sid = col(hyp_cols::SET_ID).as_u32();
+                    let head = col(hyp_cols::HEAD_TERM).as_u32();
+                    let tail = col(hyp_cols::TAIL_SET).as_u32();
+                    out.copy_from_slice(&[self.hyp_d(sid), self.term_d(head), self.hyp_d(tail)])
                 }
             }
             ChipKind::SortClassTable => {
-                let ty = row[sort_cols::TYPE_ID].as_u32();
-                vec![self.type_d(ty)]
+                let ty = col(sort_cols::TYPE_ID).as_u32();
+                out.copy_from_slice(&[self.type_d(ty)])
             }
             ChipKind::SubstTable => {
-                let src = row[subst_cols::SRC_TERM].as_u32();
-                let dst = row[subst_cols::DST_TERM].as_u32();
-                vec![self.term_d(src), self.term_d(dst)]
+                let src = col(subst_cols::SRC_TERM).as_u32();
+                let dst = col(subst_cols::DST_TERM).as_u32();
+                out.copy_from_slice(&[self.term_d(src), self.term_d(dst)])
             }
             ChipKind::ProofRuleTable => {
-                let hid = row[proof_cols::HYPS_ID].as_u32();
-                let cid = row[proof_cols::CONCL_ID].as_u32();
-                let premise = if row[proof_cols::R_DEF_TYPE] == BabyBear::ONE {
-                    self.term_d(row[proof_cols::PREM1_C].as_u32())
+                let hid = col(proof_cols::HYPS_ID).as_u32();
+                let cid = col(proof_cols::CONCL_ID).as_u32();
+                let premise = if col(proof_cols::R_DEF_TYPE) == BabyBear::ONE {
+                    self.term_d(col(proof_cols::PREM1_C).as_u32())
                 } else {
                     Ext4::ZERO
                 };
-                vec![self.hyp_d(hid), self.term_d(cid), premise]
+                out.copy_from_slice(&[self.hyp_d(hid), self.term_d(cid), premise])
             }
-            _ => Vec::new(),
+            _ => (),
         }
     }
 }

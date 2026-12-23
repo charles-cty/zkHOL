@@ -465,7 +465,7 @@ fn parse_term(kernel: &mut HolKernel, expr: &SExpr) -> Result<TermId, HolError> 
             let vty = parse_type(kernel, &list[2])?;
             let body = parse_term(kernel, &list[3])?;
             let vid = kernel.terms.intern_var_name(vname);
-            Ok(kernel.terms.mk_abs_var(vid, vty, body, &mut kernel.types))
+            Ok(kernel.terms.parse_abs(vid, vty, body, &mut kernel.types))
         }
         other => Err(HolError::ParseError(format!("unknown term form '{other}'"))),
     }

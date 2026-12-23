@@ -230,7 +230,7 @@ impl HolKernel {
             });
         }
         // A successful NotFv step is witnessed by closing the head to itself.
-        for head in self.hyps.to_vec(h) {
+        for head in self.hyps.iter(h) {
             let closed = self.terms.close_fvar(head, var_name_id, var_ty);
             debug_assert_eq!(closed, head);
         }
@@ -265,12 +265,7 @@ impl HolKernel {
             _ => return Err(HolError::NotABetaRedex),
         };
         let reduced = self.terms.open_bvar(body, arg);
-        let subst_id = self
-            .terms
-            .subst_witnesses()
-            .last()
-            .map(|w| w.subst_id)
-            .unwrap_or(0);
+        let subst_id = arg.raw();
         let concl = self
             .terms
             .mk_eq(redex, reduced, &mut self.types, &self.sorts)?;
@@ -370,24 +365,19 @@ impl HolKernel {
             let s = self.get_thm(thm);
             (s.hyps, s.concl)
         };
-        let h_terms = self.hyps.to_vec(h);
-        let mut new_h_terms = Vec::with_capacity(h_terms.len());
-        for ht in h_terms {
-            let nt = self
-                .terms
-                .inst_type(ht, subst, &mut self.types, &mut self.sorts)?;
-            new_h_terms.push(nt);
-        }
-        let new_h = self.hyps.image(&new_h_terms);
-        let new_c = self
-            .terms
-            .inst_type(c, subst, &mut self.types, &mut self.sorts)?;
         let subst_id = self
             .terms
-            .subst_witnesses()
-            .last()
-            .map(|w| w.subst_id)
-            .unwrap_or(0);
+            .type_map(subst, &mut self.types, &mut self.sorts)?;
+        let mut terms = self.hyps.to_vec(h);
+        for t in &mut terms {
+            *t = self
+                .terms
+                .inst_type_rec(*t, subst, &mut self.types, subst_id);
+        }
+        let new_h = self.hyps.image(&terms);
+        let new_c = self
+            .terms
+            .inst_type_rec(c, subst, &mut self.types, subst_id);
         let sort_w_id = self.sorts.witnesses().last().map(|w| w.id).unwrap_or(0);
         Ok(self.push_step(
             RuleTag::InstType,
@@ -420,19 +410,13 @@ impl HolKernel {
             let s = self.get_thm(thm);
             (s.hyps, s.concl)
         };
-        let h_terms = self.hyps.to_vec(h);
-        let new_h_terms: Vec<TermId> = h_terms
-            .into_iter()
-            .map(|ht| self.terms.subst_term(ht, subst))
-            .collect::<Vec<_>>();
-        let new_h = self.hyps.image(&new_h_terms);
-        let new_c = self.terms.subst_term(c, subst);
-        let subst_id = self
-            .terms
-            .subst_witnesses()
-            .last()
-            .map(|w| w.subst_id)
-            .unwrap_or(0);
+        let subst_id = self.terms.term_map(subst);
+        let mut terms = self.hyps.to_vec(h);
+        for t in &mut terms {
+            *t = self.terms.subst_term_rec(*t, subst, subst_id);
+        }
+        let new_h = self.hyps.image(&terms);
+        let new_c = self.terms.subst_term_rec(c, subst, subst_id);
         Ok(self.push_step(
             RuleTag::Inst,
             new_h,

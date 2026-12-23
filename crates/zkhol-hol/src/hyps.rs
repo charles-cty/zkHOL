@@ -1,5 +1,6 @@
 use crate::terms::{TermDag, TermId};
 use crate::types::TypeId;
+use hashbrown::HashMap;
 use serde::{Deserialize, Serialize};
 use zkhol_store::{HashConsDag, NodeId};
 
@@ -37,6 +38,7 @@ pub struct HypSetDag {
     pub dag: HashConsDag<HypSetKey>,
     pub empty: HypSetId,
     pub ops: Vec<HypOpWitness>,
+    results: HashMap<(HypOpKind, HypSetId, u32, TypeId), HypSetId>,
 }
 
 impl Default for HypSetDag {
@@ -53,15 +55,35 @@ impl HypSetDag {
             dag,
             empty,
             ops: Vec::new(),
+            results: HashMap::new(),
         }
     }
 
+    fn record(&mut self, op: HypOpWitness) {
+        let key = (op.kind, op.lhs, op.rhs, op.var_ty);
+        if self.results.insert(key, op.result).is_none() {
+            self.ops.push(op);
+        }
+    }
+
+    pub fn union_result(&self, a: HypSetId, b: HypSetId) -> Option<HypSetId> {
+        self.results
+            .get(&(HypOpKind::Union, a, b.raw(), TypeId::NULL))
+            .copied()
+    }
+
     pub fn singleton(&mut self, term: TermId) -> HypSetId {
+        if let Some(&result) =
+            self.results
+                .get(&(HypOpKind::Singleton, self.empty, term.raw(), TypeId::NULL))
+        {
+            return result;
+        }
         let res = self.dag.intern(HypSetKey::Cons {
             head: term,
             tail: self.empty,
         });
-        self.ops.push(HypOpWitness {
+        self.record(HypOpWitness {
             kind: HypOpKind::Singleton,
             lhs: self.empty,
             rhs: term.raw(),
@@ -91,13 +113,18 @@ impl HypSetDag {
         acc
     }
 
-    pub fn to_vec(&self, mut set: HypSetId) -> Vec<TermId> {
-        let mut out = Vec::new();
-        while let HypSetKey::Cons { head, tail } = *self.dag.get(set) {
-            out.push(head);
-            set = tail;
-        }
-        out
+    pub fn to_vec(&self, set: HypSetId) -> Vec<TermId> {
+        self.iter(set).collect()
+    }
+
+    pub fn iter(&self, mut set: HypSetId) -> impl Iterator<Item = TermId> + '_ {
+        std::iter::from_fn(move || match *self.dag.get(set) {
+            HypSetKey::Empty => None,
+            HypSetKey::Cons { head, tail } => {
+                set = tail;
+                Some(head)
+            }
+        })
     }
 
     pub fn union(&mut self, a: HypSetId, b: HypSetId) -> HypSetId {
@@ -105,6 +132,9 @@ impl HypSetDag {
     }
 
     fn union_rec(&mut self, a: HypSetId, b: HypSetId) -> HypSetId {
+        if let Some(result) = self.union_result(a, b) {
+            return result;
+        }
         let res = if a == self.empty {
             b
         } else if b == self.empty || a == b {
@@ -129,7 +159,7 @@ impl HypSetDag {
                 self.dag.intern(HypSetKey::Cons { head: hb, tail: t })
             }
         };
-        self.ops.push(HypOpWitness {
+        self.record(HypOpWitness {
             kind: HypOpKind::Union,
             lhs: a,
             rhs: b.raw(),
@@ -144,6 +174,12 @@ impl HypSetDag {
     }
 
     fn remove_rec(&mut self, set: HypSetId, target: TermId) -> HypSetId {
+        if let Some(&result) =
+            self.results
+                .get(&(HypOpKind::Remove, set, target.raw(), TypeId::NULL))
+        {
+            return result;
+        }
         let res = match *self.dag.get(set) {
             HypSetKey::Empty => self.empty,
             HypSetKey::Cons { head, tail } => {
@@ -161,7 +197,7 @@ impl HypSetDag {
                 }
             }
         };
-        self.ops.push(HypOpWitness {
+        self.record(HypOpWitness {
             kind: HypOpKind::Remove,
             lhs: set,
             rhs: target.raw(),
@@ -191,7 +227,7 @@ impl HypSetDag {
         }
         chain.push(self.empty);
         for s in chain.into_iter().rev() {
-            self.ops.push(HypOpWitness {
+            self.record(HypOpWitness {
                 kind: HypOpKind::NotFv,
                 lhs: s,
                 rhs: var_name_id,

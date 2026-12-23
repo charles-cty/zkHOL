@@ -116,6 +116,8 @@ struct Replay {
     // A defines both equations. D refers to the saved second equation.
     typedefs: Vec<ThmId>,
     last: Option<ThmId>,
+    term_map: HashMap<(u32, TypeId), TermId>,
+    type_map: HashMap<(u32, crate::SortId), TypeId>,
 }
 
 fn variable(k: &HolKernel, term: TermId) -> Result<(u32, TypeId), HolError> {
@@ -193,8 +195,7 @@ impl Replay {
                         .mk_comb(args.get(tm)?, args.get(tm)?, &k.types, &k.sorts)?,
                     _ => {
                         let (name, domain) = variable(k, args.get(tm)?)?;
-                        k.terms
-                            .mk_abs_var(name, domain, args.get(tm)?, &mut k.types)
+                        k.terms.parse_abs(name, domain, args.get(tm)?, &mut k.types)
                     }
                 };
                 if k.terms.type_of(term) != output {
@@ -216,23 +217,35 @@ impl Replay {
             }
             "S" => {
                 let parent = args.get(th)?;
-                let mut map = HashMap::new();
+                let map = &mut self.term_map;
+                // Avoid scanning an exceptionally large allocation on every later rule.
+                if map.capacity() > 256 {
+                    *map = HashMap::new();
+                } else {
+                    map.clear();
+                }
                 while !args.0.is_empty() {
                     let key = variable(k, args.get(tm)?)?;
                     map.entry(key).or_insert(args.get(tm)?);
                 }
-                k.rule_inst(&map, parent)?
+                k.rule_inst(map, parent)?
             }
             "T" => {
                 let parent = args.get(th)?;
-                let mut map = HashMap::new();
+                let map = &mut self.type_map;
+                // Avoid scanning an exceptionally large allocation on every later rule.
+                if map.capacity() > 256 {
+                    *map = HashMap::new();
+                } else {
+                    map.clear();
+                }
                 while !args.0.is_empty() {
                     let TypeKey::TVar { name_id, sort_id } = *k.types.get(args.get(ty)?) else {
                         return Err(error("expected a type variable"));
                     };
                     map.entry((name_id, sort_id)).or_insert(args.get(ty)?);
                 }
-                k.rule_inst_type(&map, parent)?
+                k.rule_inst_type(map, parent)?
             }
             "C" => {
                 let (lhs, body) = k
@@ -288,7 +301,7 @@ impl Replay {
                     concl = args.get(tm)?;
                 }
                 hyps.sort_unstable();
-                if concl != step.concl || hyps.as_slice() != k.hyps.to_vec(step.hyps) {
+                if concl != step.concl || hyps.iter().copied().ne(k.hyps.iter(step.hyps)) {
                     return Err(error(format!(
                         "source judgement mismatch for theorem {}",
                         th.len()
@@ -321,20 +334,27 @@ pub fn import_holtrace(
     tools.verify(src)?;
     let verified = std::time::Instant::now();
     let pruned;
+    let mut pruned_at = verified;
     let src = if requested.is_empty() {
         src
     } else {
         // Reject duplicate names even if pruning would discard one of them.
         Names::read(src, requested)?;
         pruned = tools.prune(src, requested)?;
+        pruned_at = std::time::Instant::now();
         tools.verify(&pruned)?;
         &pruned
     };
     let selected_at = std::time::Instant::now();
     let names = Names::read(src, requested)?;
 
+    let indexed = std::time::Instant::now();
     let mut replay = Replay::default();
+    let mut counts = [0usize; 128];
     for (i, line) in src.split_terminator('\n').enumerate().skip(1) {
+        if profile {
+            counts[line.as_bytes()[0] as usize] += 1;
+        }
         replay
             .line(k, line, i, &names)
             .map_err(|e| error(format!("HOLTrace line {}: {e}", i + 1)))?;
@@ -363,10 +383,19 @@ pub fn import_holtrace(
     }
     if profile {
         eprintln!(
-            "[HOLTrace] Verify {:.2} ms | Select and recheck {:.2} ms | Replay {:.2} ms",
+            "[rules] INST={} INST_TYPE={} ABS={} BETA={}",
+            counts[b'S' as usize],
+            counts[b'T' as usize],
+            counts[b'F' as usize],
+            counts[b'B' as usize]
+        );
+        eprintln!(
+            "[HOLTrace] Verify {:.2} ms | Select {:.2} ms | Recheck {:.2} ms | Name index {:.2} ms | Parse and replay {:.2} ms",
             (verified - start).as_secs_f64() * 1000.0,
-            (selected_at - verified).as_secs_f64() * 1000.0,
-            selected_at.elapsed().as_secs_f64() * 1000.0,
+            (pruned_at - verified).as_secs_f64() * 1000.0,
+            (selected_at - pruned_at).as_secs_f64() * 1000.0,
+            (indexed - selected_at).as_secs_f64() * 1000.0,
+            indexed.elapsed().as_secs_f64() * 1000.0,
         );
     }
     Ok(ScriptResult {

@@ -3,6 +3,7 @@ use crate::sorts::{SortAlgebra, SortId};
 use crate::types::{TypeDag, TypeId};
 use hashbrown::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use zkhol_field::{BabyBear, poseidon2_hash};
 use zkhol_store::{HashConsDag, NodeId};
 
@@ -73,7 +74,7 @@ impl TermKey {
 #[derive(Clone, Debug)]
 pub struct TermMeta {
     /// Sorted list of free variables `(name_id, ty)`.
-    pub free_vars: Vec<(u32, TypeId)>,
+    pub free_vars: Arc<[(u32, TypeId)]>,
     /// Field-native Poseidon2 digest of `free_vars` (first lane used as compact fingerprint in AIR).
     pub fv_fingerprint: BabyBear,
 }
@@ -114,7 +115,18 @@ pub struct SubstWitness {
 pub struct InstMap {
     pub id: u32,
     pub kind: SubstKind,
-    pub entries: Vec<(NodeId, NodeId)>,
+    pub entries: Arc<[(NodeId, NodeId)]>,
+}
+
+type MapKey = (SubstKind, Arc<[(NodeId, NodeId)]>);
+
+/// Each variant fixes all parameters of one pure operation. The map ID
+/// includes the kind and the complete ordered list of typed bindings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Operation {
+    Close(u32, TypeId),
+    Open(TermId),
+    Map(u32),
 }
 
 /// Hash-consed locally-nameless Term DAG.
@@ -126,7 +138,10 @@ pub struct TermDag {
     var_names: Vec<String>,
     var_by_name: HashMap<String, u32>,
     subst_witnesses: Vec<SubstWitness>,
-    next_subst_id: u32,
+    parsed_bodies: HashMap<(TermId, u32), TermId>,
+    subst_index: HashMap<(Operation, TermId, u32), u32>,
+    map_ids: HashMap<MapKey, u32>,
+    type_images: HashMap<(u32, TypeId), TypeId>,
     inst_maps: Vec<InstMap>,
 }
 
@@ -139,7 +154,10 @@ impl TermDag {
             var_names: Vec::new(),
             var_by_name: HashMap::new(),
             subst_witnesses: Vec::new(),
-            next_subst_id: 1,
+            parsed_bodies: HashMap::new(),
+            subst_index: HashMap::new(),
+            map_ids: HashMap::new(),
+            type_images: HashMap::new(),
             inst_maps: Vec::new(),
         };
 
@@ -247,7 +265,7 @@ impl TermDag {
     }
 
     fn compute_meta(&self, key: &TermKey) -> TermMeta {
-        let mut fvs: Vec<(u32, TypeId)> = match *key {
+        let fvs: Vec<(u32, TypeId)> = match *key {
             TermKey::BVar { .. } | TermKey::Const { .. } => Vec::new(),
             TermKey::FVar { name_id, ty } => vec![(name_id, ty)],
             TermKey::Comb { func, arg, .. } => {
@@ -284,7 +302,6 @@ impl TermDag {
             }
             TermKey::Abs { body, .. } => return self.dag.get_meta(body).clone(),
         };
-        fvs.shrink_to_fit();
         let fv_fingerprint = if fvs.is_empty() {
             BabyBear::ZERO
         } else {
@@ -296,7 +313,7 @@ impl TermDag {
             poseidon2_hash(&elems)[0]
         };
         TermMeta {
-            free_vars: fvs,
+            free_vars: fvs.into(),
             fv_fingerprint,
         }
     }
@@ -450,8 +467,22 @@ impl TermDag {
     /// Close free variable `(name_id, var_ty)` into `BVar(0)` (shifting nested indices),
     /// recording every structural induction step for `SubstTable`.
     pub fn close_fvar(&mut self, term: TermId, name_id: u32, var_ty: TypeId) -> TermId {
-        let subst_id = self.alloc_subst_id();
-        self.close_fvar_rec(term, name_id, var_ty, 0, subst_id)
+        self.close_fvar_rec(term, name_id, var_ty, 0, true)
+    }
+
+    /// Source syntax constructs a lambda without making an ABS inference.
+    #[cfg(feature = "frontend")]
+    pub(crate) fn parse_abs(
+        &mut self,
+        name: u32,
+        ty: TypeId,
+        body: TermId,
+        types: &mut TypeDag,
+    ) -> TermId {
+        // This scratch index belongs to just one typed binder.
+        self.parsed_bodies.clear();
+        let body = self.close_fvar_rec(body, name, ty, 0, false);
+        self.mk_abs_raw(ty, body, types)
     }
 
     fn close_fvar_rec(
@@ -460,15 +491,27 @@ impl TermDag {
         name_id: u32,
         var_ty: TypeId,
         depth: u32,
-        subst_id: u32,
+        record: bool,
     ) -> TermId {
+        if !record {
+            if !self.has_free_var(term, name_id, var_ty) {
+                return term;
+            }
+            if let Some(&dst) = self.parsed_bodies.get(&(term, depth)) {
+                return dst;
+            }
+        }
+        let key = (Operation::Close(name_id, var_ty), term, depth);
+        if let Some(&idx) = self.subst_index.get(&key) {
+            return self.subst_witnesses[idx as usize].dst_term;
+        }
         let res = match *self.dag.get(term) {
             TermKey::FVar { name_id: n, ty: t } if n == name_id && t == var_ty => {
                 self.mk_bvar(depth, var_ty)
             }
             TermKey::Comb { func, arg, ty } => {
-                let nf = self.close_fvar_rec(func, name_id, var_ty, depth, subst_id);
-                let na = self.close_fvar_rec(arg, name_id, var_ty, depth, subst_id);
+                let nf = self.close_fvar_rec(func, name_id, var_ty, depth, record);
+                let na = self.close_fvar_rec(arg, name_id, var_ty, depth, record);
                 if nf == func && na == arg {
                     term
                 } else {
@@ -484,7 +527,7 @@ impl TermDag {
                 body,
                 ty,
             } => {
-                let nb = self.close_fvar_rec(body, name_id, var_ty, depth + 1, subst_id);
+                let nb = self.close_fvar_rec(body, name_id, var_ty, depth + 1, record);
                 if nb == body {
                     term
                 } else {
@@ -497,32 +540,36 @@ impl TermDag {
             }
             _ => term,
         };
-        self.subst_witnesses.push(SubstWitness {
-            subst_id,
-            kind: SubstKind::CloseFVar,
-            src_term: term,
-            dst_term: res,
-            aux_param: name_id,
-            close_ty: var_ty,
-            depth,
-        });
+        if record {
+            self.record(
+                key,
+                SubstWitness {
+                    subst_id: var_ty.raw(),
+                    kind: SubstKind::CloseFVar,
+                    src_term: term,
+                    dst_term: res,
+                    aux_param: name_id,
+                    close_ty: var_ty,
+                    depth,
+                },
+            );
+        } else {
+            self.parsed_bodies.insert((term, depth), res);
+        }
         res
     }
 
     /// Open `BVar(0)` in `body` with locally-closed term `replacement` (used by `BETA`),
     /// recording every structural induction step for `SubstTable`.
     pub fn open_bvar(&mut self, body: TermId, replacement: TermId) -> TermId {
-        let subst_id = self.alloc_subst_id();
-        self.open_bvar_rec(body, replacement, 0, subst_id)
+        self.open_bvar_rec(body, replacement, 0)
     }
 
-    fn open_bvar_rec(
-        &mut self,
-        term: TermId,
-        replacement: TermId,
-        depth: u32,
-        subst_id: u32,
-    ) -> TermId {
+    fn open_bvar_rec(&mut self, term: TermId, replacement: TermId, depth: u32) -> TermId {
+        let key = (Operation::Open(replacement), term, depth);
+        if let Some(&idx) = self.subst_index.get(&key) {
+            return self.subst_witnesses[idx as usize].dst_term;
+        }
         let res = match *self.dag.get(term) {
             TermKey::BVar { index, ty } => {
                 if index == depth {
@@ -535,8 +582,8 @@ impl TermDag {
             }
             TermKey::FVar { .. } | TermKey::Const { .. } => term,
             TermKey::Comb { func, arg, ty } => {
-                let nf = self.open_bvar_rec(func, replacement, depth, subst_id);
-                let na = self.open_bvar_rec(arg, replacement, depth, subst_id);
+                let nf = self.open_bvar_rec(func, replacement, depth);
+                let na = self.open_bvar_rec(arg, replacement, depth);
                 if nf == func && na == arg {
                     term
                 } else {
@@ -552,7 +599,7 @@ impl TermDag {
                 body,
                 ty,
             } => {
-                let nb = self.open_bvar_rec(body, replacement, depth + 1, subst_id);
+                let nb = self.open_bvar_rec(body, replacement, depth + 1);
                 if nb == body {
                     term
                 } else {
@@ -564,22 +611,29 @@ impl TermDag {
                 }
             }
         };
-        self.subst_witnesses.push(SubstWitness {
-            subst_id,
-            kind: SubstKind::OpenBVar,
-            src_term: term,
-            dst_term: res,
-            aux_param: replacement.raw(),
-            close_ty: TypeId::NULL,
-            depth,
-        });
+        self.record(
+            key,
+            SubstWitness {
+                subst_id: replacement.raw(),
+                kind: SubstKind::OpenBVar,
+                src_term: term,
+                dst_term: res,
+                aux_param: replacement.raw(),
+                close_ty: TypeId::NULL,
+                depth,
+            },
+        );
         res
     }
 
     /// Simultaneous capture-avoiding substitution of free variables `{(name_id, ty) -> term}`.
     /// Records every structural induction step for `SubstTable`.
     pub fn subst_term(&mut self, term: TermId, subst: &HashMap<(u32, TypeId), TermId>) -> TermId {
-        let subst_id = self.alloc_subst_id();
+        let id = self.term_map(subst);
+        self.subst_term_rec(term, subst, id)
+    }
+
+    pub(crate) fn term_map(&mut self, subst: &HashMap<(u32, TypeId), TermId>) -> u32 {
         let mut entries: Vec<_> = subst
             .iter()
             .map(|(&(name, ty), &dst)| ((name, ty), dst))
@@ -590,20 +644,19 @@ impl TermDag {
             .map(|((name, ty), dst)| (self.mk_fvar_id(name, ty), dst))
             .collect();
         map.sort_unstable();
-        self.inst_maps.push(InstMap {
-            id: subst_id,
-            kind: SubstKind::TermSubst,
-            entries: map,
-        });
-        self.subst_term_rec(term, subst, subst_id)
+        self.intern_map(SubstKind::TermSubst, map)
     }
 
-    fn subst_term_rec(
+    pub(crate) fn subst_term_rec(
         &mut self,
         term: TermId,
         subst: &HashMap<(u32, TypeId), TermId>,
         subst_id: u32,
     ) -> TermId {
+        let key = (Operation::Map(subst_id), term, 0);
+        if let Some(&idx) = self.subst_index.get(&key) {
+            return self.subst_witnesses[idx as usize].dst_term;
+        }
         let res = match *self.dag.get(term) {
             TermKey::FVar { name_id, ty } => {
                 if let Some(&rep) = subst.get(&(name_id, ty)) {
@@ -643,15 +696,18 @@ impl TermDag {
                 }
             }
         };
-        self.subst_witnesses.push(SubstWitness {
-            subst_id,
-            kind: SubstKind::TermSubst,
-            close_ty: TypeId::NULL,
-            src_term: term,
-            dst_term: res,
-            aux_param: subst.len() as u32,
-            depth: 0,
-        });
+        self.record(
+            key,
+            SubstWitness {
+                subst_id,
+                kind: SubstKind::TermSubst,
+                close_ty: TypeId::NULL,
+                src_term: term,
+                dst_term: res,
+                aux_param: subst.len() as u32,
+                depth: 0,
+            },
+        );
         res
     }
 
@@ -664,6 +720,16 @@ impl TermDag {
         types: &mut TypeDag,
         sorts: &mut SortAlgebra,
     ) -> Result<TermId, HolError> {
+        let id = self.type_map(subst, types, sorts)?;
+        Ok(self.inst_type_rec(term, subst, types, id))
+    }
+
+    pub(crate) fn type_map(
+        &mut self,
+        subst: &HashMap<(u32, SortId), TypeId>,
+        types: &mut TypeDag,
+        sorts: &mut SortAlgebra,
+    ) -> Result<u32, HolError> {
         let mut entries: Vec<_> = subst
             .iter()
             .map(|(&(name, sort), &dst)| ((name, sort), dst))
@@ -672,44 +738,55 @@ impl TermDag {
         for &((_, req_sort), target_ty) in &entries {
             types.check_sort(target_ty, req_sort, sorts)?;
         }
-        let subst_id = self.alloc_subst_id();
         let mut map: Vec<_> = entries
             .into_iter()
             .map(|((name, sort), dst)| (types.mk_tvar_id(name, sort), dst))
             .collect();
         map.sort_unstable();
-        self.inst_maps.push(InstMap {
-            id: subst_id,
-            kind: SubstKind::TypeInst,
-            entries: map,
-        });
-        Ok(self.inst_type_rec(term, subst, types, subst_id))
+        Ok(self.intern_map(SubstKind::TypeInst, map))
     }
 
-    fn inst_type_rec(
+    fn type_image(
+        &mut self,
+        types: &mut TypeDag,
+        subst: &HashMap<(u32, SortId), TypeId>,
+        id: u32,
+        ty: TypeId,
+    ) -> TypeId {
+        *self
+            .type_images
+            .entry((id, ty))
+            .or_insert_with(|| types.inst_type_unchecked(ty, subst))
+    }
+
+    pub(crate) fn inst_type_rec(
         &mut self,
         term: TermId,
         subst: &HashMap<(u32, SortId), TypeId>,
         types: &mut TypeDag,
         subst_id: u32,
     ) -> TermId {
+        let key = (Operation::Map(subst_id), term, 0);
+        if let Some(&idx) = self.subst_index.get(&key) {
+            return self.subst_witnesses[idx as usize].dst_term;
+        }
         let res = match *self.dag.get(term) {
             TermKey::BVar { index, ty } => {
-                let nty = types.inst_type_unchecked(ty, subst);
+                let nty = self.type_image(types, subst, subst_id, ty);
                 self.mk_bvar(index, nty)
             }
             TermKey::FVar { name_id, ty } => {
-                let nty = types.inst_type_unchecked(ty, subst);
+                let nty = self.type_image(types, subst, subst_id, ty);
                 self.mk_fvar_id(name_id, nty)
             }
             TermKey::Const { const_id, ty } => {
-                let nty = types.inst_type_unchecked(ty, subst);
+                let nty = self.type_image(types, subst, subst_id, ty);
                 self.mk_const(const_id, nty)
             }
             TermKey::Comb { func, arg, ty } => {
                 let nf = self.inst_type_rec(func, subst, types, subst_id);
                 let na = self.inst_type_rec(arg, subst, types, subst_id);
-                let nty = types.inst_type_unchecked(ty, subst);
+                let nty = self.type_image(types, subst, subst_id, ty);
                 self.intern(TermKey::Comb {
                     func: nf,
                     arg: na,
@@ -721,9 +798,9 @@ impl TermDag {
                 body,
                 ty,
             } => {
-                let nbt = types.inst_type_unchecked(binder_ty, subst);
+                let nbt = self.type_image(types, subst, subst_id, binder_ty);
                 let nb = self.inst_type_rec(body, subst, types, subst_id);
-                let nty = types.inst_type_unchecked(ty, subst);
+                let nty = self.type_image(types, subst, subst_id, ty);
                 self.intern(TermKey::Abs {
                     binder_ty: nbt,
                     body: nb,
@@ -731,15 +808,18 @@ impl TermDag {
                 })
             }
         };
-        self.subst_witnesses.push(SubstWitness {
-            subst_id,
-            kind: SubstKind::TypeInst,
-            close_ty: TypeId::NULL,
-            src_term: term,
-            dst_term: res,
-            aux_param: subst.len() as u32,
-            depth: 0,
-        });
+        self.record(
+            key,
+            SubstWitness {
+                subst_id,
+                kind: SubstKind::TypeInst,
+                close_ty: TypeId::NULL,
+                src_term: term,
+                dst_term: res,
+                aux_param: subst.len() as u32,
+                depth: 0,
+            },
+        );
         res
     }
 
@@ -791,10 +871,63 @@ impl TermDag {
         &self.subst_witnesses
     }
 
-    fn alloc_subst_id(&mut self) -> u32 {
-        let id = self.next_subst_id;
-        self.next_subst_id += 1;
-        id
+    fn intern_map(&mut self, kind: SubstKind, entries: Vec<(NodeId, NodeId)>) -> u32 {
+        let entries: Arc<[_]> = entries.into();
+        *self
+            .map_ids
+            .entry((kind, entries.clone()))
+            .or_insert_with(|| {
+                let id =
+                    u32::try_from(self.inst_maps.len() + 1).expect("too many substitution maps");
+                self.inst_maps.push(InstMap { id, kind, entries });
+                id
+            })
+    }
+
+    fn record(&mut self, key: (Operation, TermId, u32), w: SubstWitness) {
+        let index =
+            u32::try_from(self.subst_witnesses.len()).expect("too many substitution witnesses");
+        self.subst_index.insert(key, index);
+        self.subst_witnesses.push(w);
+    }
+
+    pub fn inst_root(&self, map: u32, src: TermId) -> usize {
+        self.subst_index[&(Operation::Map(map), src, 0)] as usize
+    }
+
+    pub fn open_root(&self, replacement: TermId, body: TermId) -> usize {
+        self.subst_index[&(Operation::Open(replacement), body, 0)] as usize
+    }
+
+    /// Nodes are in postorder. Count each edge from a live row once, even
+    /// when many lookups consume that row. Ignore unused subgraphs.
+    pub fn propagate_subst_reads(&self, reads: &mut [u32]) {
+        assert_eq!(reads.len(), self.subst_witnesses.len());
+        for (i, w) in self.subst_witnesses.iter().enumerate().rev() {
+            if reads[i] == 0 {
+                continue;
+            }
+            let op = match w.kind {
+                SubstKind::CloseFVar => Operation::Close(w.aux_param, w.close_ty),
+                SubstKind::OpenBVar => Operation::Open(TermId::new(w.aux_param)),
+                _ => Operation::Map(w.subst_id),
+            };
+            let mut child = |src, depth| {
+                let j = self.subst_index[&(op, src, depth)] as usize;
+                debug_assert!(j < i);
+                reads[j] += 1;
+            };
+            match *self.get(w.src_term) {
+                TermKey::Comb { func, arg, .. } => {
+                    child(func, w.depth);
+                    child(arg, w.depth);
+                }
+                TermKey::Abs { body, .. } => {
+                    child(body, w.depth + u32::from(!matches!(op, Operation::Map(_))))
+                }
+                _ => {}
+            }
+        }
     }
 
     pub fn format_term(&self, term: TermId, types: &TypeDag, sorts: &SortAlgebra) -> String {
@@ -824,5 +957,48 @@ impl TermDag {
                 self.format_term(body, types, sorts)
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod substitution_tests {
+    use super::*;
+    use crate::HolKernel;
+
+    #[test]
+    fn shared_nodes_keep_their_binder_depth_and_type() {
+        let mut k = HolKernel::new();
+        let ty = k.types.ty_bool;
+        let name = k.terms.intern_var_name("x");
+        let x = k.terms.mk_fvar_id(name, ty);
+        let lam = k.terms.mk_abs_raw(ty, x, &mut k.types);
+        let root = k.terms.mk_comb(lam, x, &k.types, &k.sorts).unwrap();
+        let closed = k.terms.close_fvar(root, name, ty);
+        let count = k.terms.subst_witnesses().len();
+        assert_eq!(k.terms.close_fvar(root, name, ty), closed);
+        assert_eq!(k.terms.subst_witnesses().len(), count);
+        assert_eq!(k.terms.close_fvar(root, name, k.types.ty_num), root);
+        let TermKey::Comb { func, arg, .. } = *k.terms.get(closed) else {
+            panic!()
+        };
+        let TermKey::Abs { body, .. } = *k.terms.get(func) else {
+            panic!()
+        };
+        assert_eq!(arg, k.terms.mk_bvar(0, ty));
+        assert_eq!(body, k.terms.mk_bvar(1, ty));
+        assert_eq!(k.terms.open_bvar(closed, x), root);
+    }
+
+    #[test]
+    fn repeated_subexpressions_grow_by_distinct_nodes() {
+        let mut k = HolKernel::new();
+        let ty = k.types.ty_bool;
+        let name = k.terms.intern_var_name("p");
+        let mut term = k.terms.mk_fvar_id(name, ty);
+        for _ in 0..24 {
+            term = k.terms.mk_eq(term, term, &mut k.types, &k.sorts).unwrap();
+        }
+        k.terms.close_fvar(term, name, ty);
+        assert_eq!(k.terms.subst_witnesses().len(), 2 + 24 * 2);
     }
 }

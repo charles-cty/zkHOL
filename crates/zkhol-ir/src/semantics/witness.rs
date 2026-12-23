@@ -9,8 +9,8 @@ use zkhol_store::{MemoryBudget, NodeId as Id, SoaTable};
 
 pub(crate) struct Lowering {
     pub tables: Vec<(K, SoaTable)>,
-    pub addr: HashMap<u32, u32>,
-    pub hyp_roots: HashSet<u32>,
+    pub addr: Vec<u32>,
+    pub subst_reads: Vec<u32>,
     rules: Vec<super::spine::Rule>,
     checks: HashMap<(Id, Id), u32>,
     seen: HashSet<(u32, u32, Id, Id)>,
@@ -42,9 +42,9 @@ impl Lowering {
         let mut this = Self {
             rules: public.rules(),
             tables,
-            addr: HashMap::new(),
+            addr: vec![0; k.terms.inst_maps().len() + 1],
             checks,
-            hyp_roots: HashSet::new(),
+            subst_reads: vec![0; k.terms.subst_witnesses().len()],
             seen: HashSet::new(),
         };
         for r in public.facts(&statement.theory).unwrap_or_default() {
@@ -55,109 +55,84 @@ impl Lowering {
                 this.push(K::Execution, &r)?;
             }
         }
-        let mut maps = HashMap::new();
         for map in k.terms.inst_maps() {
             let (sid, kind, entries) = (&map.id, &map.kind, &map.entries);
-            let key = (*kind, entries);
-            let addr = if let Some(&a) = maps.get(&key) {
-                a
-            } else {
-                let a = this.table(K::Binding).num_rows() as u32 + 1;
-                maps.insert(key, a);
-                for pos in 0..=entries.len() {
-                    let mut r = [F::ZERO; m::WIDTH];
-                    r[0] = F::ONE;
-                    r[m::ADDR] = F::new(a + pos as u32);
-                    r[m::KIND] = F::new(*kind as u32);
-                    r[m::LEFT] = F::from(entries.len() - pos);
-                    r[m::START] = F::from(pos == 0);
-                    if let Some(&(src, dst)) = entries.get(pos) {
-                        if let Some(&(next, _)) = entries.get(pos + 1) {
-                            let gap = next.raw() - src.raw() - 1;
-                            r[m::HAS_NEXT] = F::ONE;
-                            r[m::D0..=m::D3]
-                                .copy_from_slice(&gap.to_le_bytes().map(|x| F::new(x as u32)));
-                        }
-                        r[m::KEY] = F::new(src.raw());
-                        r[m::VALUE] = F::new(dst.raw());
-                        if *kind == S::TermSubst {
-                            r[m::TERM] = F::ONE;
-                            r[m::TY] = F::new(k.terms.type_of(src).raw());
-                            r[m::DST_FV] =
-                                F::from(matches!(k.terms.get(dst), TermKey::FVar { .. }));
-                        } else if let TypeKey::TVar { name_id, sort_id } = *k.types.get(src) {
-                            r[m::TYPE] = F::ONE;
-                            r[m::TY] = F::new(sort_id.raw());
-                            (r[m::LO], r[m::HI]) = symbol_fingerprint(k.types.tvar_name(name_id));
-                            r[m::WID] = F::new(this.checks[&(dst, sort_id)]);
-                        }
-                    } else {
-                        r[m::END] = F::ONE;
+            let a = this.table(K::Binding).num_rows() as u32 + 1;
+            for pos in 0..=entries.len() {
+                let mut r = [F::ZERO; m::WIDTH];
+                r[0] = F::ONE;
+                r[m::ADDR] = F::new(a + pos as u32);
+                r[m::KIND] = F::new(*kind as u32);
+                r[m::LEFT] = F::from(entries.len() - pos);
+                r[m::START] = F::from(pos == 0);
+                if let Some(&(src, dst)) = entries.get(pos) {
+                    if let Some(&(next, _)) = entries.get(pos + 1) {
+                        let gap = next.raw() - src.raw() - 1;
+                        r[m::HAS_NEXT] = F::ONE;
+                        r[m::D0..=m::D3]
+                            .copy_from_slice(&gap.to_le_bytes().map(|x| F::new(x as u32)));
                     }
-                    this.push(K::Binding, &r)?;
+                    r[m::KEY] = F::new(src.raw());
+                    r[m::VALUE] = F::new(dst.raw());
+                    if *kind == S::TermSubst {
+                        r[m::TERM] = F::ONE;
+                        r[m::TY] = F::new(k.terms.type_of(src).raw());
+                        r[m::DST_FV] = F::from(matches!(k.terms.get(dst), TermKey::FVar { .. }));
+                    } else if let TypeKey::TVar { name_id, sort_id } = *k.types.get(src) {
+                        r[m::TYPE] = F::ONE;
+                        r[m::TY] = F::new(sort_id.raw());
+                        (r[m::LO], r[m::HI]) = symbol_fingerprint(k.types.tvar_name(name_id));
+                        r[m::WID] = F::new(this.checks[&(dst, sort_id)]);
+                    }
+                } else {
+                    r[m::END] = F::ONE;
                 }
-                a
-            };
-            this.addr.insert(*sid, addr);
+                this.push(K::Binding, &r)?;
+            }
+            this.addr[*sid as usize] = a;
         }
-        let mut roots = HashMap::with_capacity(k.terms.inst_maps().len());
-        for group in k
-            .terms
-            .subst_witnesses()
-            .chunk_by(|a, b| a.subst_id == b.subst_id)
-        {
-            let root = group.last().unwrap();
-            let Some(&addr) = this.addr.get(&root.subst_id) else {
+        for w in k.terms.subst_witnesses() {
+            if !matches!(w.kind, S::TermSubst | S::TypeInst) {
                 continue;
-            };
-            roots.insert(root.subst_id, root);
-            for w in group {
-                if w.kind == S::TypeInst {
-                    this.type_image(
-                        k,
-                        addr,
-                        w.aux_param,
-                        k.terms.type_of(w.src_term),
-                        k.terms.type_of(w.dst_term),
-                    )?;
-                    if let (TermKey::Abs { binder_ty: x, .. }, TermKey::Abs { binder_ty: y, .. }) =
-                        (k.terms.get(w.src_term), k.terms.get(w.dst_term))
-                    {
-                        this.type_image(k, addr, w.aux_param, *x, *y)?;
-                    }
-                } else if matches!(k.terms.get(w.src_term), TermKey::FVar { .. }) {
-                    this.resolve(addr, 3, w.src_term, w.dst_term)?;
+            }
+            let addr = this.addr[w.subst_id as usize];
+            if w.kind == S::TypeInst {
+                this.type_image(
+                    k,
+                    addr,
+                    w.aux_param,
+                    k.terms.type_of(w.src_term),
+                    k.terms.type_of(w.dst_term),
+                )?;
+                if let (TermKey::Abs { binder_ty: x, .. }, TermKey::Abs { binder_ty: y, .. }) =
+                    (k.terms.get(w.src_term), k.terms.get(w.dst_term))
+                {
+                    this.type_image(k, addr, w.aux_param, *x, *y)?;
                 }
+            } else if matches!(k.terms.get(w.src_term), TermKey::FVar { .. }) {
+                this.resolve(addr, 3, w.src_term, w.dst_term)?;
             }
         }
-        drop(maps);
-        // Index each distinct union once. An image can have many hypotheses.
-        let unions = std::cell::LazyCell::new(|| {
-            let mut unions = HashMap::new();
-            for op in &k.hyps.ops {
-                if op.kind == zkhol_hol::HypOpKind::Union {
-                    unions.entry((op.lhs, op.rhs)).or_insert(op.result);
-                }
-            }
-            unions
-        });
-        // Kernel traversals are postorder: one per premise hypothesis,
-        // immediately followed by the conclusion, all using the same map.
+        // A hypothesis and the conclusion can share the same substitution
+        // node. Look up each root by the exact map and source term.
+        let mut chain = Vec::new();
         for step in k
             .steps()
             .iter()
             .filter(|st| matches!(st.rule, RuleTag::Inst | RuleTag::InstType))
         {
-            let root = roots[&step.aux1];
-            let mut src = k.get_thm(step.prem1).hyps;
-            let mut chain = vec![];
+            let premise = k.get_thm(step.prem1);
+            let index = k.terms.inst_root(step.aux1, premise.concl);
+            this.subst_reads[index] += 1;
+            let root = &k.terms.subst_witnesses()[index];
+            let mut src = premise.hyps;
             while let HypSetKey::Cons { head, tail } = *k.hyps.dag.get(src) {
                 chain.push((src, head, tail));
                 src = tail;
             }
             let mut row = [F::ZERO; i::WIDTH];
             row[0] = F::ONE;
-            row[i::ADDR] = F::new(this.addr[&step.aux1]);
+            row[i::ADDR] = F::new(this.addr[step.aux1 as usize]);
             row[i::KIND] = F::new(root.kind as u32);
             row[i::LEFT] = F::new(root.aux_param);
             row[i::EMPTY] = F::ONE;
@@ -166,10 +141,10 @@ impl Lowering {
             this.push(K::HypImage, &row)?;
             row[i::EMPTY] = F::ZERO;
             let mut acc = k.hyps.empty;
-            for (j, (set, head, tail)) in chain.into_iter().rev().enumerate() {
-                let sid = step.aux1 - j as u32 - 1;
-                this.hyp_roots.insert(sid);
-                let dst = roots[&sid].dst_term;
+            for (set, head, tail) in chain.drain(..).rev() {
+                let index = k.terms.inst_root(step.aux1, head);
+                this.subst_reads[index] += 1;
+                let dst = k.terms.subst_witnesses()[index].dst_term;
                 let single = k
                     .hyps
                     .dag
@@ -179,7 +154,7 @@ impl Lowering {
                     })
                     .unwrap();
                 row[i::SUB] = F::new(acc.raw());
-                acc = unions[&(single, acc.raw())];
+                acc = k.hyps.union_result(single, acc).expect("witnessed union");
                 row[i::SRC] = F::new(set.raw());
                 row[i::DST] = F::new(acc.raw());
                 row[i::SINGLE] = F::new(single.raw());
@@ -193,7 +168,7 @@ impl Lowering {
     }
     // The first binding row stores the full length of the shared map.
     pub fn binding(&self, id: u32) -> (F, F) {
-        let address = self.addr[&id];
+        let address = self.addr[id as usize];
         let table = &self.tables[K::Binding as usize - K::Rom as usize].1;
         let lengths = table.col_slice(m::LEFT).unwrap();
         (F::new(address), lengths[address as usize - 1])

@@ -152,3 +152,58 @@ fn nested_calls_require_matching_return_ids() {
         .call_id += 1;
     assert!(!lower(trace).verify_bus_conservation());
 }
+
+#[test]
+fn shared_substitutions_charge_edges_once_and_all_root_reads() {
+    let mut k = HolKernel::new();
+    let result = execute_holp_script(
+        &mut k,
+        r#"
+        (assume a (var p bool))
+        (inst b ((p bool (var q bool))) a)
+        (inst c ((p bool (var q bool))) a)
+        (inst other ((p bool (var r bool))) a)
+        (refl d (var p bool))
+        (inst e ((p bool (var q bool))) d)
+        (inst f ((p bool (var q bool))) d)
+        (export b)
+        (export c)
+        (export other)
+        (export e)
+        (export f)
+    "#,
+    )
+    .unwrap();
+    assert_eq!(k.terms.inst_maps().len(), 2);
+    let p = k.steps()[0].concl;
+    let q = k.steps()[1].concl;
+    let runtime = HeterogeneousRuntime::cpu_with_budget(64 << 20).unwrap();
+    let mut ir = RelationalIrProgram::lower(
+        &k,
+        &[],
+        &result.exported_theorems,
+        2,
+        runtime.budget.clone(),
+    );
+    assert!(ir.verify_bus_conservation());
+    let table = &mut ir.segments[0]
+        .tables
+        .iter_mut()
+        .find(|(c, _)| *c == ChipKind::SubstTable)
+        .unwrap()
+        .1;
+    let matches: Vec<_> = (0..table.num_rows())
+        .filter(|&i| {
+            let row = table.get_row(i);
+            row[subst_cols::SRC_TERM].as_u32() == p.raw()
+                && row[subst_cols::DST_TERM].as_u32() == q.raw()
+        })
+        .collect();
+    assert_eq!(matches.len(), 1);
+    // Two conclusion reads, two hypothesis reads and two edges in p = p.
+    let mult = &mut table.col_slice_mut(subst_cols::BUS_MULT).unwrap()[matches[0]];
+    assert_eq!(mult.as_u32(), 6);
+    *mult -= BabyBear::ONE;
+    assert!(!ir.verify_bus_conservation());
+    assert!(prove_zkhol_program(&mut ir, FriConfig::default(), &runtime).is_err());
+}
