@@ -180,28 +180,25 @@ fn budget_failure_preserves_an_existing_output() {
 fn hol_light_policy_checks_axiom_statements_and_names() {
     let dir = tempdir().unwrap();
     let d = dir.path();
-    let trace = include_str!("../../../examples/hol_light_axioms.trace");
+    let trace = include_str!("../../../examples/hol_light_axioms.50");
     for (source, allowed) in [
         (trace.to_owned(), true),
-        (trace.replace("AXIOM ETA_AX", "AXIOM OTHER"), false),
-        (
-            "b = TYAPP bool\nt = CONST T b\np = AXIOM ETA_AX t\nEXPORT p".into(),
-            false,
-        ),
+        (trace.replace("/!ETA_AX", "/!OTHER"), false),
+        ("HOLTrace 1\nb0bool\nd!p\nX!\nt!\n/!ETA_AX\n".into(), false),
     ] {
-        fs::write(d.join("input.trace"), source).unwrap();
+        fs::write(d.join("input.50"), source).unwrap();
         run(
             d,
             &[
                 "prove",
-                "input.trace",
+                "input.50",
                 "--statement-only",
                 "-o",
                 "statement.json",
             ],
             true,
         );
-        run(d, &["prove", "input.trace", "-o", "proof.zkhol"], true);
+        run(d, &["prove", "input.50", "-o", "proof.zkhol"], true);
         let verified = run(
             d,
             &["verify", "proof.zkhol", "--statement", "statement.json"],
@@ -259,4 +256,41 @@ fn empty_axiom_list_is_explicit() {
     for output in [proof, verified] {
         assert!(String::from_utf8_lossy(&output.stdout).contains("Axioms (0)"));
     }
+}
+
+#[test]
+fn holtrace_is_checked_by_default_for_statements_and_proofs() {
+    let dir = tempdir().unwrap();
+    let d = dir.path();
+    let src = include_str!("../../../examples/hol_light_abs_simp.50");
+    fs::write(d.join("input"), src).unwrap();
+    let args = ["prove", "input", "--theorem", "TRUTH"];
+    for extra in [&["--statement-only"][..], &[]] {
+        let out = run(d, &[&args[..], extra].concat(), true);
+        assert!(String::from_utf8_lossy(&out.stdout).contains("holtrace-verify (C)"));
+    }
+    run(
+        d,
+        &[
+            "verify",
+            "proof.zkhol",
+            "--statement",
+            "statement.json",
+            "--deny-axioms",
+        ],
+        true,
+    );
+    let proof = fs::read(d.join("proof.zkhol")).unwrap();
+    fs::write(d.join("input"), format!("{src}t0\n")).unwrap();
+    run(d, &args, false);
+    assert_eq!(fs::read(d.join("proof.zkhol")).unwrap(), proof);
+
+    fs::write(d.join("bad.50"), "(refl t (var x bool)) (export t)").unwrap();
+    run(d, &["prove", "bad.50", "--statement-only"], false);
+    run(d, &["prove", "bad.50", "--format", "holtrace"], false);
+    run(
+        d,
+        &["prove", "bad.50", "--format", "holp", "--theorem", "t"],
+        false,
+    );
 }

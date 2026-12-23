@@ -471,5 +471,5 @@ fn parse_term(kernel: &mut HolKernel, expr: &SExpr) -> Result<TermId, HolError> 
     }
 }
 
-mod trace;
-pub use trace::import_holtrace;
+mod holtrace;
+pub use holtrace::import_holtrace;

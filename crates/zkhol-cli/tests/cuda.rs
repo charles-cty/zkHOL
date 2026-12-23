@@ -5,11 +5,27 @@ use std::{fs, process::Command};
 #[test]
 #[ignore = "requires an active CUDA device"]
 fn proof_bytes_match_with_active_cuda() {
-    compare_proofs(512, "256");
-    compare_proofs(4096, "4096");
+    compare_proofs("chain.holp", &chain(512), "256", false);
+    compare_proofs("chain.holp", &chain(4096), "4096", true);
+    compare_proofs(
+        "abs_simp.50",
+        include_str!("../../../examples/hol_light_abs_simp.50"),
+        "256",
+        false,
+    );
 }
 
-fn compare_proofs(steps: usize, segment_rows: &str) {
+fn chain(steps: usize) -> String {
+    let mut src = String::from("(refl r0 (var x num))\n");
+    for i in 1..steps {
+        let prev = i - 1;
+        src.push_str(&format!("(trans r{i} r{prev} r{prev})\n"));
+    }
+    src.push_str(&format!("(export r{})\n", steps - 1));
+    src
+}
+
+fn compare_proofs(input: &str, src: &str, segment_rows: &str, resident: bool) {
     let dir = tempfile::tempdir().unwrap();
     let run = |args: &[&str], cpu: bool| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_zkhol"));
@@ -30,28 +46,16 @@ fn compare_proofs(steps: usize, segment_rows: &str) {
         );
         String::from_utf8(output.stdout).unwrap()
     };
-    let mut src = String::from("(refl r0 (var x num))\n");
-    for i in 1..steps {
-        let prev = i - 1;
-        src.push_str(&format!("(trans r{i} r{prev} r{prev})\n"));
-    }
-    src.push_str(&format!("(export r{})\n", steps - 1));
-    fs::write(dir.path().join("chain.holp"), src).unwrap();
+    fs::write(dir.path().join(input), src).unwrap();
     run(
-        &[
-            "prove",
-            "chain.holp",
-            "--statement-only",
-            "-o",
-            "expected.json",
-        ],
+        &["prove", input, "--statement-only", "-o", "expected.json"],
         true,
     );
     for (name, cpu) in [("cpu.zkhol", true), ("gpu.zkhol", false)] {
         let log = run(
             &[
                 "prove",
-                "chain.holp",
+                input,
                 "--max-segment-rows",
                 segment_rows,
                 "-o",
@@ -60,6 +64,9 @@ fn compare_proofs(steps: usize, segment_rows: &str) {
             cpu,
         );
         println!("{log}");
+        if input.ends_with(".50") {
+            assert!(log.contains("holtrace-verify (C)"));
+        }
         if cpu {
             assert!(log.contains("Tier1CpuSimd"));
         } else {
@@ -74,7 +81,7 @@ fn compare_proofs(steps: usize, segment_rows: &str) {
                 "DEEP",
                 "FRI folds",
             ];
-            if steps >= 2048 {
+            if resident {
                 stages.extend(["Resident folds", "Reused trace bytes"]);
             }
             for stage in stages {

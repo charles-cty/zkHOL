@@ -51,24 +51,6 @@ fn both_typedef_equations_share_one_definition() {
     assert!(expected.axioms_used.is_empty());
     assert_eq!(k.overloading.type_defs().len(), 1);
 
-    let mut trace = HolKernel::new();
-    let trace_res = import_holtrace(
-        &mut trace,
-        "
-        n = TYAPP num
-        zero = CONST 0 n
-        nonempty = REFL zero
-        abs_rep = TYPEDEF rep_abs zero_set abs_zero rep_zero nonempty
-        EXPORT abs_rep
-        EXPORT rep_abs
-    ",
-    )
-    .unwrap();
-    assert_eq!(
-        expected,
-        PublicStatement::from_kernel(&trace, &[], &trace_res.exported_theorems)
-    );
-
     let mut bad = expected.clone();
     bad.theory.definitions[1].equation = bad.theory.definitions[0].equation.clone();
     assert!(!bad.validate());
@@ -141,4 +123,24 @@ fn public_equations_must_be_closed_and_well_typed() {
     let mut bad = stmt;
     bad.theory.constants[0].name = "different".into();
     assert!(!bad.validate());
+}
+
+#[test]
+fn holtrace_type_equations_and_aliases_bind_to_the_proof() {
+    let mut k = HolKernel::new();
+    let src = concat!(
+        include_str!("../../../examples/hol_light_typedef.50"),
+        "/@alias\n"
+    );
+    let res = import_holtrace(&mut k, src, &[]).unwrap();
+    let expected = PublicStatement::from_kernel(&k, &[], &res.exported_theorems);
+    assert!(expected.validate());
+    assert_eq!(expected.exported_theorems.len(), 3);
+    assert_eq!(expected.theory.definitions.len(), 2);
+    assert!(expected.axioms_used.is_empty());
+    let rt = HeterogeneousRuntime::cpu_with_budget(64 << 20).unwrap();
+    let mut ir = RelationalIrProgram::lower(&k, &[], &res.exported_theorems, 1, rt.budget.clone());
+    assert!(ir.verify_bus_conservation());
+    let proof = prove_zkhol_program(&mut ir, FriConfig::default(), &rt).unwrap();
+    verify_zkhol_proof_against(&proof, &expected).unwrap();
 }

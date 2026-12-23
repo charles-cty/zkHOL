@@ -752,9 +752,11 @@ name = "zkhol-hol"
 version = "0.1.0"
 dependencies = [
  "ahash",
+ "cc",
  "hashbrown",
  "serde",
  "smallvec",
+ "tempfile",
  "thiserror",
  "zkhol-field",
  "zkhol-store",

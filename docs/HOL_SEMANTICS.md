@@ -25,7 +25,7 @@ A judgement is `Γ ⊢ p` where `p` and each member of Γ have type bool. Bound 
 
 A type definition introduces a fresh type and two distinct fresh constants. The premise must prove `⊢ P w` with no hypotheses. The predicate must be closed. Its type variables determine the parameters of the new type.
 
-Use `(typedef abs_rep rep_abs type abs rep nonempty)` in a HOL+ script or `abs_rep = TYPEDEF rep_abs type abs rep nonempty` in a trace. Omit `rep_abs` to generate only the first theorem. See [the example](../examples/typedef.holp).
+Use `(typedef abs_rep rep_abs type abs rep nonempty)` in a [HOL+ script](../examples/typedef.holp). Omit `rep_abs` to generate only the first theorem. In [HOLTrace 1](../examples/hol_light_typedef.50), `A` defines the type and yields the first equation. `D` selects the second equation by type definition ID.
 
 When both theorems are requested, two consecutive proof steps use the same type and nonempty judgement. Replay registers the type once and checks the second equation against the predicate and both functions from the first step.
 

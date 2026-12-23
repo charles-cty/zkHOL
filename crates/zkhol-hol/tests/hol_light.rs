@@ -1,116 +1,110 @@
 #![cfg(feature = "frontend")]
-use zkhol_hol::{HolKernel, TypeKey, import_holtrace};
+use zkhol_hol::{HolKernel, RuleTag, TypeKey, import_holtrace};
+
+const LIB: &str = include_str!("../../../examples/hol_light_abs_simp.50");
+const TYPEDEF: &str = include_str!("../../../examples/hol_light_typedef.50");
 
 #[test]
-fn light_starts_with_equality_bool_and_fun() {
-    for input in [
-        "t = TYAPP num",
-        "t = TYAPP list b",
-        "c = CONST T b",
-        "c = CONST @ b",
-    ] {
-        let src = format!("PROFILE HOL_LIGHT\nb = TYAPP bool\n{input}");
-        assert!(import_holtrace(&mut HolKernel::new(), &src).is_err());
-    }
+fn hol_light_library_exercises_all_ten_rules() {
     let mut k = HolKernel::new();
-    let src = "PROFILE HOL_LIGHT
-        b = TYAPP bool
-        NEW_TYPE ind 0
-        i = TYAPP ind
-        NEW_CONSTANT zero i
-        z = CONST zero i
-        p = REFL z
-        a = NEW_BASIC_TYPE_DEFINITION r num mk_num dest_num p
-        n = TYAPP num
-        list_abs = TYPEDEF list_rep list mk_list dest_list p
-        t = EQ z z
-        d = NEW_BASIC_DEFINITION T b t
-        tt = CONST T b
-        eq = EQ tt t
-        CHECK d eq
-        EXPORT d T_DEF";
-    let res = import_holtrace(&mut k, src).unwrap();
-    assert_eq!(res.exported_theorems[0].0, "T_DEF");
-    assert_eq!(k.terms.declarations().last().unwrap().name, "hol_light.T");
-    for name in ["ind", "num", "list"] {
-        assert_ne!(
-            k.types.lookup_tcon(name).unwrap(),
-            k.types.lookup_tcon(&format!("hol_light.{name}")).unwrap()
-        );
-    }
+    let res = import_holtrace(&mut k, LIB, &[]).unwrap();
+    assert_eq!(res.exported_theorems.len(), 4);
+    assert_eq!(k.format_thm(res.named_theorems["TRUTH"]), "|- hol_light.T");
     assert!(k.axioms_used().is_empty());
+    for rule in [
+        RuleTag::Refl,
+        RuleTag::Trans,
+        RuleTag::MkComb,
+        RuleTag::Abs,
+        RuleTag::Beta,
+        RuleTag::Assume,
+        RuleTag::EqMp,
+        RuleTag::DeductAntisym,
+        RuleTag::Inst,
+        RuleTag::InstType,
+    ] {
+        assert!(k.steps().iter().any(|s| s.rule == rule), "{rule:?}");
+    }
 }
 
 #[test]
-fn simultaneous_substitution_checks_the_source_judgement() {
-    let src = "PROFILE HOL_LIGHT
-        a = TYVAR A
-        b = TYAPP bool
-        x = VAR x%23%20%25 a
-        y = VAR y a
-        eq = EQ x y
-        p = ASSUME eq
-        q = INST p x y y x
-        s = INST_TYPE q a b
-        u = VAR x%23%20%25 b
-        v = VAR y b
-        flipped = EQ v u
-        CHECK s flipped flipped
-        EXPORT s swapped";
+fn selection_prunes_unrelated_proofs_and_keeps_definition_dependencies() {
     let mut k = HolKernel::new();
-    let res = import_holtrace(&mut k, src).unwrap();
-    let step = k.get_thm(res.exported_theorems[0].1);
-    let (_, x) = k.terms.dest_eq(step.concl).unwrap();
-    assert_eq!(x, k.terms.mk_fvar("x# %", k.types.ty_bool));
-    for wrong in [
-        "CHECK s flipped",
-        "CHECK s eq flipped",
-        "CHECK s flipped eq",
-    ] {
-        let bad = src.replace("CHECK s flipped flipped", wrong);
-        assert!(import_holtrace(&mut HolKernel::new(), &bad).is_err());
+    let res = import_holtrace(&mut k, LIB, &["TRUTH".into()]).unwrap();
+    assert_eq!(k.steps().len(), 8);
+    assert_eq!(
+        res.exported_theorems,
+        [("TRUTH".into(), res.named_theorems["TRUTH"])]
+    );
+    assert!(res.named_theorems.contains_key("T_DEF"));
+    assert!(!res.named_theorems.contains_key("ABS_SIMP"));
+    assert!(k.terms.lookup_const("hol_light.!").is_none());
+    for bad in [vec!["unknown".into()], vec!["TRUTH".into(), "TRUTH".into()]] {
+        assert!(import_holtrace(&mut HolKernel::new(), LIB, &bad).is_err());
     }
 }
 
 #[test]
-fn malformed_instructions_fail_at_the_source_line() {
-    let prefix = "PROFILE HOL_LIGHT\na = TYVAR A\nb = TYAPP bool\nx = VAR x b\np = REFL x\n";
-    for op in [
-        "t = TYAPP",
-        "u = ABS x b",
-        "t = REFL",
-        "t = INST p x",
-        "t = INST p x x x x",
-        "t = INST_TYPE p b a",
-        "t = INST_TYPE p a b a b",
-        "t = NEW_BASIC_DEFINITION T b x",
-        "NEW_TYPE bool 0",
-        "NEW_CONSTANT = b",
-        "t = CONST = b",
-        "p = TRANS p p",
-        "p1 = TYPEDEF p n a r p",
-        "EXPORT missing",
-        "PROFILE HOL_LIGHT",
-        "t = VAR bad%xy b",
+fn c_checker_rejects_bad_input_before_pruning_or_mutating_the_kernel() {
+    for src in [
+        LIB.replace("U!\nt!!", "U!\nt!"),
+        LIB.replace("C!T", "C!Q"),
+        LIB.replace("c!=", "c!T"),
+        LIB.replace("b0bool", "b0num"),
+        LIB.trim_end().into(),
+        format!("{LIB}t0\n"),
+        format!("{LIB};extra\n"),
+        format!("{LIB}R \n"),
+        format!("{LIB}R-VVVVVVVVVVVVVVVV\n"),
     ] {
-        let err = import_holtrace(&mut HolKernel::new(), &format!("{prefix}{op}")).unwrap_err();
-        assert!(err.to_string().contains("line 6"), "{op}: {err}");
+        let mut k = HolKernel::new();
+        let err = import_holtrace(&mut k, &src, &["TRUTH".into()]).unwrap_err();
+        assert!(err.to_string().contains("holtrace-verify"), "{err}");
+        assert!(k.steps().is_empty());
     }
+    for bad in [
+        "HOLTrace 2\n",
+        "HOLTrace 1\r\n",
+        "HOLTrace 1\n",
+        "invalid\n",
+    ] {
+        assert!(import_holtrace(&mut HolKernel::new(), bad, &[]).is_err());
+    }
+}
+
+#[test]
+fn names_can_follow_later_theorems_and_contain_punctuation() {
+    let src = "HOLTrace 1\nb0bool\nd!x# %\nX!\nt!\n,!!\n;\nd!y\nU!\nt!!\n/@my # axiom\n/!Y\n";
+    let mut k = HolKernel::new();
+    let res = import_holtrace(&mut k, src, &[]).unwrap();
+    assert_eq!(
+        k.axioms_used(),
+        &[("my # axiom".into(), res.named_theorems["my # axiom"])]
+    );
+    let duplicate = format!("{src}/@Y\n");
+    assert!(import_holtrace(&mut HolKernel::new(), &duplicate, &[]).is_err());
+}
+
+#[test]
+fn substitution_takes_first_image_and_preserves_hypotheses() {
+    let src = "HOLTrace 1\nb0bool\nd!x\nd!y\nU@\nt@@\nS!@!@@\nt!!\n/!swap\n";
+    let mut k = HolKernel::new();
+    let res = import_holtrace(&mut k, src, &[]).unwrap();
+    let y = k.terms.mk_fvar("y", k.types.ty_bool);
+    let step = k.get_thm(res.named_theorems["swap"]);
+    assert_eq!(step.concl, y);
+    assert_eq!(k.hyps.to_vec(step.hyps), [y]);
 }
 
 #[test]
 fn polymorphic_typedef_parameters_follow_hol_light_name_order() {
     let mut k = HolKernel::new();
-    let src = "PROFILE HOL_LIGHT
-        z = TYVAR Z
-        c = TYVAR C
-        f = TYAPP fun z c
-        NEW_CONSTANT arbitrary f
-        v = CONST arbitrary f
-        p = REFL v
-        x = TYPEDEF y prod abs rep p
-        EXPORT y";
-    import_holtrace(&mut k, src).unwrap();
+    let res = import_holtrace(&mut k, TYPEDEF, &["rep_abs".into()]).unwrap();
+    assert_eq!(k.overloading.type_defs().len(), 1);
+    assert_eq!(
+        k.get_thm(res.named_theorems["rep_abs"]).rule,
+        RuleTag::DefineType
+    );
     let abs = k.terms.lookup_const("hol_light.abs").unwrap();
     let (_, ty) = k.types.dest_fun(k.terms.const_info(abs).poly_ty).unwrap();
     let TypeKey::TCon { args, .. } = k.types.get(ty) else {
@@ -126,19 +120,19 @@ fn polymorphic_typedef_parameters_follow_hol_light_name_order() {
         })
         .collect();
     assert_eq!(names, ["C", "Z"]);
+    let bad = TYPEDEF.replace("]C]Z]", "]Z]C]");
+    assert!(import_holtrace(&mut HolKernel::new(), &bad, &[]).is_err());
 }
 
 #[test]
 fn fresh_definitions_do_not_expand_transitive_paths() {
     let mut k = HolKernel::new();
-    let mut trace =
-        String::from("PROFILE HOL_LIGHT\nb = TYAPP bool\nNEW_CONSTANT root b\nm0 = CONST root b\n");
+    let mut src = LIB.split_once("/!T_DEF").unwrap().0.to_owned();
+    // Each new constant is equal to its predecessor. Reuse the equality type.
+    src.push_str("c0 T\n");
     for i in 1..=80 {
-        trace.push_str(&format!(
-            "p{i} = NEW_BASIC_DEFINITION c{i} b m{}\nm{i} = CONST c{i} b\n",
-            i - 1
-        ));
+        src.push_str(&format!("d0c{i}\ne1 0!\ne0!#\nC!c{i}\nc0c{i}\n"));
     }
-    import_holtrace(&mut k, &trace).unwrap();
-    assert_eq!(k.overloading.const_defs().len(), 80);
+    import_holtrace(&mut k, &src, &[]).unwrap();
+    assert_eq!(k.overloading.const_defs().len(), 81);
 }

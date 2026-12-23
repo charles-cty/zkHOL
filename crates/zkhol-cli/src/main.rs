@@ -25,6 +25,7 @@ struct Cli {
 enum InputFormat {
     Auto,
     Holp,
+    /// HOLTrace 1 (.50).
     Holtrace,
 }
 
@@ -33,9 +34,9 @@ enum Command {
     /// Inspect local CPU/SIMD/RAM/GPU hardware and 3-tier execution policy.
     HardwareInfo,
 
-    /// Compile a HOL+ (.holp) or HOLTrace (.trace) proof into Typed Relational SSA IR and generate a STARK proof.
+    /// Prove a HOL+ script or a HOLTrace 1 file.
     Prove {
-        /// Path to input `.holp` or `.trace` file.
+        /// Path to a `.holp` or `.50` file.
         input: PathBuf,
         /// Output path (defaults to proof.zkhol or statement.json).
         #[arg(short, long)]
@@ -43,6 +44,9 @@ enum Command {
         /// Input format override.
         #[arg(long, value_enum, default_value_t = InputFormat::Auto)]
         format: InputFormat,
+        /// Prove a named HOLTrace 1 theorem and its dependencies. Repeat for more theorems.
+        #[arg(long = "theorem", value_name = "NAME")]
+        theorems: Vec<String>,
         /// Process RAM target in MiB. Defaults to detected safe headroom.
         #[arg(long)]
         ram_budget_mb: Option<u64>,
@@ -155,6 +159,7 @@ fn main() -> Result<()> {
             input,
             output,
             format,
+            theorems,
             ram_budget_mb,
             max_segment_rows,
             queries,
@@ -200,22 +205,25 @@ fn main() -> Result<()> {
                 .transpose()?;
             let src = std::fs::read_to_string(&input)
                 .with_context(|| format!("failed to read {}", input.display()))?;
-            let effective_fmt = match format {
+            let holtrace = match format {
                 InputFormat::Auto => {
-                    if input.extension().and_then(|s| s.to_str()) == Some("trace") {
-                        InputFormat::Holtrace
-                    } else {
-                        InputFormat::Holp
-                    }
+                    input.extension().is_some_and(|ext| ext == "50") || src.starts_with("HOLTrace ")
                 }
-                other => other,
+                InputFormat::Holtrace => true,
+                InputFormat::Holp => false,
             };
-
             let t0 = Instant::now();
             let mut kernel = HolKernel::new();
-            let mut script_res = match effective_fmt {
-                InputFormat::Holtrace => import_holtrace(&mut kernel, &src)?,
-                InputFormat::Holp | InputFormat::Auto => execute_holp_script(&mut kernel, &src)?,
+            let mut script_res = if holtrace {
+                let res = import_holtrace(&mut kernel, &src, &theorems)?;
+                println!(
+                    "[zkHOL] HOLTrace 1 checked by holtrace-verify (C) | {} exported theorems",
+                    res.exported_theorems.len()
+                );
+                res
+            } else {
+                anyhow::ensure!(theorems.is_empty(), "--theorem requires HOLTrace 1 input");
+                execute_holp_script(&mut kernel, &src)?
             };
 
             drop(src);

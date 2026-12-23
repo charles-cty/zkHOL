@@ -168,7 +168,7 @@ mod tests {
     }
 
     #[test]
-    fn test_holp_script_and_holtrace_import() {
+    fn test_holp_script() {
         let script = r#"
             (class semigroup)
             (class monoid semigroup)
@@ -180,17 +180,5 @@ mod tests {
         let mut k = HolKernel::new();
         let res = execute_holp_script(&mut k, script).unwrap();
         assert_eq!(res.exported_theorems.len(), 1);
-
-        let trace = r#"
-            # HOLTrace sample
-            t1 = TYAPP bool
-            m1 = VAR p t1
-            p1 = ASSUME m1
-            p2 = DEDUCT_ANTISYM p1 p1
-            EXPORT p2
-        "#;
-        let mut k2 = HolKernel::new();
-        let res2 = import_holtrace(&mut k2, trace).unwrap();
-        assert_eq!(res2.exported_theorems.len(), 1);
     }
 }

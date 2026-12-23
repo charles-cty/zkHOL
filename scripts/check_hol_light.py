@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Run a live HOL Light export, replay and standalone verification."""
+"""Prove selected results from HOLTrace's hol_lib.50 and verify them independently."""
 import argparse
 import json
 import os
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -17,25 +16,24 @@ def run(*args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--hol-dir", type=Path, default=os.getenv("HOLLIGHT_DIR"),
-                        required="HOLLIGHT_DIR" not in os.environ)
-    parser.add_argument("--full", action="store_true", help="also load lists and sets")
+    parser.add_argument("library", type=Path, help="uncompressed hol_lib.50")
+    parser.add_argument("--cuda", action="store_true", help="build the CUDA prover")
+    parser.add_argument("--full", action="store_true", help="also check lists and sets")
     args = parser.parse_args()
-    names = ["PAIR_EQ", "NOT_SUC", "LEFT_OR_DISTRIB"]
+    names = ["LEFT_OR_DISTRIB", "PAIR_EQ", "NOT_SUC"]
     if args.full:
         names += ["ADD_CLAUSES", "APPEND", "IMAGE_INTERS"]
-    run("cargo", "build", "--locked", "--release", "-p", "zkhol-cli")
+    features = ["--features", "cuda"] if args.cuda else []
+    run("cargo", "build", "--locked", "--release", "-p", "zkhol-cli", *features)
     run("cargo", "build", "--locked", "--release", "-p", "zkhol-verifier")
     target = Path(os.getenv("CARGO_TARGET_DIR", ROOT / "target")) / "release"
-    cli = target / "zkhol"
+    prove = [target / "zkhol", "prove", args.library.resolve()]
+    for name in names:
+        prove.extend(["--theorem", name])
     with tempfile.TemporaryDirectory() as d:
-        trace = Path(d) / "library.trace"
         stmt = Path(d) / "statement.json"
         proof = Path(d) / "proof.zkhol"
-        run(sys.executable, ROOT / "scripts/export_hol_light.py",
-            "--hol-dir", args.hol_dir.resolve(), "--through", "define.ml" if args.full else "nums.ml",
-            "-o", trace, *names)
-        run(cli, "prove", trace, "--statement-only", "-o", stmt)
+        run(*prove, "--statement-only", "-o", stmt)
         data = json.loads(stmt.read_text())
         if [t["name"] for t in data["exported_theorems"]] != names:
             raise SystemExit("unexpected exports")
@@ -47,7 +45,7 @@ def main():
             required.add("hol_light.list")
         if not required <= types:
             raise SystemExit(f"missing type definitions {required - types}")
-        run(cli, "prove", trace, "-o", proof)
+        run(*prove, "-o", proof)
         run(target / "zkhol-verify", proof, "--statement", stmt, "--hol-light-axioms")
 
 

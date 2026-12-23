@@ -7,9 +7,13 @@ description = "HOL+ logic kernel (HOL4 / HOL Light / Isabelle/HOL typeclasses & 
 
 [features]
 default = ["frontend"]
-frontend = []
+frontend = ["dep:cc", "dep:tempfile"]
+
+[build-dependencies]
+cc = { version = "1", optional = true }
 
 [dependencies]
+tempfile = { workspace = true, optional = true }
 ahash.workspace = true
 hashbrown.workspace = true
 serde.workspace = true

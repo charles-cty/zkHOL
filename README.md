@@ -13,7 +13,7 @@ Instead of mimicking a von Neumann stack or register CPU, zkHOL compiles **HOL+*
      - Minimized canonical sorts, class hierarchy DAG, type-constructor arities, and explicit `SortWitness` recording on every `INST_TYPE`.
      - **Orthogonality** check (Robinson unification across definitions of the same overloaded constant) + **Substitutive Dependency Acyclicity** check (rejecting direct, mutual, and cross-type Kunčar–Popescu paradoxes while allowing structurally descending type recursion).
    - **Locally-Nameless Hash-Consing**: bound variables use de Bruijn indices so $\alpha$-equivalence reduces to $O(1)$ `TermId` integer equality in the IR.
-   - Reads native `.holp` scripts and SSA traces. The [HOL Light exporter](docs/HOL_LIGHT.md) records proof steps and source judgements during library loading.
+   - Reads native `.holp` scripts and [HOL Light proofs in HOLTrace 1 format](docs/HOL_LIGHT.md). Both CPU and CUDA builds include the HOLTrace C checker and pruner.
 
 2. **Verified Computation Coprocessor (`crates/zkhol-compute`)**
    - Inspired by *"Fast, Verified Computation for HOL ITPs"* (`cv_compute`).
@@ -65,7 +65,7 @@ cargo run --release -p zkhol-cli -- prove examples/typeclass_monoid.holp -o mono
 cargo run --release -p zkhol-verifier -- monoid.zkhol --statement expected.json
 
 # Explicitly check consistency only (does not approve the theory)
-cargo run --release -p zkhol-cli -- prove examples/holtrace_sample.trace -o trace.zkhol
+cargo run --release -p zkhol-cli -- prove examples/hol_light_abs_simp.50 --theorem TRUTH -o trace.zkhol
 cargo run --release -p zkhol-cli -- verify trace.zkhol --embedded
 
 # Compare scalar and dispatched Poseidon2 leaves and Merkle parent pairs
@@ -77,12 +77,13 @@ cargo run --release -p zkhol-cli -- bench --steps 128 --fib-n 25 --ram-budget-mb
 
 ### HOL Light
 
-Use a trusted HOL Light checkout with the [exporter prerequisites](docs/HOL_LIGHT.md). The live test records standard library proofs, replays the trace and checks the proof with the standalone verifier.
+Import an existing [HOLTrace 1 file](docs/HOL_LIGHT.md) directly. The build needs a C17 compiler. The prover checks the trace with `holtrace-verify` without starting HOL Light or OCaml. Repeat `--theorem` to select several results from a library.
 
 ```bash
-export HOLLIGHT_DIR=/path/to/hol-light
-make -C "$HOLLIGHT_DIR" pa_j.cmo bignum.cmo hol_loader.cmo
-python3 scripts/check_hol_light.py
+cargo run --locked --release -p zkhol-cli -- prove examples/hol_light_abs_simp.50 --theorem ABS_SIMP --statement-only -o expected.json
+# Review the statement before you approve it.
+cargo run --locked --release -p zkhol-cli -- prove examples/hol_light_abs_simp.50 --theorem ABS_SIMP -o abs.zkhol
+cargo run --locked --release -p zkhol-verifier -- abs.zkhol --statement expected.json --deny-axioms
 ```
 
 For an optional restriction to HOL Light's standard axioms of extensionality, choice and infinity, add `--hol-light-axioms` to verification with `--statement`.

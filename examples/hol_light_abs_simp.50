@@ -1,0 +1,242 @@
+HOLTrace 1
+b0bool
+b2!!fun
+b2@!fun
+c!=
+d#T
+e@@!
+b2@#fun
+b2#!fun
+c!=
+d%p
+f$!!
+e@#!
+e%!@
+e%^!
+C!T
+c%T
+e$)!
+e%!$
+t!
+/!T_DEF
+R&
+t%
+R#
+e%@#
+t!
+R0
+b2#%fun
+b2$!fun
+c!=
+e@!0
+e&!0
+t!
+E!$
+e$3^
+e^0)
+e&@!
+t!
+E!#
+e^0&
+e&#9
+e&@!
+t!
+P!$
+t@
+P!^
+t9
+/!TRUTH
+d&t
+U!
+t!!
+Z!@
+e^0!
+e&!9
+t#!
+U!
+t!!
+R#
+e&@#
+t!
+E(@
+e$3#
+e&!A
+t$!
+E!@
+e^0#
+e&A&
+e&@!
+t&!
+P!#
+t&@
+P!*
+t&(
+Z!&
+e&*&
+t!
+aA
+b2!*fun
+b2!(fun
+b2!)fun
+b2@!fun
+c!=
+d#!
+e@@!
+d$P
+b2$#fun
+c!=
+e$!@
+d^x
+f%!9
+e0#!
+f$^!
+e0*!
+C!!
+c$!
+e#-C!
+e0!$
+t!
+/!FORALL_DEF
+e0#-B
+R-C
+e0)-C
+t!
+E@!
+e1 0@
+e0*-E
+e0@!
+t!
+B@
+e1 0@
+e0!-C
+t!
+R-F
+b2^%fun
+c!=
+e^!-G
+e0!-H
+t!
+R*
+e3 3*
+e0!(
+t!
+E!#
+e1 0*
+e0-B-J
+e0@!
+t!
+P!%
+t@
+R-F
+e0-D-F
+t!
+E3@
+e1 0-M
+e0&!
+t!
+E!@
+e1 0#
+e0#-J
+e0@!
+t!
+P!#
+t@
+SG M-C
+e1 0-C
+e0!9
+e0@!
+t!
+P!(
+t@
+R-H
+b2!0fun
+b2@!fun
+c!=
+e@!-I
+e0!-J
+t!
+aB
+b2!0fun
+b2!0fun
+b2@!fun
+c!=
+d$x
+b2$7fun
+d7t1
+f!@!
+d%t2
+e7@$
+e7#@
+B@
+e8-R@
+e0!^
+t!
+e8-T#
+S!(^
+e0!*
+t!
+E#!
+e9 14@
+e8 1L)
+e0@!
+t!
+R-C
+e0@-C
+t!
+E@!
+e1 0%
+e0!@
+t!
+S&16-F
+e1 0#
+e0!9
+t!
+V@!
+e0$9
+t!
+TS 7%
+d$P
+e#-L!
+f$-L 9
+e0@!
+e1 0!
+c#!
+e0!^
+e0#!
+t!
+F-O@
+f$-O-I
+e#-T!
+f$-Q 9
+e0@!
+t!
+S@-C$
+e0#)
+e1 0!
+e0(^
+e0@!
+t!
+P!@
+t@
+e1 0@
+SG M#
+e0!9
+e0@!
+t!
+P!@
+t@
+F2B!
+f8 2B%
+e9 14!
+f8 2B 9
+e0@!
+t!
+SS 13$
+e0#17
+e1 0!
+e0 1B^
+e0@!
+t!
+P!@
+t@
+/!ABS_SIMP

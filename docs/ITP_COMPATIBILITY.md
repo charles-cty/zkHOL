@@ -4,7 +4,7 @@ HOL+ uses a common proof DAG. A source system can supply an existing rule direct
 
 ## HOL Light
 
-The recorder covers the ten theorem inference operations in [fusion.ml](https://github.com/jrh13/hol-light/blob/fefc2bfafcacbd9784decf48ec56ddc003bb5da8/fusion.ml), both primitive declarations, both basic definitions and the three standard axioms. The trace binds both results of a type definition to one nonempty judgement. The live test checks the selected source conclusions and assumptions before proving them. Other theory extensions, custom axioms and arbitrary library sizes are outside this test.
+The [HOLTrace 1 importer](HOL_LIGHT.md) covers all ten primitive inference rules, constant definitions, both type definition equations and explicit axioms. The C checker checks the source judgements. The HOL+ kernel builds the witnesses and compares conclusions and hypothesis sets. The library regression covers product, natural number and list definitions as well as the three standard HOL Light axioms.
 
 ## HOL4
 
