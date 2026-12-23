@@ -1,6 +1,6 @@
 # HOLTrace performance on the GT 1030
 
-The GT 1030 proved the 100,000-step prefix in 7.239 s. It reached 13,814 proving steps/s and 12,012 steps/s through independent verification. These rates exceeded the Ryzen 5 5600 by 23.4% and 18.6%. The six-theorem proof took 3.037 s. Both workloads remain below the targets of 50,000 proving and 30,000 verified steps/s.
+The GT 1030 proved the six theorems in 2.174 s and the 100,000-step prefix in 6.817 s. At 100,000 steps it reached 14,669 proving steps/s and 12,567 steps/s through independent verification. These rates exceeded the Ryzen 5 5600 by 30.3% and 23.9%. Both workloads remain below the targets of 50,000 proving and 30,000 verified steps/s.
 
 These measurements cover HOL Light library proofs. There is no FLT certificate, Blackwell measurement or sustained throughput result for a 24 GiB system in this report.
 
@@ -18,9 +18,95 @@ python3 scripts/profile_holtrace.py hol_lib.50 --prefix 100000 --runs 3 --ram-bu
 
 Use a new output directory per measurement. For a comparison across revisions, pass the same reference with `--statement FILE` and select each release binary with `--binary FILE`. For other GPUs, set the architecture and device as described in the [CUDA guide](GPU.md). For a recorded trace use `--theorem NAME` and an independently reviewed statement. A reference generated from the input only tests regression and interoperability.
 
-Each pair uses one executable, one input and the same 8,192 MiB effective prover RAM target. The script sets `ZKHOL_CPU_ONLY=1` for CPU runs and removes it for CUDA runs. It checks the selected tier, CUDA activity, errors, step count for fixed workloads, proof bytes and independent verification with `--hol-light-axioms`. It alternates the order of the two modes. All completed pairs passed. The first pass changed the witness layout. The CUDA follow-up kept it unchanged.
+Each pair uses one executable, one input and the same 8,192 MiB effective prover RAM target. The script sets `ZKHOL_CPU_ONLY=1` for CPU runs and removes it for CUDA runs. It checks the selected tier, CUDA activity, errors, step count for fixed workloads, proof bytes and independent verification with `--hol-light-axioms`. It alternates the order of the two modes. All completed pairs passed.
 
 The six-theorem case includes full C verification, selection and a second C check. The prefixes retain all derivations through the requested number of source judgements. They retain the three standard axiom labels and export the final judgement. Each prefix is a separate input file. No pruning runs on it. The prefixes do not establish a chain of verified dependencies between files.
+
+## Shared INST witnesses and resident quotient coefficients
+
+Revision `f3049da` changed proof tables on both backends. Revision `cb7ac40` kept quotient coefficients in VRAM through OOD evaluation. The comparison uses `129f288` as the baseline. The six-theorem case and the 100,000-step prefix had three runs per mode. The 16,384-step prefix had one pair. Each metric has its own median. Verified throughput includes process startup, all input checks, proof generation, file output and standalone verification.
+
+| Steps | CPU prove s | Previous CUDA prove s | New CUDA prove s | CUDA prove steps/s | CUDA process s | Verify s | CPU verified steps/s | CUDA verified steps/s |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 16,384 | 1.246 | 1.063 | 1.038 | 15,791 | 1.328 | 0.133 | 11,049 | 11,219 |
+| 29,932 | 2.441 | 3.037 | 2.174 | 13,768 | 3.675 | 0.236 | 7,492 | 7,552 |
+| 100,000 | 8.880 | 7.239 | 6.817 | 14,669 | 7.685 | 0.277 | 10,143 | 12,567 |
+
+Relative to the previous CUDA build, six-theorem proving time fell by 28.4% and verified throughput rose by 21.3%. The corresponding changes at 100,000 steps were 5.8% and 4.6%. The six-theorem CPU proving time also fell by 29.9%. Its verified rate was within 1% of CUDA. Three pairs give little evidence for a consistent end-to-end advantage on this input.
+
+The six-theorem certificate shrank from 4,260,850 to 4,197,042 bytes. The extra proof segment at 100,000 steps increased the certificate from 4,806,584 to 4,984,996 bytes and the verification median for the CUDA run from 0.263 to 0.277 s.
+
+### Table layout
+
+The kernel replays the original INST maps. The proof can use an existing two-entry term map in place of a singleton if both maps contain exactly the same typed binding for the first variable. The singleton must visit that variable and no other free variable in any source term. This covers every conclusion and hypothesis, including occurrences under binders. The two-entry map must also visit that variable. Its additional binding cannot affect the singleton sources. Simultaneous substitution leaves the replacement term intact.
+
+The planner pairs maps once and uses one binding address and length throughout the proof. The reverse pass redirects duplicate reads to the earlier provider. Each live provider consumes its child edges once. The planner leaves type instantiation, opening and closing unchanged. The [per-chip CSV](holtrace_tables_v5.csv) gives active rows, padded rows, column counts and main table bytes before and after lowering changes. The kernel witness counts below stayed constant.
+
+| Steps | Kernel substitution witnesses | New active SubstTable | Padded before | Padded after | Main table MiB before → after |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 16,384 | 56,343 | 56,124 | 65,536 | 65,536 | 9.5 → 9.5 |
+| 29,932 | 131,523 | 130,827 | 262,144 | 131,072 | 38 → 19 |
+| 100,000 | 427,217 | 425,070 | 524,288 | 524,288 | 76 → 76 |
+| 1,000,000 | 4,780,176 | 4,760,335 | 8,388,608 | 8,388,608 | 1,216 → 1,216 |
+
+The six-theorem case crossed two padding thresholds. Resolve fell from 16,592 to 16,365 active rows and from 32,768 to 16,384 padded rows. The SubstTable job after main commitments fell from 1.169 s to 0.572 s. Its benefit depends on proximity to a power of two.
+
+The scheduler can split the last partial ProofRuleTable once if this saves at least 8,192 padded rows. At 100,000 steps the new ranges have 65,536, 32,768 and 1,696 steps. The padded tables now contain 100,352 rows in total, down from 131,072. The planner includes the extra proof in its memory and file size estimates. The verifier still checks every segment of the same v5 proof. This change cannot split the global SubstTable or create independent checkpoints.
+
+### Time and memory
+
+The host intervals below come from the paired CUDA runs. Parsing includes HOL+ replay and witness construction. The compute witness counter covers the separate CV engine. The new AIR interval includes interpolation, the degree check and the quotient commitment.
+
+| Host interval in ms | Six theorems | 100k |
+| --- | ---: | ---: |
+| C verification | 774.69 | 56.92 |
+| Selection | 281.91 | 0.00 |
+| C recheck | 16.21 | 0.00 |
+| Name index | 1.94 | 6.16 |
+| Parse and replay | 48.46 | 168.56 |
+| Compute witness | 0.01 | 0.01 |
+| Lowering | 102.39 | 378.48 |
+| Main commitments | 442.54 | 1,491.87 |
+| Serialize and persist | 8.89 | 9.92 |
+| SubstTable LogUp and auxiliary commitment | 257.77 | 1,050.55 |
+| SubstTable AIR through quotient commitment | 187.41 | 731.21 |
+| SubstTable OOD | 29.09 | 125.75 |
+| SubstTable DEEP | 26.15 | 110.72 |
+| SubstTable FRI | 71.86 | 271.59 |
+| SubstTable opening | 0.34 | 0.45 |
+
+For the six theorems and 100,000 steps, the medians of the CUDA prover RSS peaks fell from 230 to 182 MiB and from 412 to 374 MiB. Device pools fell from 1,062 to 674 MiB and from 2,267 to 2,215 MiB. Each workload kept nine quotient commitments and their coefficients on the device. Neither used the prover SSD spill store.
+
+### Device work and verification
+
+Separate nvprof runs measured the following activity. The [resident quotient path](GPU.md#scheduling-and-memory) checks all high coefficients and commits the twelve chunk columns without a host round trip. It reuses future FRI scratch space. To isolate transfers, the same six-theorem layout with host coefficient checks transferred 170.8 MiB to the GPU and 56.0 MiB back. The two builds produced identical six-theorem proof bytes.
+
+| Device metric | Previous six | New six | Previous 100k | New 100k |
+| --- | ---: | ---: | ---: | ---: |
+| Kernel launches | 1,520 | 1,469 | 1,832 | 1,891 |
+| Total kernel time ms | 2,628.0 | 1,851.6 | 6,405.7 | 6,099.4 |
+| Gaps between GPU operations ms | 268.9 | 178.8 | 488.1 | 447.3 |
+| Host stream synchronization ms | 236.3 | 71.9 | 259.8 | 226.8 |
+| NTT butterflies ms | 507.9 | 347.4 | 1,303.2 | 1,241.8 |
+| Poseidon2 row hashes ms | 1,012.3 | 702.3 | 2,411.2 | 2,310.2 |
+| Merkle layers ms | 363.8 | 270.5 | 807.0 | 790.1 |
+| LogUp slots and scan ms | 40.6 | 30.9 | 107.0 | 100.9 |
+| AIR ms | 372.5 | 271.4 | 953.3 | 882.7 |
+| Quotient check and split ms | 0.0 | 5.0 | 0.0 | 16.5 |
+| OOD evaluation ms | 113.0 | 76.9 | 278.5 | 266.9 |
+| DEEP ms | 74.0 | 53.1 | 181.8 | 173.7 |
+| FRI fold and gather ms | 8.6 | 6.3 | 20.2 | 19.8 |
+| H2D MiB / ms | 235.7 / 78.0 | 134.8 / 44.1 | 564.8 / 185.4 | 441.7 / 145.3 |
+| D2H MiB / ms | 74.0 / 23.9 | 32.0 / 11.7 | 172.2 / 55.6 | 102.2 / 33.1 |
+| Device copies MiB / ms | 62.6 / 10.1 | 42.8 / 6.8 | 151.0 / 24.7 | 143.6 / 23.1 |
+
+At 100,000 steps the extra segment increased the launch count. Row hashing and Merkle layers used 50.8% of kernel time. A separate sampled six-theorem run recorded 53.3% mean GPU activity and 1,071 MiB peak device memory use. The two busiest prover threads averaged 50% and 20% of a CPU core. In CPU mode the twelve busiest threads averaged 45–47% each. The host supplied no SM occupancy or DRAM bandwidth counters.
+
+The release prover SHA-256 was `23478643c25916c9decdb476bff4f1791703173a7354686db74aec5f59624df5`. Each completed CPU and CUDA pair matched byte for byte. The new table layout changes commitments across revisions. The same standalone verifier accepted all completed proofs against the same pinned statements with the HOL Light axiom policy. The verifier, protocol limits and FRI settings stayed unchanged.
+
+The workspace passed 68 tests. The release CUDA suites passed 19 backend tests, three STARK tests and one CLI test. The tests cover both map orders, a conflicting hypothesis, an altered map length, invalid high coefficients, coefficient eviction with live openings and a tight device budget. Compute Sanitizer reported zero memcheck errors in the backend suite and zero racecheck hazards on two selected tests. CUDA 12.9 produced 390 compiler reports across sm_61, sm_89 and sm_120 with zero register spills. Only sm_61 ran on hardware.
+
+Both million-step runs stopped before commitments. The minimum workspace of 14,162,886,656 bytes exceeded the 8,589,934,592-byte target. No million-step certificate or throughput measurement resulted. See the [remaining limits](#limits-and-next-validation).
 
 ## NTT, Poseidon2 and AIR kernels
 
