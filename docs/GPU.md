@@ -39,8 +39,8 @@ Check `active_cuda_device` in the hardware report. The `eligible` flag describes
 
 | Stage | Device work | Host work |
 | --- | --- | --- |
-| Commitments | Inverse NTT, coset scaling, padding, forward NTT, Poseidon2 row hashes and Merkle layers | Keep main and quotient matrices for openings. Large auxiliary matrices can remain on the device. A request for just the root transfers one digest. |
-| LogUp | Evaluate slots, invert denominators, sum rows and compute the exclusive prefix with a hierarchical scan | Gather AST digests from the DAG. Retain the auxiliary columns and total. |
+| Commitments | Inverse NTT, coset scaling, padding, forward NTT, Poseidon2 row hashes and Merkle layers | Keep main matrices for openings. Large auxiliary and quotient matrices can remain on the device. A request for just the root transfers one digest. |
+| LogUp | Evaluate slots, invert denominators, sum rows and compute the exclusive prefix with a hierarchical scan | Gather AST digests from the DAG. Read the total. The fused path also returns the auxiliary root. |
 | AIR and quotient | Evaluate constraints on the coset. Interpolate the four coordinates and undo the coset shift. | Check the degree bound and split coefficients into chunks. |
 | OOD and DEEP | Evaluate both points in one pass over the coefficients. Reuse resident auxiliary coefficients. Evaluate both DEEP fractions per row. | Derive challenges and compute the common weights and weighted opening sums. |
 | FRI | Commit and fold large layers. Gather values and authentication paths in query order. | Absorb roots, sample challenges, finish small layers and assemble openings. |
@@ -49,7 +49,9 @@ Cargo generates kernels for all 17 chip types from the Rust `AirField` formulas 
 
 ## Scheduling and memory
 
-The GPU uses Barrett reduction for canonical products and Montgomery arithmetic inside Poseidon2. A 256-element shared memory tile handles the first eight NTT stages. A single block builds the last Merkle levels once the parent count reaches 128. For independent AIR, LogUp, DEEP and hash rows, the backend chooses blocks of 32, 64 or 128 threads according to the number of rows per streaming multiprocessor (SM).
+The GPU uses Barrett reduction for canonical products and Montgomery arithmetic inside Poseidon2. A 256-element shared memory tile handles the first eight NTT stages. Later stages use groups of 16, 8 or 4 elements per thread, with a radix-2 tail when needed. For a 4× LDE with at least 1,024 coefficients per column and available scratch space, the GPU applies the coset shift during bit reversal. It reverses only the input coefficients. The first two stages of the padded transform map each group of four values `[x, 0, 0, 0]` to `[x, x, x, x]`. The tile starts at the third stage. Other sizes and tight workspaces use explicit padding.
+
+A single block builds the last Merkle levels once the parent count reaches 128. For independent AIR, LogUp, DEEP and hash rows, the backend chooses blocks of 32, 64 or 128 threads according to the number of rows per streaming multiprocessor (SM).
 
 The scheduler tries LogUp and OOD jobs from 256 rows, transforms and coset jobs from 1024 extended rows, and FRI folds from 1024 input values. Standalone vector operations start at 262144 elements. Each runtime owns one nonblocking stream and one reusable allocation. The pool grows up to 75% of free VRAM at initialization. The counter excludes driver memory. The backend can reserve up to 1/128 of the host RAM target, capped at 4 MiB, for pinned transfers. It packs short columns into batches. If the reservation or allocation fails, it copies columns separately. All jobs drain pending transfers before returning.
 
@@ -59,7 +61,21 @@ At 8192 or more input values, FRI tries to keep its large layers and trees in VR
 
 In SSD mode the host writes bounded batches of extended columns and updates the incremental row hashes. The GPU can transform each batch, build the tree and process AIR and DEEP windows. AIR windows include the next transition rows. The final window wraps to the first rows.
 
-For at least 16,384 extended rows, an in-memory auxiliary commitment can keep its coefficients, LDE and tree in the pool. AIR uploads the main LDE next to the auxiliary LDE. DEEP reads both and uploads only the additional quotient columns and evaluation parameters. The host receives the auxiliary root, OOD values and requested openings. Overlapping writes invalidate the generation. A lost generation triggers a fresh CPU attempt for that chip before the caller accepts a proof. Under normal memory pressure, one Rayon task can prepare the next resident chip's AST digest columns with a separate RAM reservation.
+For at least 16,384 extended rows, an in-memory chip can fuse LogUp with the auxiliary commitment. The scan writes slots and prefix columns directly into the buffer for the inverse NTT. This avoids downloading them and uploading the same data again. The `logup_commit` interval includes both stages. On the separate path, add the `logup` and `aux_commit` intervals for comparison.
+
+The device pool has the following layout when the whole working set fits. Offsets count field elements.
+
+| Region in address order | Lifetime |
+| --- | --- |
+| Shared scratch | Interpolation, OOD reductions, DEEP output and FRI use it in sequence. |
+| Quotient LDE and Merkle tree | After the host checks the degree bound, the GPU commits the 12 chunk columns. DEEP reads the LDE. Query extraction reads the rows and paths. |
+| Main LDE | AIR uploads the columns and DEEP reuses them. |
+| Auxiliary LDE and Merkle tree | AIR, DEEP and query extraction share this commitment. |
+| Auxiliary coefficients | LogUp writes the evaluations. The inverse NTT overwrites them. OOD reads the coefficients. |
+
+If the quotient region does not fit, the scheduler can still retain the auxiliary commitment and use host storage for the quotient. Separate generation IDs protect both regions. An overlapping write invalidates the affected generation. Replacement of an auxiliary commitment also invalidates its quotient. If a required generation is lost, the prover retries that chip on the CPU from the immutable source columns. The host still holds the main commitment across the global challenge barrier and checks the quotient degree before committing any chunks.
+
+Under normal memory pressure, one Rayon task can prepare the next resident chip's AST digest columns with a separate RAM reservation.
 
 Jobs with at least 16,384 rows wait for a busy stream. Smaller jobs can select the CPU. Jobs above the pool limit use the host path. On device failure the prover discards partial output, recomputes from the original inputs and disables further submissions for this runtime.
 

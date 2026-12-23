@@ -110,6 +110,14 @@ def profile_data(text):
         name: float(value) for name, value in re.findall(
             r"(Peak RSS|Peak tables|Peak planned|SSD writes|SSD reads): ([\d.]+) MiB", text)
     }
+    pool = re.search(r"VRAM pool: ([\d.]+) / ([\d.]+) MiB", text)
+    if pool:
+        data["vram_mib"] = dict(allocated=float(pool[1]), limit=float(pool[2]))
+        data["cuda_jobs"] = {
+            name: int(count) for name, count in re.findall(
+                r"(CUDA batches|Fused commitments|CUDA errors|CUDA LogUp|AIR|Interpolation|"
+                r"OOD|DEEP|FRI folds|Resident folds): (\d+)", text)
+        }
     return data
 
 
