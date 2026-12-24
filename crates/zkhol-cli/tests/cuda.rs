@@ -6,6 +6,7 @@ use std::{fs, process::Command};
 #[ignore = "requires an active CUDA device"]
 fn proof_bytes_match_with_active_cuda() {
     compare_proofs("chain.holp", &chain(512), "256", false);
+    compare_proofs("chain.holp", &chain(2048), "2048", true);
     compare_proofs("chain.holp", &chain(4096), "4096", true);
     compare_proofs(
         "abs_simp.50",
@@ -82,7 +83,7 @@ fn compare_proofs(input: &str, src: &str, segment_rows: &str, resident: bool) {
                 "FRI folds",
             ];
             if resident {
-                stages.extend(["Resident folds", "Reused trace bytes"]);
+                stages.extend(["Resident folds", "Resident DEEP", "Reused trace bytes"]);
             }
             for stage in stages {
                 let (_, count) = log.split_once(&format!("{stage}: ")).unwrap();

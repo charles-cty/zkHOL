@@ -155,9 +155,7 @@ pub fn prove_zkhol_program(
             "invalid public theory or CV program".into(),
         ));
     }
-    let mut transcript = Transcript::new(PROGRAM_DOMAIN);
-    absorb_statement(&mut transcript, &ir.statement, &fri_cfg);
-    let leaves = cpu::prove(ir, &fri_cfg, rt, &mut transcript)?;
+    let leaves = cpu::prove(ir, &fri_cfg, rt)?;
     let tree = fold_aggregation_tree(leaves)?;
     let root_digest = tree.digest();
 

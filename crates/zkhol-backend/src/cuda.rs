@@ -25,6 +25,8 @@ const MIN_VECTOR: usize = 1 << 18;
 // Keep small jobs opportunistic. Large jobs can wait for this runtime's
 // single stream instead of recomputing an entire chip on the CPU.
 const WAIT_ROWS: usize = 16 * MIN_ROWS;
+// Eight thousand extended rows also qualify for a resident FRI prefix.
+const RESIDENT_ROWS: usize = 8 * MIN_ROWS;
 
 fn error(code: i32) -> String {
     // SAFETY: CUDA returns a static, terminated error string.
@@ -228,8 +230,8 @@ impl CudaBackend {
         if code != 0 {
             return Err(error(code));
         }
-        // A short FRI layer has few independent blocks. Use the SM count
-        // as a portable hint for the CPU handoff, bounded for small chips.
+        // A short FRI layer has few independent blocks. On larger devices
+        // keep more folds resident to reduce host hashing and copies.
         // SAFETY: The context was initialized by the successful open.
         let sms = unsafe { zkhol_cuda_sm_count(handle) }.clamp(1, 1024) as usize;
         budget.attach_device(limit as u64);
@@ -248,7 +250,7 @@ impl CudaBackend {
             .flatten();
         Ok(Self {
             profile: std::env::var_os("ZKHOL_PROFILE").is_some(),
-            fri_tail: (sms * 16).next_power_of_two().clamp(MIN_ROWS / 2, 4096),
+            fri_tail: if sms >= 32 { 128 } else { 512 },
             device: Mutex::new(Device {
                 handle,
                 stats: GpuStats::default(),
@@ -934,7 +936,8 @@ impl ComputeBackend for CudaBackend {
         let mut selected = 0;
         let mut pool_words = 0;
         for (i, &(chip, n)) in tables.iter().enumerate() {
-            if selected == 64 || !(WAIT_ROWS / 4..=1 << 25).contains(&n) || !n.is_power_of_two() {
+            if selected == 64 || !(RESIDENT_ROWS / 4..=1 << 25).contains(&n) || !n.is_power_of_two()
+            {
                 continue;
             }
             let rows = 4 * n;
@@ -1021,7 +1024,7 @@ impl ComputeBackend for CudaBackend {
         let rows = forward.n;
         let chip = b.chip;
         let width = chip.num_aux_cols();
-        if rows < WAIT_ROWS
+        if rows < RESIDENT_ROWS
             || n.checked_mul(4)? != rows
             || !n.is_power_of_two()
             || b.main.len() != chip.num_cols()
@@ -1105,7 +1108,7 @@ impl ComputeBackend for CudaBackend {
         powers: &[F],
     ) -> Option<ResidentAux> {
         let rows = forward.n;
-        if rows < WAIT_ROWS
+        if rows < RESIDENT_ROWS
             || inverse.n.checked_mul(4)? != rows
             || cols.len() != chip.num_aux_cols()
         {
@@ -1386,7 +1389,7 @@ impl ComputeBackend for CudaBackend {
                 (batch.n, ptr::null(), Some(batch))
             }
         };
-        if !(8 * MIN_ROWS..=1 << 27).contains(&n)
+        if !(RESIDENT_ROWS..=1 << 27).contains(&n)
             || !n.is_power_of_two()
             || !(1..=256).contains(&queries)
         {

@@ -113,21 +113,26 @@ fn evict_tasks_for(
     }
 }
 
-pub(super) fn prove(
-    ir: &mut RelationalIrProgram,
+struct Commitments {
+    entries: Vec<Option<Entry>>,
+    plans: PlanCache,
+    largest: u64,
+}
+
+fn commit_tables(
+    segments: &mut [zkhol_ir::IrSegment],
     cfg: &FriConfig,
     rt: &HeterogeneousRuntime,
-    transcript: &mut Transcript,
-) -> Result<Vec<AggregationTree>, StarkError> {
+    digest_bytes: u64,
+) -> Result<Commitments, StarkError> {
     let profile = std::env::var_os("ZKHOL_PROFILE").is_some();
     let start = std::time::Instant::now();
     let mut entries = Vec::new();
     let mut plans = PlanCache::new();
-    let digest_bytes = ir.digest_bytes();
     let mut largest = 0;
     // Detect an impossible workspace before computing or spilling any roots.
     // Check the smallest supported mode against the hard process target.
-    for seg in &ir.segments {
+    for seg in segments.iter() {
         for (chip, table) in &seg.tables {
             let n = table.num_rows();
             let cost = Cost::new(*chip, n, cfg)?;
@@ -143,8 +148,7 @@ pub(super) fn prove(
         }
     }
     let mut slots = if cfg.blowup == 4 && rt.plan.active_cuda_device.is_some() {
-        let tables: Vec<_> = ir
-            .segments
+        let tables: Vec<_> = segments
             .iter()
             .flat_map(|seg| &seg.tables)
             .map(|(chip, table)| (*chip, table.num_rows()))
@@ -157,7 +161,7 @@ pub(super) fn prove(
     // Commit in canonical order. Keep only optional state that leaves room
     // for a full proof. When a commitment will not be cached, use the zero-SSD
     // streaming root path so we never write and immediately delete LDE files.
-    for seg in &mut ir.segments {
+    for seg in segments {
         for (chip, tbl) in &mut seg.tables {
             let slot = slots.next().flatten();
             let was_spilled = tbl.is_spilled();
@@ -214,9 +218,6 @@ pub(super) fn prove(
                 let _permit = rt.budget.try_reserve(cost.root_only, chip.name())?;
                 (p.commit_root_only(&cols, batch, rt.backend.as_ref()), None)
             };
-            transcript.absorb_u64(seg.segment_id as u64);
-            transcript.absorb_u64(*chip as u64);
-            transcript.absorb_digest(&root);
             entries.push(Some(Entry {
                 root,
                 cost,
@@ -264,6 +265,82 @@ pub(super) fn prove(
                 .count(),
             plans.len()
         );
+    }
+    Ok(Commitments {
+        entries,
+        plans,
+        largest,
+    })
+}
+
+pub(super) fn prove(
+    ir: &mut RelationalIrProgram,
+    cfg: &FriConfig,
+    rt: &HeterogeneousRuntime,
+) -> Result<Vec<AggregationTree>, StarkError> {
+    let profile = std::env::var_os("ZKHOL_PROFILE").is_some();
+    let digest_bytes = ir.digest_bytes();
+    let statement = || {
+        let start = std::time::Instant::now();
+        let mut transcript = Transcript::new(PROGRAM_DOMAIN);
+        absorb_statement(&mut transcript, &ir.statement, cfg);
+        if profile {
+            eprintln!(
+                "[zkHOL] Statement transcript {:.2} ms",
+                start.elapsed().as_secs_f64() * 1000.
+            );
+        }
+        transcript
+    };
+    // Reserve room for the statement JSON and field encoding only if
+    // the host fallback, all plans and proof outputs can still fit.
+    const TRANSCRIPT_BYTES: u64 = 64 << 20;
+    let overlap = || -> Option<Reservation> {
+        if rt.plan.active_cuda_device.is_none()
+            || rayon::current_num_threads() < 2
+            || rt.budget.pressure() != MemoryPressure::Normal
+        {
+            return None;
+        }
+        let mut peak = 0;
+        let mut retained = digest_bytes.checked_add(TRANSCRIPT_BYTES)?;
+        for (chip, table) in ir.segments.iter().flat_map(|seg| &seg.tables) {
+            let cost = Cost::new(*chip, table.num_rows(), cfg).ok()?;
+            peak = peak.max(cost.workspace);
+            retained = retained.checked_add(cost.plan + cost.proof + table.reload_bytes())?;
+        }
+        if rt.budget.available() < retained.checked_add(peak)? {
+            return None;
+        }
+        rt.budget
+            .try_reserve(TRANSCRIPT_BYTES, "statement transcript")
+            .ok()
+    };
+    let permit = overlap();
+    let mut commit = || commit_tables(&mut ir.segments, cfg, rt, digest_bytes);
+    let (mut transcript, commitments) = if permit.is_some() {
+        rayon::join(statement, commit)
+    } else {
+        (statement(), commit())
+    };
+    drop(permit);
+    let Commitments {
+        mut entries,
+        mut plans,
+        largest,
+    } = commitments?;
+    // Replay exactly the order used by the verifier, skipping inactive tables.
+    let tables = ir.segments.iter().flat_map(|seg| {
+        seg.tables
+            .iter()
+            .map(move |(chip, _)| (seg.segment_id, chip))
+    });
+    for ((id, chip), entry) in tables.zip(&entries) {
+        if let Some(entry) = entry {
+            transcript.absorb_u64(id as u64);
+            transcript.absorb_u64(*chip as u64);
+            transcript.absorb_digest(&entry.root);
+        }
     }
     let zeta = transcript.challenge_ext4();
     let alpha = transcript.challenge_ext4();

@@ -638,6 +638,31 @@ fn fused_logup_and_quotient_match_separate_jobs() {
         gz_sum: challenge(9),
     };
     let device = gpu.try_device_deep(&resident, &q, &deep).unwrap();
+    let mut before = Transcript::new(b"deep-fri");
+    let mut after = before.clone();
+    let mut tail = Vec::new();
+    let expected = gpu
+        .try_fri_prefix(&device, shift, &mut before, 3, &mut |small, _, _| {
+            tail = small;
+            vec![rows - 1, 0, 0]
+        })
+        .unwrap();
+    let actual = gpu
+        .try_fri_from(
+            FriInput::Resident(&resident, &q, &deep),
+            shift,
+            &mut after,
+            3,
+            &mut |small, _, _| {
+                assert_eq!(small, tail);
+                vec![rows - 1, 0, 0]
+            },
+        )
+        .unwrap();
+    assert_eq!(expected.roots, actual.roots);
+    assert_eq!(expected.openings, actual.openings);
+    assert_eq!(before.challenge_ext4(), after.challenge_ext4());
+    assert_eq!(gpu.gpu_stats().resident_deep, 1);
     let host: Vec<_> = lde.iter().map(Vec::as_slice).collect();
     deep.columns = &host;
     assert_eq!(device, gpu.try_resident_deep(&resident, &deep).unwrap());
@@ -654,6 +679,20 @@ fn fused_logup_and_quotient_match_separate_jobs() {
         .try_commit_quotient(&resident, &coefficients, &forward, &powers)
         .unwrap();
     assert!(gpu.try_open_quotient(&q, &indices).is_none());
+    // A stale quotient cannot start a new FRI transcript.
+    deep.columns = &[];
+    assert!(
+        gpu.try_fri_from(
+            FriInput::Resident(&resident, &q, &deep),
+            shift,
+            &mut after,
+            3,
+            &mut |_, _, _| unreachable!(),
+        )
+        .is_none()
+    );
+    assert_eq!(before.challenge_ext4(), after.challenge_ext4());
+    assert_eq!(gpu.gpu_stats().resident_deep, 1);
     assert!(gpu.try_open_quotient(&newer, &indices).is_some());
     assert!(gpu.try_open_aux(&resident, &indices).is_some());
     assert_eq!(gpu.gpu_stats().failures, 0);
