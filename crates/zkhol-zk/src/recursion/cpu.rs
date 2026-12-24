@@ -1,7 +1,10 @@
 use super::*;
 use crate::{
     schedule::Cost,
-    stark::{Commitment, Plans, Prepared, StreamMode, prove_prepared},
+    stark::{
+        Commitment, Mask, Oracle, Plans, Prepared, Secrets, StreamMode, prove_prepared,
+        random_mask_seed,
+    },
 };
 use rayon::prelude::*;
 use std::{collections::BTreeMap, sync::Arc};
@@ -24,7 +27,7 @@ fn plan(
     let permit = rt
         .budget
         .try_reserve(cost.plan, "NTT plan and shift powers")?;
-    let p = Arc::new(Plans::new(n, cfg.blowup));
+    let p = Arc::new(Plans::new(n, cfg));
     cache.insert(n, (p.clone(), permit));
     Ok(p)
 }
@@ -36,8 +39,20 @@ struct Entry {
     device: Option<zkhol_backend::engine::ResidentMain>,
     proof: Reservation,
     prefetched: Option<(Vec<Vec<BabyBear>>, Reservation)>,
+    secrets: Option<Secrets>,
+    mask_root: Option<Digest>,
+    hiding: Option<(Oracle, Reservation)>,
 }
 
+impl Entry {
+    fn cached_hiding_bytes(&self) -> u64 {
+        if self.hiding.is_some() {
+            self.cost.hiding
+        } else {
+            0
+        }
+    }
+}
 fn stream_batch_cols(pressure: MemoryPressure) -> usize {
     match pressure {
         MemoryPressure::Normal | MemoryPressure::LimitCache => 4,
@@ -62,6 +77,9 @@ fn evict_for(
     // Evict farthest-in-future cached commitments first (reverse canonical order)
     // so early Phase-2 chips keep their cached main commitments hot.
     for entry in entries.iter_mut().rev().flatten() {
+        if entry.hiding.take().is_some() && rt.budget.available() >= need {
+            return;
+        }
         if entry.cached.take().is_some() && rt.budget.available() >= need {
             return;
         }
@@ -93,6 +111,9 @@ fn evict_tasks_for(
         return;
     }
     for (_, _, _, entry) in tasks.iter_mut().rev() {
+        if entry.hiding.take().is_some() && rt.budget.available() >= need {
+            return;
+        }
         if entry.cached.take().is_some() && rt.budget.available() >= need {
             return;
         }
@@ -134,7 +155,7 @@ fn commit_tables(
     // Check the smallest supported mode against the hard process target.
     for seg in segments.iter() {
         for (chip, table) in &seg.tables {
-            let n = table.num_rows();
+            let n = cfg.trace_rows(table.num_rows());
             let cost = Cost::new(*chip, n, cfg)?;
             let required = cost.workspace.min(cost.aux_streamed).min(cost.streamed);
             if required > rt.budget.max_ram_bytes() {
@@ -151,9 +172,9 @@ fn commit_tables(
         let tables: Vec<_> = segments
             .iter()
             .flat_map(|seg| &seg.tables)
-            .map(|(chip, table)| (*chip, table.num_rows()))
+            .map(|(chip, table)| (*chip, cfg.trace_rows(table.num_rows())))
             .collect();
-        rt.backend.plan_main(&tables)
+        rt.backend.plan_main(&tables, cfg.zero_knowledge)
     } else {
         Vec::new()
     }
@@ -174,7 +195,7 @@ fn commit_tables(
                 entries.push(None);
                 continue;
             }
-            let n = tbl.num_rows();
+            let n = cfg.trace_rows(tbl.num_rows());
             let cost = Cost::new(*chip, n, cfg)?;
             largest = largest.max(cost.workspace);
             let plan_need = if plans.contains_key(&n) { 0 } else { cost.plan };
@@ -190,16 +211,34 @@ fn commit_tables(
                 )
                 && rt.budget.available() >= cost.main + largest + digest_bytes;
             let cols = tbl.all_col_slices().unwrap();
+            let mask_seed = cfg.zero_knowledge.then(random_mask_seed).transpose()?;
             let device = slot.and_then(|slot| {
+                let _permit = if mask_seed.is_some() {
+                    Some(
+                        rt.budget
+                            .try_reserve((n * chip.num_cols()) as u64, "CUDA trace mask")
+                            .ok()?,
+                    )
+                } else {
+                    None
+                };
+                let mask = mask_seed.map(|seed| {
+                    Mask {
+                        seed,
+                        auxiliary: false,
+                    }
+                    .matrix(n, chip.num_cols())
+                });
                 rt.backend
-                    .try_commit_main(slot, &cols, &p.n, &p.lde, &p.powers)
+                    .try_commit_main(slot, &cols, &p.n, &p.lde, &p.powers, mask.as_deref())
             });
             let (root, cached) = if let Some(main) = &device {
                 (main.root, None)
             } else if want_cache {
                 match rt.budget.try_reserve(cost.main, chip.name()) {
                     Ok(permit) => {
-                        let main = p.commit_slices(&cols, rt.backend.as_ref(), None, 1)?;
+                        let main =
+                            p.commit_slices(&cols, mask_seed, rt.backend.as_ref(), None, 1)?;
                         let root = main.tree.root();
                         let keep = matches!(
                             rt.budget.pressure(),
@@ -210,13 +249,19 @@ fn commit_tables(
                     Err(_) => {
                         let _permit = rt.budget.try_reserve(cost.root_only, chip.name())?;
                         let batch = stream_batch_cols(rt.budget.pressure());
-                        (p.commit_root_only(&cols, batch, rt.backend.as_ref()), None)
+                        (
+                            p.commit_root_only(&cols, mask_seed, batch, rt.backend.as_ref()),
+                            None,
+                        )
                     }
                 }
             } else {
                 let batch = stream_batch_cols(pressure);
                 let _permit = rt.budget.try_reserve(cost.root_only, chip.name())?;
-                (p.commit_root_only(&cols, batch, rt.backend.as_ref()), None)
+                (
+                    p.commit_root_only(&cols, mask_seed, batch, rt.backend.as_ref()),
+                    None,
+                )
             };
             entries.push(Some(Entry {
                 root,
@@ -225,6 +270,9 @@ fn commit_tables(
                 device,
                 proof,
                 prefetched: None,
+                secrets: mask_seed.map(Secrets::single),
+                mask_root: None,
+                hiding: None,
             }));
             // Evict optional cached commitments before spilling an active table to SSD.
             if !was_spilled && rt.budget.available() < largest + digest_bytes {
@@ -305,7 +353,8 @@ pub(super) fn prove(
         let mut peak = 0;
         let mut retained = digest_bytes.checked_add(TRANSCRIPT_BYTES)?;
         for (chip, table) in ir.segments.iter().flat_map(|seg| &seg.tables) {
-            let cost = Cost::new(*chip, table.num_rows(), cfg).ok()?;
+            let n = cfg.trace_rows(table.num_rows());
+            let cost = Cost::new(*chip, n, cfg).ok()?;
             peak = peak.max(cost.workspace);
             retained = retained.checked_add(cost.plan + cost.proof + table.reload_bytes())?;
         }
@@ -329,17 +378,67 @@ pub(super) fn prove(
         mut plans,
         largest,
     } = commitments?;
+    let mut domains = [0; ChipKind::ALL.len()];
+    for ((kind, table), entry) in ir.segments[0].tables.iter().zip(&entries) {
+        if entry.is_some() {
+            if domains[*kind as usize] != 0 {
+                return Err(invalid_layout());
+            }
+            domains[*kind as usize] = table.num_rows();
+        }
+    }
+    if domains != ir.statement.table_domains
+        || (ir.segments.len() == 2 && entries.last().is_none_or(Option::is_none))
+    {
+        return Err(invalid_layout());
+    }
+    // Adjacent tables share an edge seed. The edge contributions cancel
+    // around the cycle, including across unequal domains.
+    if cfg.zero_knowledge {
+        let mut prev = entries
+            .iter()
+            .rev()
+            .flatten()
+            .find_map(|e| e.secrets.map(|s| s.seed));
+        for entry in entries.iter_mut().flatten() {
+            if let Some(key) = &mut entry.secrets {
+                key.previous = prev.unwrap();
+                prev = Some(key.seed);
+            }
+        }
+    }
     // Replay exactly the order used by the verifier, skipping inactive tables.
     let tables = ir.segments.iter().flat_map(|seg| {
         seg.tables
             .iter()
-            .map(move |(chip, _)| (seg.segment_id, chip))
+            .map(move |(chip, table)| (seg.segment_id, chip, cfg.trace_rows(table.num_rows())))
     });
-    for ((id, chip), entry) in tables.zip(&entries) {
-        if let Some(entry) = entry {
+    for (i, (id, chip, n)) in tables.enumerate() {
+        if let Some(entry) = &entries[i] {
+            if let Some(key) = entry.secrets {
+                let cost = entry.cost;
+                let plan_need = if plans.contains_key(&n) { 0 } else { cost.plan };
+                let scratch = cost.hiding;
+                evict_for(&mut entries, &mut plans, rt, scratch + plan_need, Some(n));
+                let mut permit = rt.budget.try_reserve(scratch, "hiding commitment")?;
+                let p = plan(&mut plans, rt, n, cost, cfg)?;
+                let mask = Oracle::new(&p, key, rt.backend.as_ref());
+                let entry = entries[i].as_mut().unwrap();
+                entry.mask_root = Some(mask.tree.root());
+                if rt.budget.pressure() == MemoryPressure::Normal
+                    && rt.budget.available() >= largest + digest_bytes
+                {
+                    permit.mark_resident();
+                    entry.hiding = Some((mask, permit));
+                }
+            }
+            let entry = entries[i].as_ref().unwrap();
             transcript.absorb_u64(id as u64);
             transcript.absorb_u64(*chip as u64);
             transcript.absorb_digest(&entry.root);
+            if let Some(root) = &entry.mask_root {
+                transcript.absorb_digest(root);
+            }
         }
     }
     let zeta = transcript.challenge_ext4();
@@ -377,8 +476,9 @@ pub(super) fn prove(
         } else {
             1
         };
-        let first_n = tasks[0].2.num_rows();
+        let first_n = cfg.trace_rows(tasks[0].2.num_rows());
         let first_need = tasks[0].3.cost.workspace
+            - tasks[0].3.cached_hiding_bytes()
             - if tasks[0].3.cached.is_some() {
                 tasks[0].3.cost.main
             } else {
@@ -395,10 +495,11 @@ pub(super) fn prove(
             evict_tasks_for(&mut tasks[1..], &mut plans, rt, first_need, Some(first_n));
         }
         for (_, kind, table, entry) in tasks.iter_mut().take(limit) {
-            let n = table.num_rows();
+            let n = cfg.trace_rows(table.num_rows());
             let cost = entry.cost;
             let plan_need = if plans.contains_key(&n) { 0 } else { cost.plan };
-            let need = cost.workspace - if entry.cached.is_some() { cost.main } else { 0 };
+            let hidden = entry.cached_hiding_bytes();
+            let need = cost.workspace - hidden - if entry.cached.is_some() { cost.main } else { 0 };
             if !batch.is_empty()
                 && (n >= 2048 || rt.budget.available() < need + plan_need + table.reload_bytes())
             {
@@ -408,26 +509,27 @@ pub(super) fn prove(
                 table.reload_from_ssd(&rt.ssd)?;
             }
             let p = plan(&mut plans, rt, n, cost, cfg)?;
-            let aux_need = cost.aux_streamed - if entry.cached.is_some() { cost.main } else { 0 };
+            let aux_need =
+                cost.aux_streamed - hidden - if entry.cached.is_some() { cost.main } else { 0 };
             let stream_cols = stream_batch_cols(rt.budget.pressure());
             let (permit, mode) = match rt.budget.try_reserve(need, kind.name()) {
                 Ok(permit) => (permit, StreamMode::None),
                 Err(_) if !batch.is_empty() => break,
                 Err(_) if aux_need < need => match rt.budget.try_reserve(aux_need, kind.name()) {
                     Ok(permit) => (permit, StreamMode::AuxOnly),
-                    Err(_) if cost.streamed < aux_need => {
+                    Err(_) if cost.streamed - hidden < aux_need => {
                         entry.cached = None;
                         (
-                            rt.budget.try_reserve(cost.streamed, kind.name())?,
+                            rt.budget.try_reserve(cost.streamed - hidden, kind.name())?,
                             StreamMode::All,
                         )
                     }
                     Err(e) => return Err(e.into()),
                 },
-                Err(_) if cost.streamed < need => {
+                Err(_) if cost.streamed - hidden < need => {
                     entry.cached = None;
                     (
-                        rt.budget.try_reserve(cost.streamed, kind.name())?,
+                        rt.budget.try_reserve(cost.streamed - hidden, kind.name())?,
                         StreamMode::All,
                     )
                 }
@@ -456,6 +558,12 @@ pub(super) fn prove(
             });
             let cached = main.is_some();
             let cols = table.all_col_slices().unwrap();
+            let (cached_mask, _mask_permit) = entry.hiding.take().unzip();
+            let oracle = cached_mask.or_else(|| {
+                entry
+                    .secrets
+                    .map(|key| Oracle::new(&p, key, rt.backend.as_ref()))
+            });
             let proof = prove_prepared(
                 *kind,
                 &cols,
@@ -466,6 +574,7 @@ pub(super) fn prove(
                 cfg,
                 rt.backend.as_ref(),
                 &p,
+                oracle,
                 main,
                 // The active workspace permit now covers the digest columns.
                 entry.prefetched.take().map(|(cols, _permit)| cols),
@@ -474,7 +583,9 @@ pub(super) fn prove(
                 (mode != StreamMode::None).then_some(&rt.ssd),
                 stream_cols,
             )?;
-            if proof.main_root != entry.root {
+            if proof.main_root != entry.root
+                || proof.hiding.as_ref().map(|h| h.root) != entry.mask_root
+            {
                 return Err(StarkError::VerificationFailed(
                     "main commitment changed during proving".into(),
                 ));
@@ -512,6 +623,7 @@ pub(super) fn prove(
             && !table.is_spilled()
             && kind.num_aux_digests() != 0
             && table.num_rows() >= 2048
+            && table.num_rows() == cfg.trace_rows(table.num_rows())
             && let Some(permit) = {
                 let bytes = (table.num_rows() * kind.num_aux_digests() * 16) as u64;
                 (rt.budget.available() >= entry.cost.workspace + entry.cost.plan + bytes)

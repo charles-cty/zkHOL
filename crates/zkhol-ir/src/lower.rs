@@ -19,9 +19,7 @@ use zkhol_hol::{
 };
 use zkhol_store::{MemoryBudget, SoaTable, SsdError, SsdStreamStore};
 
-/// Split the last partial proof table at most once. A separate STARK
-/// costs openings and verification, so require at least 8192 saved rows.
-/// The scheduler uses this same count to budget the additional proof.
+/// Split the last partial IR table once if this saves at least 8192 padded rows.
 pub fn proof_segment_count(steps: usize, cap: usize) -> usize {
     let cap = cap.max(1);
     let count = steps.div_ceil(cap).max(1);
@@ -148,8 +146,24 @@ fn build_hyp_table(
 }
 
 impl PublicStatement {
-    /// Derive an approval document without generating witnesses for the STARK.
+    /// Derive the public statement and the logical table dimensions.
+    /// Use `try_lower` for a custom budget and fallible allocation.
     pub fn from_kernel(
+        kernel: &HolKernel,
+        compute_traces: &[ComputeTrace],
+        exported: &[(String, ThmId)],
+    ) -> Self {
+        RelationalIrProgram::lower(
+            kernel,
+            compute_traces,
+            exported,
+            Self::MAX_TABLE_ROWS,
+            MemoryBudget::default_cpu(),
+        )
+        .statement
+    }
+
+    fn declarations(
         kernel: &HolKernel,
         compute_traces: &[ComputeTrace],
         exported: &[(String, ThmId)],
@@ -176,6 +190,7 @@ impl PublicStatement {
             })
             .collect();
         Self {
+            table_domains: [0; ChipKind::ALL.len()],
             theory: crate::theory::Theory::from_kernel(kernel),
             semantics: crate::semantics::PublicSemantics::new(kernel, compute_traces),
             exported_theorems,
@@ -234,7 +249,7 @@ impl RelationalIrProgram {
         let exported_set: HashSet<u32> = exported.iter().map(|(_, tid)| tid.raw()).collect();
 
         let mut dag = dag::Dag::default();
-        let statement = PublicStatement::from_kernel(kernel, compute_traces, exported);
+        let mut statement = PublicStatement::declarations(kernel, compute_traces, exported);
         let normalized = statement.semantics.binary_kernel(kernel);
         let kernel = normalized.as_ref().unwrap_or(kernel);
         let sharing = kernel.terms.inst_sharing();
@@ -549,7 +564,7 @@ impl RelationalIrProgram {
         // Pass 2: Materialize the 9 SoA tables across topological segments.
         // ---------------------------------------------------------------------
         let total_steps = kernel.steps().len();
-        let seg_cap = max_segment_rows.max(1);
+        let seg_cap = max_segment_rows.clamp(1, PublicStatement::MAX_TABLE_ROWS);
         let num_segments = proof_segment_count(total_steps, seg_cap);
 
         let _metadata = budget.try_reserve(
@@ -1097,6 +1112,13 @@ impl RelationalIrProgram {
             segments[0].tables.push((kind, table));
         }
         crate::semantics::plan(&mut segments[0], extra.reads);
+        for (chip, table) in &segments[0].tables {
+            if *chip == ChipKind::ProofRuleTable {
+                statement.table_domains[*chip as usize] = statement.rule_domain();
+            } else if table.col_slice(0).unwrap().iter().any(|v| !v.is_zero()) {
+                statement.table_domains[*chip as usize] = table.num_rows();
+            }
+        }
         Ok(Self {
             segments,
             statement,

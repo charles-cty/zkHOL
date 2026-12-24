@@ -3,15 +3,17 @@ name = "zkhol-zk"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Lookup-centric multi-table BabyBear STARK prover/verifier (LogUp + FRI + recursive binary-tree aggregation) for zkHOL"
+description = "Lookup-centric multi-table BabyBear STARK prover/verifier (LogUp + FRI + segment commitments) for zkHOL"
 
 [features]
 default = ["prover"]
 cuda = ["prover", "zkhol-backend/cuda"]
-prover = ["dep:zkhol-backend", "dep:rayon", "dep:zkhol-store", "zkhol-ir/lowering"]
+prover = ["dep:getrandom", "dep:blake3", "dep:zkhol-backend", "dep:rayon", "dep:zkhol-store", "zkhol-ir/lowering"]
 
 [dependencies]
 rayon = { workspace = true, optional = true }
+getrandom = { workspace = true, optional = true }
+blake3 = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

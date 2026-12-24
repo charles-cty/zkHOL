@@ -28,12 +28,6 @@ fn pinned_verification_is_explicit_and_fails_closed() {
         "(axiom t \"A\" (const T bool)) (export t)",
     )
     .unwrap();
-    run(
-        d,
-        &["prove", "local.holp", "--require-zk", "-o", "private.zkhol"],
-        false,
-    );
-    assert!(!d.join("private.zkhol").exists());
     let review = run(
         d,
         &[
@@ -86,18 +80,6 @@ fn pinned_verification_is_explicit_and_fails_closed() {
         &[
             "verify",
             "out.zkhol",
-            "--allow-axioms",
-            "--statement",
-            "expected.json",
-        ],
-        true,
-    );
-    run(
-        d,
-        &[
-            "verify",
-            "out.zkhol",
-            "--allow-axioms",
             "--statement",
             "expected.json",
             "--require-zk",
@@ -109,7 +91,6 @@ fn pinned_verification_is_explicit_and_fails_closed() {
         &[
             "verify",
             "out.zkhol",
-            "--allow-axioms",
             "--statement",
             "expected.json",
             "--min-queries",
@@ -134,13 +115,7 @@ fn pinned_verification_is_explicit_and_fails_closed() {
     );
     run(
         d,
-        &[
-            "verify",
-            "out.zkhol",
-            "--allow-axioms",
-            "--statement",
-            "expected.json",
-        ],
+        &["verify", "out.zkhol", "--statement", "expected.json"],
         false,
     );
     let mut bytes = fs::read(d.join("out.zkhol")).unwrap();
@@ -235,7 +210,7 @@ fn hol_light_policy_checks_axiom_statements_and_names() {
                 "--statement",
                 "statement.json",
                 "--hol-light-axioms",
-                "--allow-axioms",
+                "--deny-axioms",
             ],
             false,
         );
@@ -315,4 +290,47 @@ fn review_file_uses_compact_json_at_the_wire_limit() {
     statement.exported_theorems[0].pretty.push('x');
     assert!(zkhol_verifier::statement_json(&statement, true).is_err());
     assert!(zkhol_verifier::statement_json(&statement, false).is_err());
+}
+
+#[test]
+fn zk_profile_binds_padded_compute_tables_and_the_pinned_statement() {
+    let dir = tempdir().unwrap();
+    let d = dir.path();
+    fs::write(d.join("input.holp"), "(refl t (var x num)) (export t)").unwrap();
+    let input = ["prove", "input.holp", "--compute", "fib:10"];
+    run(d, &[&input[..], &["--statement-only"]].concat(), true);
+    run(
+        d,
+        &[
+            &input[..],
+            &["--queries", "32", "--max-segment-rows", "1", "--require-zk"],
+        ]
+        .concat(),
+        true,
+    );
+    let verify = [
+        "verify",
+        "proof.zkhol",
+        "--statement",
+        "statement.json",
+        "--require-zk",
+    ];
+    run(d, &verify, true);
+    run(d, &[&verify[..], &["--min-queries", "33"]].concat(), false);
+    let proof = zkhol_verifier::decode(&fs::read(d.join("proof.zkhol")).unwrap()).unwrap();
+    assert!(proof.fri_cfg.zero_knowledge);
+    assert_eq!(proof.tree.num_leaves(), 1);
+    let zkhol_zk::AggregationTree::Leaf(seg) = proof.tree else {
+        panic!()
+    };
+    assert!(
+        seg.chip_proofs
+            .iter()
+            .all(|cp| cp.hiding.is_some() && cp.domain_size >= 512)
+    );
+    assert!(
+        seg.chip_proofs
+            .iter()
+            .any(|cp| cp.chip == zkhol_ir::ChipKind::ByteTable)
+    );
 }

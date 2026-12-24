@@ -177,7 +177,7 @@ pub(super) fn select(
 
 // Resident commitments return only the root to the host.
 #[derive(Clone, Copy, PartialEq)]
-enum Output {
+enum Output<'a> {
     Columns,
     Tree,
     Root,
@@ -189,6 +189,7 @@ enum Output {
         id: u64,
         offset: usize,
         pool_words: usize,
+        mask: Option<&'a [F]>,
     },
 }
 
@@ -437,7 +438,7 @@ impl CudaBackend {
         inverse: Option<&NttPlan>,
         forward: &NttPlan,
         powers: &[F],
-        output: Output,
+        output: Output<'_>,
     ) -> Option<EncodedMatrix> {
         if forward.n < MIN_ROWS
             || !self.fits(
@@ -480,13 +481,17 @@ impl CudaBackend {
         forward: &NttPlan,
         powers: &[F],
         coefficients: Option<&mut [Vec<F>]>,
-        output: Output,
+        output: Output<'_>,
     ) -> Option<EncodedMatrix> {
-        let n = powers.len();
+        let n = inverse.map_or(powers.len(), |plan| plan.n);
+        if powers.len() < n {
+            return None;
+        }
         let rows = forward.n;
         let width = input.len();
         let tree = output != Output::Columns;
-        assert!(n.is_power_of_two() && rows.is_power_of_two() && n <= rows);
+        assert!(n > 0 && rows.is_power_of_two() && n <= rows);
+        assert!(inverse.is_none() || n.is_power_of_two());
         assert!(input.iter().all(|c| c.len() == n));
         if width == 0 || rows < MIN_ROWS || !self.fits(rows, width + if tree { 16 } else { 1 }) {
             return None;
@@ -530,8 +535,12 @@ impl CudaBackend {
             id,
             offset,
             pool_words,
+            mask,
         } = output
         {
+            if let Some(values) = mask {
+                batch.mask = values.as_ptr().cast();
+            }
             batch.main_id = id;
             batch.offset = offset;
             batch.pool_words = pool_words;
@@ -573,7 +582,13 @@ impl CudaBackend {
         40 * rows + 256 * (1 + 8 * depth * (depth + 2))
     }
 
-    fn aux_offset(&self, chip: ChipKind, n: usize, rows: usize, cached: bool) -> Option<usize> {
+    fn aux_offset(
+        &self,
+        chip: ChipKind,
+        coeffs: usize,
+        rows: usize,
+        cached: bool,
+    ) -> Option<usize> {
         if rows > 1 << 27 {
             return None;
         }
@@ -581,14 +596,14 @@ impl CudaBackend {
         // Before DEEP the workspace must fit a quotient commitment and the
         // larger OOD reduction. FRI may overwrite main, but not aux or its tree.
         let main = chip.num_cols();
-        let groups = n.div_ceil(128);
-        let reduction = (main * (n + 8 * groups)).max(width * 16 * groups);
+        let groups = coeffs.div_ceil(128);
+        let reduction = (main * (coeffs + 8 * groups)).max(width * 16 * groups);
         let fri = Self::fri_words(rows);
         // Keep the quotient across FRI only if the pool fits both trees.
         // Otherwise the conventional quotient path can reuse FRI scratch.
         let upload = if cached { 0 } else { main * rows };
         let full = upload + 28 * rows + fri.max(reduction);
-        let tail = width * n + (width + 16) * rows;
+        let tail = width * coeffs + (width + 16) * rows;
         if self.fits(rows, (full + tail).div_ceil(rows)) {
             return Some(full);
         }
@@ -790,6 +805,11 @@ impl CudaBackend {
             columns: columns.as_ptr(),
             points: b.points.as_ptr().cast(),
             weights: b.weights.as_ptr().cast(),
+            additive: match b.additive {
+                None => ptr::null(),
+                Some(values) if values.len() == n => values.as_ptr().cast(),
+                Some(_) => return None,
+            },
             out: ptr::null_mut(),
             params: [b.z, b.gz, b.z_sum, b.gz_sum],
         })
@@ -922,7 +942,7 @@ impl ComputeBackend for CudaBackend {
             .then_some(total)
     }
 
-    fn plan_main(&self, tables: &[(ChipKind, usize)]) -> Vec<Option<MainSlot>> {
+    fn plan_main(&self, tables: &[(ChipKind, usize)], masked: bool) -> Vec<Option<MainSlot>> {
         let mut slots: Vec<_> = tables.iter().map(|_| None).collect();
         let limit = (self.budget.max_vram_bytes() / 4) as usize;
         // Leave the bottom of the pool free for phase-one transforms.
@@ -941,11 +961,12 @@ impl ComputeBackend for CudaBackend {
                 continue;
             }
             let rows = 4 * n;
-            let Some(offset) = self.aux_offset(chip, n, rows, true) else {
+            let coeffs = n + if masked { n / 4 } else { 0 };
+            let Some(offset) = self.aux_offset(chip, coeffs, rows, true) else {
                 continue;
             };
-            let scratch = offset + (chip.num_aux_cols() + 16) * rows + chip.num_aux_cols() * n;
-            let words = (chip.num_cols() + 16) * rows + 2 * chip.num_cols() * n;
+            let scratch = offset + (chip.num_aux_cols() + 16) * rows + chip.num_aux_cols() * coeffs;
+            let words = (chip.num_cols() + 16) * rows + chip.num_cols() * (n + coeffs);
             let start = cursor.max(scratch);
             if start.saturating_add(words) <= limit {
                 slots[i] = Some(MainSlot {
@@ -975,6 +996,7 @@ impl ComputeBackend for CudaBackend {
         inverse: &NttPlan,
         forward: &NttPlan,
         powers: &[F],
+        mask: Option<&[F]>,
     ) -> Option<ResidentMain> {
         let MainSlot {
             chip,
@@ -983,7 +1005,8 @@ impl ComputeBackend for CudaBackend {
             pool_words,
         } = slot;
         if inverse.n != rows / 4
-            || powers.len() != inverse.n
+            || powers.len() != inverse.n + if mask.is_some() { inverse.n / 4 } else { 0 }
+            || mask.is_some_and(|values| values.len() != chip.num_cols() * (inverse.n / 4))
             || forward.n != rows
             || cols.len() != chip.num_cols()
             || cols.iter().any(|c| c.len() != inverse.n)
@@ -1002,6 +1025,7 @@ impl ComputeBackend for CudaBackend {
                 id,
                 offset,
                 pool_words,
+                mask,
             },
         )?;
         Some(ResidentMain {
@@ -1019,6 +1043,7 @@ impl ComputeBackend for CudaBackend {
         inverse: &NttPlan,
         forward: &NttPlan,
         powers: &[F],
+        mask: Option<&[F]>,
     ) -> Option<(ResidentAux, Ext4)> {
         let n = inverse.n;
         let rows = forward.n;
@@ -1029,7 +1054,8 @@ impl ComputeBackend for CudaBackend {
             || !n.is_power_of_two()
             || b.main.len() != chip.num_cols()
             || b.digests.len() != chip.num_aux_digests() * 4
-            || powers.len() != n
+            || powers.len() != n + if mask.is_some() { n / 4 } else { 0 }
+            || mask.is_some_and(|values| values.len() != width * (n / 4))
             || b.main.iter().any(|c| c.len() != n)
             || b.digests.iter().any(|c| c.len() != n)
         {
@@ -1039,7 +1065,7 @@ impl ComputeBackend for CudaBackend {
             return None;
         }
         let main_id = main.map_or(0, |m| m.id);
-        let offset = self.aux_offset(chip, n, rows, main.is_some())?;
+        let offset = self.aux_offset(chip, powers.len(), rows, main.is_some())?;
         if offset < n * width {
             return None;
         }
@@ -1074,6 +1100,7 @@ impl ComputeBackend for CudaBackend {
             rows,
             offset,
             aux_id: id,
+            mask: mask.map_or(ptr::null(), |v| v.as_ptr().cast()),
             tree: 2,
             digests: root.as_mut_ptr().cast(),
             inverse: inv.as_ptr(),
@@ -1110,6 +1137,7 @@ impl ComputeBackend for CudaBackend {
         let rows = forward.n;
         if rows < RESIDENT_ROWS
             || inverse.n.checked_mul(4)? != rows
+            || powers.len() != inverse.n
             || cols.len() != chip.num_aux_cols()
         {
             return None;
@@ -1286,10 +1314,10 @@ impl ComputeBackend for CudaBackend {
         powers: &[F],
     ) -> Option<ResidentQuotient> {
         let rows = aux.rows;
-        let n = rows / 4;
+        let n = powers.len();
         if cols.len() != 12
             || rows != forward.n
-            || powers.len() != n
+            || (n != rows / 4 && n != rows / 4 + rows / 16)
             || cols.iter().any(|c| c.len() != n)
         {
             return None;

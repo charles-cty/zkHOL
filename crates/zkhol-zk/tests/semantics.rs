@@ -14,6 +14,7 @@ fn config() -> FriConfig {
     FriConfig {
         blowup: 4,
         num_queries: 8,
+        ..FriConfig::default()
     }
 }
 fn change(ir: &mut RelationalIrProgram, k: K, col: usize, delta: F) {

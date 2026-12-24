@@ -163,6 +163,8 @@ pub struct Challenges {
 
 /// Columns before common occur in both DEEP numerators.
 pub struct DeepBatch<'a> {
+    /// Optional additive polynomial on the same domain as the DEEP values.
+    pub additive: Option<&'a [Ext4]>,
     pub lease: Option<&'a TraceLease<'a>>,
     pub columns: &'a [&'a [BabyBear]],
     pub common: usize,
@@ -245,7 +247,7 @@ pub trait ComputeBackend: Send + Sync {
     }
 
     /// Plan optional main storage in canonical order. An empty plan disables caching.
-    fn plan_main(&self, _tables: &[(ChipKind, usize)]) -> Vec<Option<MainSlot>> {
+    fn plan_main(&self, _tables: &[(ChipKind, usize)], _masked: bool) -> Vec<Option<MainSlot>> {
         Vec::new()
     }
 
@@ -256,6 +258,7 @@ pub trait ComputeBackend: Send + Sync {
         _inverse: &NttPlan,
         _forward: &NttPlan,
         _powers: &[BabyBear],
+        _mask: Option<&[BabyBear]>,
     ) -> Option<ResidentMain> {
         None
     }
@@ -280,6 +283,7 @@ pub trait ComputeBackend: Send + Sync {
         _inverse: &NttPlan,
         _forward: &NttPlan,
         _powers: &[BabyBear],
+        _mask: Option<&[BabyBear]>,
     ) -> Option<(ResidentAux, Ext4)> {
         None
     }

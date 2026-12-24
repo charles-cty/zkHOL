@@ -1,4 +1,4 @@
-//! v5 transparent wire format and application policy. The verifier-only build
+//! STARK wire format and application policy. The verifier-only build
 //! has no compute backend, GPU probe, witness builder or STARK prover entry point.
 use anyhow::{Context, Result, ensure};
 use bincode::Options;
@@ -19,7 +19,7 @@ mod axioms;
 mod hol_light;
 pub use axioms::print_axioms;
 
-const MAGIC: &[u8] = b"zkHOL\x05TRANSPARENT\0";
+const MAGIC: &[u8] = b"zkHOL\x07STARK\0";
 const MAX_FILE: usize = 256 << 20;
 const MAX_STATEMENT: usize = 16 << 20;
 
@@ -62,7 +62,7 @@ pub fn encode(proof: &ZkHolProof) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-// Stop writing as soon as either representation exceeds the v5 limit.
+// Stop writing as soon as either representation exceeds the limit.
 // Large expanded terms can use more space for indentation than for data.
 #[derive(Default)]
 struct StatementBuffer(Vec<u8>);
@@ -81,7 +81,7 @@ impl std::io::Write for StatementBuffer {
     }
 }
 
-/// Produce JSON that the independent v5 reader can load. Prefer indentation
+/// Produce JSON that the independent reader can load. Prefer indentation
 /// for review files. Proofs always use the compact representation.
 pub fn statement_json(statement: &PublicStatement, pretty: bool) -> Result<Vec<u8>> {
     let mut out = StatementBuffer::default();
@@ -93,10 +93,9 @@ pub fn statement_json(statement: &PublicStatement, pretty: bool) -> Result<Vec<u
     }
     if out.0.is_empty() {
         serde_json::to_writer(&mut out, statement)
-            .context("cannot encode statement within the v5 size limit")?;
+            .context("cannot encode statement within the size limit")?;
     }
-    serde_json::from_slice::<PublicStatement>(&out.0)
-        .context("statement exceeds v5 nesting limit")?;
+    serde_json::from_slice::<PublicStatement>(&out.0).context("statement exceeds nesting limit")?;
     Ok(out.0)
 }
 
@@ -108,7 +107,7 @@ pub fn encode_into(proof: &ZkHolProof, mut out: impl std::io::Write) -> Result<u
     let body = (&proof.fri_cfg, proof.root_digest, leaves);
     let header = MAGIC.len() + 4 + statement.len();
     let size = codec().serialized_size(&body)? as usize;
-    ensure!(size <= MAX_FILE - header, "proof exceeds v5 size limit");
+    ensure!(size <= MAX_FILE - header, "proof exceeds size limit");
     out.write_all(MAGIC)?;
     out.write_all(&(statement.len() as u32).to_le_bytes())?;
     out.write_all(&statement)?;
@@ -121,7 +120,7 @@ pub fn decode(bytes: &[u8]) -> Result<ZkHolProof> {
     ensure!(bytes.len() <= MAX_FILE, "proof too large");
     let bytes = bytes
         .strip_prefix(MAGIC)
-        .context("expected a v5 transparent proof; regenerate legacy artifacts")?;
+        .context("invalid zkHOL proof header")?;
     let (size, bytes) = bytes
         .split_first_chunk::<4>()
         .context("missing statement size")?;
@@ -145,7 +144,7 @@ pub fn decode(bytes: &[u8]) -> Result<ZkHolProof> {
 
 #[derive(Clone, Debug, Args)]
 pub struct VerifyArgs {
-    /// v5 transparent artifact.
+    /// Proof file.
     pub proof: PathBuf,
     /// Exact statement generated from an independently trusted source.
     #[arg(
@@ -158,18 +157,15 @@ pub struct VerifyArgs {
     #[arg(long)]
     pub embedded: bool,
     /// Require an empty axiom list.
-    #[arg(long, conflicts_with_all = ["allow_axioms", "hol_light_axioms"])]
+    #[arg(long, conflicts_with = "hol_light_axioms")]
     pub deny_axioms: bool,
-    // Compatibility with scripts that explicitly selected the current default.
-    #[arg(long, hide = true)]
-    pub allow_axioms: bool,
     /// Permit only the exact ETA_AX, SELECT_AX and INFINITY_AX in a pinned statement.
-    #[arg(long, requires = "statement", conflicts_with_all = ["allow_axioms", "embedded"])]
+    #[arg(long, requires = "statement", conflicts_with = "embedded")]
     pub hol_light_axioms: bool,
     /// Do not admit any CV computations.
     #[arg(long)]
     pub deny_compute: bool,
-    /// Demand witness privacy. v5 transparent proofs do not satisfy this.
+    /// Require the ZK profile and verify its hiding commitments.
     #[arg(long)]
     pub require_zk: bool,
     /// Local FRI query floor (the file cannot relax this policy).
@@ -179,10 +175,6 @@ pub struct VerifyArgs {
 
 impl VerifyArgs {
     pub fn verify(&self) -> Result<PublicStatement> {
-        ensure!(
-            !self.require_zk,
-            "v5 is transparent, not zero-knowledge; privacy was required"
-        );
         ensure!(
             self.statement.is_some() != self.embedded,
             "select --statement or --embedded"
@@ -198,9 +190,7 @@ impl VerifyArgs {
         );
         if self.hol_light_axioms {
             ensure!(
-                self.statement.is_some()
-                    && !self.allow_axioms
-                    && hol_light::allowed(&proof.statement.axioms_used),
+                self.statement.is_some() && hol_light::allowed(&proof.statement.axioms_used),
                 "HOL Light policy requires a pinned statement and only approved HOL Light axioms"
             );
         }
@@ -214,6 +204,10 @@ impl VerifyArgs {
         } else {
             verify_zkhol_proof(&proof)?;
         }
+        ensure!(
+            !self.require_zk || proof.fri_cfg.zero_knowledge,
+            "the proof lacks the required ZK profile"
+        );
         Ok(proof.statement)
     }
     pub fn run(&self) -> Result<()> {
@@ -224,7 +218,7 @@ impl VerifyArgs {
             "VERIFIED against pinned statement"
         };
         println!(
-            "[zkHOL] {label} | transparent v5 | {} steps | {} axioms | {} CV calls",
+            "[zkHOL] {label} | {} steps | {} axioms | {} CV calls",
             statement.total_proof_steps,
             statement.axioms_used.len(),
             statement.semantics.calls.len()

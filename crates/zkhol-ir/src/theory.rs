@@ -327,6 +327,11 @@ impl PublicStatement {
     /// certificates. Approval of this particular theory remains caller policy.
     pub fn validate(&self) -> bool {
         self.total_proof_steps < (1 << 26)
+            && matches!(self.table_domains[crate::ChipKind::ByteTable as usize], 0 | 256)
+            && self.table_domains.iter().all(|&n| {
+                n == 0 || ((8..=Self::MAX_TABLE_ROWS).contains(&n) && n.is_power_of_two())
+            })
+            && self.table_domains[crate::ChipKind::ProofRuleTable as usize] == self.rule_domain()
             && self
                 .semantics
                 .validate(self.total_compute_steps, &self.theory)

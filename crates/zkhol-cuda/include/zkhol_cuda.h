@@ -70,6 +70,8 @@ typedef struct {
     // Main slots share a pre-sized pool with the active chip.
     uint64_t main_id;
     size_t pool_words;
+    // Optional column-major n/4 random coefficients per resident column.
+    const uint32_t* mask;
 } ZkholBatch;
 int zkhol_cuda_batch(ZkholContext* ctx, const ZkholBatch* batch);
 int zkhol_cuda_quotient_commit(ZkholContext*, uint64_t aux_id, uint64_t id, const ZkholBatch*);
@@ -109,6 +111,7 @@ typedef struct {
     const uint32_t* const* columns;
     const uint32_t* points;
     const uint32_t* weights;
+    const uint32_t* additive; // Optional n extension elements.
     uint32_t* out;
     uint32_t params[4][4]; // z, gz, weighted sum at z, weighted sum at gz
     uint64_t aux_id;

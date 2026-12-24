@@ -2,9 +2,11 @@
 
 The zkHOL prover checks formal proofs in higher-order logic (HOL) and produces transparent STARK proofs that a separate, small verifier can easily check. It accepts native HOL+ scripts (`.holp`) and HOL Light proofs in HOLTrace format (`.50`). We plan to support more HOL family theorem provers in the future, including HOL4 and Isabelle/HOL. The prover runs on the CPU and supports GPU acceleration through CUDA. The standalone verifier runs on a CPU.
 
-Instead of mimicking a von Neumann stack or register CPU, zkHOL compiles HOL+ proofs directly into a Typed Relational SSA Proof IR—a content-addressed, DAG-structured, embarrassingly parallel multi-table relational machine verified via BabyBear STARKs + Haböck LogUp + FRI + binary-tree commitments.
+zkHOL compiles derivations into typed relational tables. Its native STARK uses BabyBear arithmetic, LogUp and FRI. It proves at most 18 tables regardless of how many segments the prover uses to build the witness.
 
-**zkHOL is still work-in-progress and does not guarantee zero-knowledge or succinctness currently.** Before you accept a proof, review the [trust model](docs/design/trust-model.md).
+Use `--require-zk` for both proving and verification to select the [zero-knowledge profile](docs/design/zero-knowledge.md). The default public profile can reveal witness data. The ZK profile keeps the statement, step counts, table bounds and CV paths public. The protocol needs independent security review.
+
+Read the [trust model](docs/design/trust-model.md) before you accept a proof.
 
 ## Quick start
 
@@ -24,8 +26,8 @@ target/release/zkhol prove examples/typeclass_monoid.holp --compute fib:15 --sta
 Review the theory, exported theorems, axioms and computation in `expected.json`. Keep the approved file separate from the proof. Use the same input and computation to produce the proof.
 
 ```sh
-target/release/zkhol prove examples/typeclass_monoid.holp --compute fib:15 -o monoid.zkhol
-target/release/zkhol-verify monoid.zkhol --statement expected.json --deny-axioms
+target/release/zkhol prove examples/typeclass_monoid.holp --compute fib:15 --require-zk -o monoid.zkhol
+target/release/zkhol-verify monoid.zkhol --statement expected.json --require-zk --deny-axioms
 ```
 
 The verifier checks the proof against the entire approved statement. With `--deny-axioms`, the verifier rejects any proof that uses axioms.
@@ -41,6 +43,7 @@ The verifier checks the proof against the entire approved statement. With `--den
 | Trace a proof from the kernel to verification | [Architecture](docs/design/architecture.md) |
 | Check inference rules, sorts and definitions | [HOL+ semantics](docs/design/hol-semantics.md) |
 | Inspect table constraints and public inputs | [Algebraic intermediate representation](docs/design/air.md) |
+| Check the hiding protocol and proof size bounds | [Zero knowledge and proof size](docs/design/zero-knowledge.md) |
 | Review assumptions, disclosures and verifier options | [Trust model](docs/design/trust-model.md) |
 
 ## Workspace

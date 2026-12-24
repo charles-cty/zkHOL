@@ -323,6 +323,7 @@ impl Coset<'_> {
                 .collect();
             let (weights, z_sum, gz_sum) = d.linearize();
             if let Some(values) = backend.try_deep(&DeepBatch {
+                additive: None,
                 lease: self.lease,
                 columns: &columns,
                 common: self.main.len() + self.aux.len(),

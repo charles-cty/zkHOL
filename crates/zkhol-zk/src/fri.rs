@@ -1,4 +1,6 @@
-use crate::merkle::{MerkleProof, MerkleTree};
+use crate::merkle::MerkleProof;
+#[cfg(feature = "prover")]
+use crate::merkle::MerkleTree;
 #[cfg(feature = "prover")]
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -10,9 +12,36 @@ use zkhol_field::{BabyBear, Digest, Ext4, Transcript, poseidon2_hash};
 pub struct FriConfig {
     pub blowup: usize,
     pub num_queries: usize,
+    /// Bind all trace, lookup, quotient and FRI masks to the transcript.
+    pub zero_knowledge: bool,
 }
 
 impl FriConfig {
+    pub(crate) fn trace_rows(&self, rows: usize) -> usize {
+        // Main and next-row values at q coset points, two quartic OOD
+        // evaluations, and eight extra coefficients for hidden leaves.
+        rows.max(if self.zero_knowledge {
+            (4 * self.mask_width()).next_power_of_two()
+        } else {
+            8
+        })
+    }
+
+    pub(crate) fn mask_width(&self) -> usize {
+        2 * self.num_queries + 16
+    }
+
+    pub(crate) fn absorb(&self, transcript: &mut Transcript) {
+        transcript.absorb_u64(self.blowup as u64);
+        transcript.absorb_u64(self.num_queries as u64);
+        transcript.absorb_u64(self.zero_knowledge as u64);
+    }
+
+    // With masking, fold a bound of 5n/4 to five coefficients on 16 points.
+    fn tail(&self) -> (usize, usize) {
+        if self.zero_knowledge { (16, 5) } else { (4, 1) }
+    }
+
     /// Wire format limits, not an application security policy.
     pub fn supported(&self) -> bool {
         self.blowup == 4 && (1..=256).contains(&self.num_queries)
@@ -24,32 +53,37 @@ impl Default for FriConfig {
         Self {
             blowup: 4,
             num_queries: 24,
+            zero_knowledge: false,
         }
     }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct FriQueryRound {
-    pub val: Ext4,
-    pub sib_val: Ext4,
-    pub val_proof: MerkleProof,
-    pub sib_proof: MerkleProof,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct FriQueryProof {
-    pub initial_idx: usize,
-    pub rounds: Vec<FriQueryRound>,
+pub struct FriLayer {
+    /// One pair per distinct position in the first half, in increasing order.
+    pub pairs: Vec<[Ext4; 2]>,
+    pub proof: MerkleProof,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FriProof {
-    /// Merkle roots of layers 0 .. num_rounds - 1.
     pub layer_roots: Vec<Digest>,
-    /// Final degree-0 constant polynomial value after `log_n` foldings.
-    pub final_constant: Ext4,
-    /// Query openings verified across every folding layer.
-    pub queries: Vec<FriQueryProof>,
+    /// Coefficients of the final folded polynomial in ascending order.
+    pub final_coeffs: Vec<Ext4>,
+    pub layers: Vec<FriLayer>,
+}
+
+fn layer_indices(queries: &[usize], half: usize) -> Vec<usize> {
+    let mut positions = Vec::with_capacity(2 * queries.len());
+    positions.extend(queries.iter().map(|i| i % half));
+    positions.sort_unstable();
+    positions.dedup();
+    positions.extend_from_within(..);
+    let count = positions.len() / 2;
+    for i in &mut positions[count..] {
+        *i += half;
+    }
+    positions
 }
 
 #[inline]
@@ -57,8 +91,7 @@ fn hash_ext4(v: Ext4) -> Digest {
     poseidon2_hash(&v.0)
 }
 
-/// FRI prover: proves `evals` (on coset `shift * <omega_{n*blowup}>`) is the evaluation of a
-/// polynomial over `F_{p^4}` of degree `< n` (where `n = evals.len() / blowup`).
+/// Prove the configured degree bound over the shifted evaluation domain.
 #[cfg(feature = "prover")]
 pub fn fri_prove(
     evals: Vec<Ext4>,
@@ -69,8 +102,7 @@ pub fn fri_prove(
 ) -> (FriProof, Vec<usize>) {
     let m0 = evals.len();
     assert!(m0.is_power_of_two());
-    assert!(cfg.blowup.is_power_of_two());
-    assert!(m0 >= cfg.blowup);
+    assert!(cfg.supported() && m0 > cfg.tail().0);
     try_prefix(FriInput::Host(&evals), shift, cfg, transcript, backend)
         .unwrap_or_else(|| prove_layers(evals, shift, cfg, transcript, backend, m0))
 }
@@ -99,37 +131,56 @@ pub(crate) fn try_prefix(
         &mut |small, shift, trial| {
             let (proof, indices) =
                 prove_layers(small, shift, cfg, trial, &zkhol_backend::CpuSimdBackend, m0);
-            tail = Some(proof);
+            tail = Some((proof, indices.clone()));
             indices
         },
     )?;
-    let mut proof = tail.expect("resident FRI requires a completed CPU tail");
-    let mut packed = prefix.openings.as_slice();
-    let mut indices = Vec::with_capacity(cfg.num_queries);
-    for query in &mut proof.queries {
-        indices.push(query.initial_idx);
-        let mut rounds = Vec::with_capacity(prefix.roots.len() + query.rounds.len());
-        for r in 0..prefix.roots.len() {
-            let depth = m0.ilog2() as usize - r;
-            let (data, rest) = packed.split_at(1 + 2 * depth);
-            packed = rest;
-            rounds.push(FriQueryRound {
-                val: Ext4(data[0][..4].try_into().unwrap()),
-                sib_val: Ext4(data[0][4..].try_into().unwrap()),
-                val_proof: MerkleProof {
-                    siblings: data[1..=depth].to_vec(),
-                },
-                sib_proof: MerkleProof {
-                    siblings: data[depth + 1..].to_vec(),
-                },
-            });
-        }
-        rounds.append(&mut query.rounds);
-        query.rounds = rounds;
-    }
-    debug_assert!(packed.is_empty());
+    let (mut proof, indices) = tail.expect("resident FRI requires a completed CPU tail");
+    let layers = unpack_prefix(m0, &indices, &prefix);
+    proof.layers.splice(0..0, layers);
     proof.layer_roots.splice(0..0, prefix.roots);
     Some((proof, indices))
+}
+
+#[cfg(feature = "prover")]
+fn unpack_prefix(
+    m0: usize,
+    indices: &[usize],
+    prefix: &zkhol_backend::engine::FriPrefix,
+) -> Vec<FriLayer> {
+    // CUDA returns one full path per sample. Extract only the missing
+    // subtrees, in the same order as a direct host opening.
+    let pitch = prefix.openings.len() / indices.len();
+    let mut offset = 0;
+    let mut layers = Vec::with_capacity(prefix.roots.len());
+    for r in 0..prefix.roots.len() {
+        let n = m0 >> r;
+        let depth = n.ilog2() as usize;
+        let positions = layer_indices(indices, n / 2);
+        let count = positions.len() / 2;
+        let mut slots = vec![0; count];
+        for (q, idx) in indices.iter().enumerate() {
+            let i = positions[..count].binary_search(&(idx % (n / 2))).unwrap();
+            slots[i] = q * pitch + offset;
+        }
+        let pairs = slots
+            .iter()
+            .map(|&slot| {
+                let pair = prefix.openings[slot];
+                [
+                    Ext4(pair[..4].try_into().unwrap()),
+                    Ext4(pair[4..].try_into().unwrap()),
+                ]
+            })
+            .collect();
+        let path = MerkleProof::collect(n, &positions, |i, level| {
+            prefix.openings[slots[i % count] + 1 + (i / count) * depth + level]
+        });
+        layers.push(FriLayer { pairs, proof: path });
+        offset += 1 + 2 * depth;
+    }
+    debug_assert_eq!(pitch, offset);
+    layers
 }
 
 // A tail proof samples in the original domain. Reduction modulo each half
@@ -143,8 +194,8 @@ fn prove_layers(
     backend: &dyn ComputeBackend,
     m0: usize,
 ) -> (FriProof, Vec<usize>) {
-    let n = evals.len() / cfg.blowup;
-    let num_rounds = n.trailing_zeros() as usize;
+    let (tail, width) = cfg.tail();
+    let num_rounds = (evals.len() / tail).ilog2() as usize;
 
     let inv_two = BabyBear::TWO.inv();
 
@@ -217,51 +268,58 @@ fn prove_layers(
         cur_shift = cur_shift.square();
     }
 
-    // Final layer must be constant (all entries equal to `final_constant`)
-    let final_constant = cur[0];
-    transcript.absorb_ext4(final_constant);
-
-    // Sample query indices in `[0, m0)`
-    let mut query_indices = Vec::with_capacity(cfg.num_queries);
-    let mut queries = Vec::with_capacity(cfg.num_queries);
-
-    for _ in 0..cfg.num_queries {
-        let idx0 = transcript.challenge_index(m0);
-        query_indices.push(idx0);
-
-        let mut rounds = Vec::with_capacity(num_rounds);
-        let mut idx = idx0;
-        for r in 0..num_rounds {
-            let m = layers[r].len();
-            let half = m >> 1;
-            let pos = idx % half;
-            let sib = pos + half;
-
-            rounds.push(FriQueryRound {
-                val: layers[r][pos],
-                sib_val: layers[r][sib],
-                val_proof: trees[r].open(pos),
-                sib_proof: trees[r].open(sib),
-            });
-            idx = pos;
+    // Invert the final coset DFT. Only the coefficients below the bound
+    // belong in the proof. The verifier checks the polynomial at each query.
+    let mut final_coeffs = Vec::with_capacity(width);
+    if width == 1 {
+        final_coeffs.push(cur[0]);
+    } else {
+        let omega_inv = BabyBear::two_adic_generator(tail.ilog2() as usize).inv();
+        let scale = BabyBear::new(tail as u32).inv();
+        for k in 0..width {
+            let step = omega_inv.pow(k as u64);
+            let sum = cur
+                .iter()
+                .rev()
+                .fold(Ext4::ZERO, |acc, &v| acc.mul_base(step) + v);
+            final_coeffs.push(sum.mul_base(scale * cur_shift.inv().pow(k as u64)));
         }
-        queries.push(FriQueryProof {
-            initial_idx: idx0,
-            rounds,
-        });
     }
+    for &v in &final_coeffs {
+        transcript.absorb_ext4(v);
+    }
+
+    let query_indices: Vec<_> = (0..cfg.num_queries)
+        .map(|_| transcript.challenge_index(m0))
+        .collect();
+    let layers = layers
+        .into_iter()
+        .zip(trees)
+        .map(|(values, tree)| {
+            let half = values.len() / 2;
+            let indices = layer_indices(&query_indices, half);
+            let pairs = indices[..indices.len() / 2]
+                .iter()
+                .map(|&i| [values[i], values[i + half]])
+                .collect();
+            FriLayer {
+                pairs,
+                proof: tree.open_many(&indices),
+            }
+        })
+        .collect();
 
     (
         FriProof {
             layer_roots,
-            final_constant,
-            queries,
+            final_coeffs,
+            layers,
         },
         query_indices,
     )
 }
 
-/// FRI verifier: verifies all Merkle openings, folding relations, and final degree-0 constant.
+/// FRI verifier: verifies all Merkle openings, folding relations, and final polynomial.
 /// Also returns the verified `(query_idx, layer0_val_at_query_idx)` pairs so the STARK verifier
 /// can bind them directly to the DEEP composition openings!
 pub fn fri_verify(
@@ -271,12 +329,17 @@ pub fn fri_verify(
     cfg: &FriConfig,
     transcript: &mut Transcript,
 ) -> Option<Vec<(usize, Ext4)>> {
-    if !domain_size.is_power_of_two() || domain_size < cfg.blowup {
+    let (tail, width) = cfg.tail();
+    if !cfg.supported()
+        || !domain_size.is_power_of_two()
+        || domain_size <= tail
+        || domain_size > 1 << 27
+        || proof.final_coeffs.len() != width
+    {
         return None;
     }
-    let n = domain_size / cfg.blowup;
-    let num_rounds = n.trailing_zeros() as usize;
-    if proof.layer_roots.len() != num_rounds || proof.queries.len() != cfg.num_queries {
+    let num_rounds = (domain_size / tail).ilog2() as usize;
+    if proof.layer_roots.len() != num_rounds || proof.layers.len() != num_rounds {
         return None;
     }
 
@@ -286,78 +349,63 @@ pub fn fri_verify(
         transcript.absorb_digest(root);
         gammas.push(transcript.challenge_ext4());
     }
-    transcript.absorb_ext4(proof.final_constant);
-
-    let mut verified_layer0 = Vec::with_capacity(cfg.num_queries);
-
-    for q in &proof.queries {
-        let expected_idx0 = transcript.challenge_index(domain_size);
-        if q.initial_idx != expected_idx0 || q.rounds.len() != num_rounds {
-            return None;
-        }
-
-        let mut cur_m = domain_size;
-        let mut cur_shift = shift;
-        let mut idx = expected_idx0;
-        let mut expected_from_prev: Option<Ext4> = None;
-        let mut layer0_val: Option<Ext4> = None;
-
-        for (r, round) in q.rounds.iter().enumerate() {
-            let half = cur_m >> 1;
-            let pos = idx % half;
-            let sib = pos + half;
-
-            // Verify both Merkle authentication paths
-            if !MerkleTree::verify(
-                &proof.layer_roots[r],
-                pos,
-                &hash_ext4(round.val),
-                &round.val_proof,
-            ) {
-                return None;
-            }
-            if !MerkleTree::verify(
-                &proof.layer_roots[r],
-                sib,
-                &hash_ext4(round.sib_val),
-                &round.sib_proof,
-            ) {
-                return None;
-            }
-
-            // Pick the value corresponding to `idx` (pos if idx < half else sib)
-            let actual_at_idx = if idx < half { round.val } else { round.sib_val };
-            if r == 0 {
-                layer0_val = Some(actual_at_idx);
-            }
-            if let Some(exp) = expected_from_prev {
-                if actual_at_idx != exp {
-                    return None;
-                }
-            }
-
-            // Compute folded value for next layer at index `pos`
-            let log_m = cur_m.trailing_zeros() as usize;
-            let omega = BabyBear::two_adic_generator(log_m);
-            let x = cur_shift * omega.pow(pos as u64);
-            let even = (round.val + round.sib_val).mul_base(inv_two);
-            let odd = (round.val - round.sib_val).mul_base(inv_two * x.inv());
-            let folded = even + gammas[r] * odd;
-
-            expected_from_prev = Some(folded);
-            idx = pos;
-            cur_m = half;
-            cur_shift = cur_shift.square();
-        }
-
-        // Check final folded value equals the committed degree-0 constant
-        let final_val = expected_from_prev.unwrap_or(proof.final_constant);
-        if final_val != proof.final_constant {
-            return None;
-        }
-        verified_layer0.push((expected_idx0, layer0_val.unwrap_or(proof.final_constant)));
+    for &v in &proof.final_coeffs {
+        transcript.absorb_ext4(v);
     }
 
+    let queries: Vec<_> = (0..cfg.num_queries)
+        .map(|_| transcript.challenge_index(domain_size))
+        .collect();
+    let mut verified_layer0 = Vec::with_capacity(queries.len());
+    let mut expected = Vec::new();
+    let mut m = domain_size;
+    let mut cur_shift = shift;
+    for (r, layer) in proof.layers.iter().enumerate() {
+        let half = m / 2;
+        let positions = layer_indices(&queries, half);
+        let count = positions.len() / 2;
+        let value = |i: usize| layer.pairs[i % count][i / count];
+        if layer.pairs.len() != count
+            || !layer
+                .proof
+                .verify(&proof.layer_roots[r], m, &positions, |i| {
+                    hash_ext4(value(i))
+                })
+        {
+            return None;
+        }
+        if r == 0 {
+            for &idx in &queries {
+                verified_layer0.push((idx, value(positions.binary_search(&idx).ok()?)));
+            }
+        }
+        for (idx, folded) in expected.drain(..) {
+            if value(positions.binary_search(&idx).ok()?) != folded {
+                return None;
+            }
+        }
+        let omega = BabyBear::two_adic_generator(m.ilog2() as usize);
+        for (&pos, &[left, right]) in positions.iter().zip(&layer.pairs) {
+            let x = cur_shift * omega.pow(pos as u64);
+            let even = (left + right).mul_base(inv_two);
+            let odd = (left - right).mul_base(inv_two * x.inv());
+            expected.push((pos, even + gammas[r] * odd));
+        }
+        cur_shift = cur_shift.square();
+        m = half;
+    }
+    let omega = BabyBear::two_adic_generator(m.ilog2() as usize);
+    for (idx, folded) in expected {
+        let x = cur_shift * omega.pow(idx as u64);
+        let final_val = proof
+            .final_coeffs
+            .iter()
+            .rev()
+            .fold(Ext4::ZERO, |acc, &v| acc.mul_base(x) + v);
+        if folded != final_val {
+            return None;
+        }
+    }
     Some(verified_layer0)
 }
 
@@ -377,6 +425,7 @@ fn cuda_resident_fri_matches_all_cpu_rounds() {
         let config = FriConfig {
             blowup: 4,
             num_queries,
+            ..FriConfig::default()
         };
         let mut cpu = Transcript::new(b"resident-fri");
         let mut gpu = cpu.clone();
@@ -394,4 +443,92 @@ fn cuda_resident_fri_matches_all_cpu_rounds() {
         }
     }
     assert_eq!(rt.backend.gpu_stats().failures, 0);
+}
+
+#[test]
+#[cfg(feature = "prover")]
+fn masked_degree_bound_and_shared_openings() {
+    let cfg = FriConfig {
+        zero_knowledge: true,
+        num_queries: 256,
+        ..FriConfig::default()
+    };
+    let shift = BabyBear::new(31);
+    let size = 1024;
+    let omega = BabyBear::two_adic_generator(10);
+    let prove = |degree| {
+        let values = std::iter::successors(Some(shift), |&x| Some(x * omega))
+            .take(size)
+            .map(|x| Ext4::from_base(x.pow(degree)))
+            .collect();
+        fri_prove(
+            values,
+            shift,
+            &cfg,
+            &mut Transcript::new(b"degree"),
+            &zkhol_backend::CpuSimdBackend,
+        )
+        .0
+    };
+    let verify = |p: &FriProof| fri_verify(p, size, shift, &cfg, &mut Transcript::new(b"degree"));
+    let mut proof = prove(319);
+    assert_eq!(verify(&proof).unwrap().len(), cfg.num_queries);
+    assert!(proof.layers.last().unwrap().pairs.len() <= 16);
+    proof.layers[0]
+        .proof
+        .siblings
+        .push(zkhol_field::ZERO_DIGEST);
+    assert!(verify(&proof).is_none());
+    proof.layers[0].proof.siblings.pop();
+    proof.final_coeffs.pop();
+    assert!(verify(&proof).is_none());
+    assert!(verify(&prove(320)).is_none());
+}
+
+#[cfg(all(test, feature = "prover"))]
+#[test]
+fn packed_device_paths_match_host_multiproofs() {
+    use zkhol_backend::{CpuSimdBackend, engine::FriPrefix};
+    let queries = [17, 31, 5, 5, 33, 63, 16, 32];
+    let mut prefix = FriPrefix {
+        roots: Vec::new(),
+        openings: Vec::new(),
+    };
+    let mut host = Vec::new();
+    let mut packed = vec![Vec::new(); queries.len()];
+    for n in [64, 32, 16] {
+        let values: Vec<_> = (0..n).map(|i| Ext4::from_u32((n + i) as u32)).collect();
+        let leaves: Vec<_> = values.iter().copied().map(hash_ext4).collect();
+        let tree = MerkleTree::build(&leaves, &CpuSimdBackend);
+        prefix.roots.push(tree.root());
+        let indices = layer_indices(&queries, n / 2);
+        let pairs = indices[..indices.len() / 2]
+            .iter()
+            .map(|&i| [values[i], values[i + n / 2]])
+            .collect();
+        host.push(FriLayer {
+            pairs,
+            proof: tree.open_many(&indices),
+        });
+        for (&q, dst) in queries.iter().zip(&mut packed) {
+            let pos = q % (n / 2);
+            let mut pair = zkhol_field::ZERO_DIGEST;
+            pair[..4].copy_from_slice(&values[pos].0);
+            pair[4..].copy_from_slice(&values[pos + n / 2].0);
+            dst.push(pair);
+            for i in [pos, pos + n / 2] {
+                let mut j = n + i;
+                while j > 1 {
+                    dst.push(tree.nodes[j ^ 1]);
+                    j >>= 1;
+                }
+            }
+        }
+    }
+    prefix.openings = packed.into_iter().flatten().collect();
+    let layers = unpack_prefix(64, &queries, &prefix);
+    assert_eq!(
+        serde_json::to_vec(&layers).unwrap(),
+        serde_json::to_vec(&host).unwrap()
+    );
 }

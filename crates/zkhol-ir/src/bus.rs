@@ -110,6 +110,8 @@ pub struct PublicAxiom {
 /// Binds every exported theorem and every axiom relied upon via exact AST hashes `H_zeta`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublicStatement {
+    /// Public padded row bounds in ChipKind order. Zero denotes an absent table.
+    pub table_domains: [usize; crate::ChipKind::ALL.len()],
     pub exported_theorems: Vec<ExportedTheorem>,
     pub axioms_used: Vec<PublicAxiom>,
     pub total_proof_steps: usize,
@@ -119,6 +121,17 @@ pub struct PublicStatement {
 }
 
 impl PublicStatement {
+    /// The BabyBear subgroup has at most 2^27 points. Use a fourfold extension.
+    pub const MAX_TABLE_ROWS: usize = 1 << 25;
+
+    pub(crate) fn rule_domain(&self) -> usize {
+        if self.total_proof_steps == 0 {
+            0
+        } else {
+            self.total_proof_steps.clamp(8, Self::MAX_TABLE_ROWS).next_power_of_two()
+        }
+    }
+
     /// Verifier-side independent computation of the public LogUp boundary sum:
     ///   - For each exported theorem: `-1 / rlc(PublicExport, [H_zeta(hyps_ast), H_zeta(concl_ast)])`
     ///   - For each declared axiom:   `-1 / rlc(PublicAxiom,  [H_zeta(prop_ast)])`

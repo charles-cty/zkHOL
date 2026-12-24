@@ -32,6 +32,7 @@ pub(super) struct Batch {
     pub offset: usize,
     pub main_id: u64,
     pub pool_words: usize,
+    pub mask: *const u32,
 }
 
 pub(super) type Handle = *mut c_void;
@@ -99,6 +100,7 @@ pub(super) struct Deep {
     pub columns: *const *const u32,
     pub points: *const u32,
     pub weights: *const u32,
+    pub additive: *const u32,
     pub out: *mut u32,
     pub params: [Ext4; 4],
     pub aux_id: u64,

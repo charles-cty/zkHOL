@@ -318,6 +318,7 @@ fn extension_field_kernels_match_cpu() {
     let cols: Vec<_> = coeffs.iter().map(Vec::as_slice).collect();
     let weights = [challenge(2), challenge(3), challenge(4), challenge(5)];
     let b = DeepBatch {
+        additive: None,
         lease: None,
         columns: &cols,
         common: 3,
@@ -410,6 +411,7 @@ fn trace_reuse_requires_the_original_columns_and_intact_storage() {
     };
     let deep = |columns: &[&[F]], cache: bool| {
         gpu.try_deep(&DeepBatch {
+            additive: None,
             lease: cache.then_some(&lease),
             columns,
             common,
@@ -585,7 +587,7 @@ fn fused_logup_and_quotient_match_separate_jobs() {
         beta,
     };
     let (resident, sum) = gpu
-        .try_logup_commit(None, &batch, &inverse, &forward, &powers)
+        .try_logup_commit(None, &batch, &inverse, &forward, &powers, None)
         .unwrap();
     assert_eq!(sum, total);
     assert_eq!(resident.root, expected.root);
@@ -627,6 +629,7 @@ fn fused_logup_and_quotient_match_separate_jobs() {
     let common = chip.num_cols() + chip.num_aux_cols();
     let weights: Vec<_> = (0..common + 12).map(|i| challenge(i as u32)).collect();
     let mut deep = DeepBatch {
+        additive: None,
         lease: None,
         columns: &[],
         common,
@@ -741,13 +744,13 @@ fn main_slots_survive_the_barrier_and_reject_stale_generations() {
     let expected = CpuSimdBackend.coset_lde_columns(&input, 4, shift);
     let nodes = CpuSimdBackend.commit_matrix(&expected);
     let tables = [(chip, n), (chip, n)];
-    let mut slots = gpu.plan_main(&tables).into_iter().flatten();
+    let mut slots = gpu.plan_main(&tables, false).into_iter().flatten();
     let first_slot = slots.next().unwrap();
     let second_slot = slots.next().unwrap();
     let required = second_slot.pool_words;
     assert!(first_slot.offset < second_slot.offset);
     let commit = |slot| {
-        gpu.try_commit_main(slot, &input, &inverse, &forward, &powers)
+        gpu.try_commit_main(slot, &input, &inverse, &forward, &powers, None)
             .unwrap()
     };
     let first = commit(first_slot);
@@ -780,7 +783,7 @@ fn main_slots_survive_the_barrier_and_reject_stale_generations() {
     assert!(gpu.try_open_main(&first, &[rows]).is_none());
 
     // Replace just the first slot, preserving the second generation.
-    let replacement = commit(gpu.plan_main(&tables).remove(0).unwrap());
+    let replacement = commit(gpu.plan_main(&tables, false).remove(0).unwrap());
     assert!(gpu.try_open_main(&first, &indices).is_none());
     assert!(gpu.try_evaluate_main(&first, points).is_none());
     assert!(gpu.try_open_main(&second, &indices).is_some());
@@ -792,7 +795,7 @@ fn main_slots_survive_the_barrier_and_reject_stale_generations() {
 
     // The plan must fall back per table when the last slot does not fit.
     gpu.budget = MemoryBudget::new(1 << 30, (required * 4 - 4) as u64);
-    let plan = gpu.plan_main(&tables);
+    let plan = gpu.plan_main(&tables, false);
     assert!(plan[0].is_some() && plan[1].is_none());
     assert!(plan[0].as_ref().unwrap().pool_words < required);
 }
@@ -894,7 +897,7 @@ fn resident_quotient_checks_the_degree_and_expires_before_openings() {
             beta: challenge(3),
         };
         let (aux, sum) = gpu
-            .try_logup_commit(None, &logup, &inverse, &forward, &powers)
+            .try_logup_commit(None, &logup, &inverse, &forward, &powers, None)
             .unwrap();
         let challenges = crate::Challenges {
             claimed_sum: sum,
@@ -935,7 +938,7 @@ fn resident_quotient_checks_the_degree_and_expires_before_openings() {
         let capacity = (CudaBackend::fri_words(rows) + tail).div_ceil(rows) * rows;
         tight.budget = MemoryBudget::new(1 << 30, (capacity * 4) as u64);
         let (small, _) = tight
-            .try_logup_commit(None, &logup, &inverse, &forward, &powers)
+            .try_logup_commit(None, &logup, &inverse, &forward, &powers, None)
             .unwrap();
         assert!(
             tight

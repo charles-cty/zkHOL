@@ -50,14 +50,14 @@ enum Command {
         /// Process RAM target in MiB. Defaults to detected safe headroom.
         #[arg(long)]
         ram_budget_mb: Option<u64>,
-        /// Maximum proof steps per topological DAG segment.
+        /// Maximum proof steps per lowering segment.
         #[arg(long, default_value_t = 1 << 25)]
         max_segment_rows: usize,
         /// Number of FRI queries.
         #[arg(long, default_value_t = 24)]
         queries: usize,
-        /// Abort before reading the source if the protocol cannot protect witnesses.
-        #[arg(long)]
+        /// Hide the private trace. Table bounds, step counts and CV paths stay public.
+        #[arg(long, conflicts_with = "statement_only")]
         require_zk: bool,
         /// Write a reviewable JSON statement to -o instead of generating a proof.
         #[arg(long)]
@@ -89,7 +89,7 @@ enum Command {
         /// Process RAM target in MiB. Defaults to detected safe headroom.
         #[arg(long)]
         ram_budget_mb: Option<u64>,
-        /// Max proof steps per segment (exercises recursive binary aggregation).
+        /// Maximum proof steps per lowering segment.
         #[arg(long, default_value_t = 1 << 25)]
         segment_rows: usize,
     },
@@ -174,16 +174,16 @@ fn main() -> Result<()> {
             compute,
         } => {
             anyhow::ensure!(
-                !require_zk,
-                "No zero-knowledge backend available; refusing to emit a transparent proof"
-            );
-            anyhow::ensure!(
                 (1..=256).contains(&queries),
                 "queries must be between 1 and 256"
             );
-            eprintln!(
-                "[zkHOL] Transparent v5: theory, constant instances, CV programs, inputs, results and paths are PUBLIC."
-            );
+            if require_zk {
+                eprintln!(
+                    "[zkHOL] ZK profile | Table bounds, step counts, declarations and CV paths are public. Protocol pending independent review."
+                );
+            } else if !statement_only {
+                eprintln!("[zkHOL] Public proof | Trace openings can disclose witness data.");
+            }
             let output = output.unwrap_or_else(|| {
                 PathBuf::from(if statement_only {
                     "statement.json"
@@ -221,16 +221,14 @@ fn main() -> Result<()> {
                 drop(src);
                 Ok((kernel, script_res, t0, Instant::now()))
             };
-            let (rt, input_result) = if statement_only {
-                (None, load())
-            } else {
+            let (rt, input_result) = {
                 let bytes = std::fs::metadata(&input)
                     .map_or(0, |m| m.len())
                     .saturating_mul(24)
                     .saturating_add(256 << 10);
                 let (rt, result) = HeterogeneousRuntime::with_input(ram_budget_mb, bytes, load)?;
                 report_runtime(&rt, ram_budget_mb);
-                (Some(rt), result)
+                (rt, result)
             };
             let (mut kernel, mut script_res, t0, imported) = input_result?;
             let compute_start = Instant::now();
@@ -248,22 +246,6 @@ fn main() -> Result<()> {
                 compute_traces.push(trace);
             }
 
-            if statement_only {
-                let statement = zkhol_ir::PublicStatement::from_kernel(
-                    &kernel,
-                    &compute_traces,
-                    &script_res.exported_theorems,
-                );
-                anyhow::ensure!(statement.validate(), "invalid public theory or CV program");
-                std::fs::write(&output, zkhol_verifier::statement_json(&statement, true)?)?;
-                zkhol_verifier::print_axioms(&statement.axioms_used);
-                println!(
-                    "[zkHOL] Review and pin {} independently of proof files",
-                    output.display()
-                );
-                return Ok(());
-            }
-            let rt = rt.unwrap();
             if std::env::var_os("ZKHOL_PROFILE").is_some() {
                 eprintln!(
                     "[witness] steps={} terms={} maps={} substitutions={} hypothesis_ops={}",
@@ -278,13 +260,19 @@ fn main() -> Result<()> {
             let fri_cfg = FriConfig {
                 blowup: 4,
                 num_queries: queries,
+                zero_knowledge: require_zk,
             };
-            let cap = zkhol_zk::schedule::segment_rows(
-                kernel.steps().len(),
-                max_segment_rows,
-                &fri_cfg,
-                &rt.budget,
-            )?;
+            let cap = if statement_only {
+                anyhow::ensure!(max_segment_rows > 0, "invalid segment limit");
+                max_segment_rows.min(zkhol_ir::PublicStatement::MAX_TABLE_ROWS)
+            } else {
+                zkhol_zk::schedule::segment_rows(
+                    kernel.steps().len(),
+                    max_segment_rows,
+                    &fri_cfg,
+                    &rt.budget,
+                )?
+            };
             let mut ir = RelationalIrProgram::try_lower(
                 &kernel,
                 &compute_traces,
@@ -295,6 +283,18 @@ fn main() -> Result<()> {
             )?;
             drop(kernel);
             drop(compute_traces);
+            if statement_only {
+                let statement = ir.statement;
+                anyhow::ensure!(statement.validate(), "invalid public theory or CV program");
+                std::fs::write(&output, zkhol_verifier::statement_json(&statement, true)?)?;
+                zkhol_verifier::print_axioms(&statement.axioms_used);
+                println!(
+                    "[zkHOL] Review and pin {} independently of proof files",
+                    output.display()
+                );
+                return Ok(());
+            }
+
             // The prover checks the global lookup balance with the transcript
             // challenges. A separate diagnostic pass would read every table twice.
             let t_prove = Instant::now();
@@ -329,7 +329,7 @@ fn main() -> Result<()> {
             }
             memory_report(&rt);
             println!(
-                "[zkHOL] Proved {} HOL+ steps ({} compute steps, {} segments) in {:.2} ms (total {:.2} ms)",
+                "[zkHOL] Proved {} HOL+ steps ({} compute steps, proof domains: {}) in {:.2} ms (total {:.2} ms)",
                 proof.statement.total_proof_steps,
                 proof.statement.total_compute_steps,
                 proof.tree.num_leaves(),
@@ -455,7 +455,7 @@ fn run_demo(fib_n: u32, ram_budget_mb: Option<u64>) -> Result<()> {
     let verify_ms = t_v.elapsed().as_secs_f64() * 1000.0;
 
     println!(
-        "[STARK+LogUp] Proved in {:.2} ms | Verified in {:.2} ms | Proof size: {:.2} KiB | Segments: {}",
+        "[STARK+LogUp] Proved in {:.2} ms | Verified in {:.2} ms | Proof size: {:.2} KiB | Proof domains: {}",
         prove_ms,
         verify_ms,
         proof_bytes as f64 / 1024.0,
@@ -518,6 +518,7 @@ fn run_bench(
         Some(&rt.ssd),
     )?;
     drop(kernel);
+    let lowering_segments = ir.segments.len();
     let lower_ms = t_lower.elapsed().as_secs_f64() * 1000.0;
 
     let t_prove = Instant::now();
@@ -532,7 +533,7 @@ fn run_bench(
     let bytes = zkhol_verifier::encode_into(&proof, std::io::sink())?;
 
     println!(
-        "HOL+ steps: {} | Compute steps: {} | Segments: {}",
+        "HOL+ steps: {} | Compute steps: {} | Proof domains: {} | Segments: {lowering_segments}",
         proof.statement.total_proof_steps,
         proof.statement.total_compute_steps,
         proof.tree.num_leaves()

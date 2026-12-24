@@ -1,3 +1,4 @@
+use super::Mask;
 use std::sync::Arc;
 use zkhol_store::{SpilledMatrix, SsdError, SsdStreamStore};
 
@@ -8,24 +9,50 @@ use zkhol_field::{BabyBear as F, Digest, GENERATOR, NttPlan, poseidon2::RowHashS
 
 pub(crate) struct Plans {
     pub n: NttPlan,
+    pub edge_width: usize,
     pub lde: NttPlan,
     pub(crate) powers: Vec<F>,
 }
 
 impl Plans {
-    pub fn new(n: usize, blowup: usize) -> Self {
+    pub fn new(n: usize, cfg: &crate::FriConfig) -> Self {
         let shift = F::new(GENERATOR);
         Self {
+            edge_width: cfg.mask_width(),
             n: NttPlan::new(n.trailing_zeros() as usize),
-            lde: NttPlan::new((n * blowup).trailing_zeros() as usize),
-            powers: zkhol_field::ntt::geometric(F::ONE, shift, n),
+            lde: NttPlan::new((n * cfg.blowup).trailing_zeros() as usize),
+            powers: zkhol_field::ntt::geometric(
+                F::ONE,
+                shift,
+                n + if cfg.zero_knowledge { n / 4 } else { 0 },
+            ),
         }
+    }
+
+    fn interpolate(&self, src: &[F], index: usize, seed: Option<[u8; 32]>) -> Vec<F> {
+        let mut coeffs = if src.len() == self.n.n {
+            self.n.inverse_column_from_slice(src)
+        } else {
+            let mut padded = src.to_vec();
+            padded.resize(self.n.n, F::ZERO);
+            self.n.inverse_column(&mut padded);
+            padded
+        };
+        if let Some(seed) = seed {
+            Mask {
+                seed,
+                auxiliary: false,
+            }
+            .apply(index, &mut coeffs);
+        }
+        coeffs
     }
 
     pub fn extend(&self, cols: &[Vec<F>]) -> Vec<Vec<F>> {
         let extend = |c: &Vec<F>| {
+            assert!(c.len() <= self.lde.n);
             let mut out = vec![F::ZERO; self.lde.n];
-            zkhol_field::simd::mul_slice(&mut out[..self.n.n], c, &self.powers);
+            zkhol_field::simd::mul_slice(&mut out[..c.len()], c, &self.powers[..c.len()]);
             self.lde.forward_column(&mut out);
             out
         };
@@ -42,19 +69,22 @@ impl Plans {
     pub fn commit_root_only(
         &self,
         cols: &[&[F]],
+        seed: Option<[u8; 32]>,
         max_batch_cols: usize,
         backend: &dyn ComputeBackend,
     ) -> Digest {
-        if let Some(root) = backend.try_root(cols, &self.n, &self.lde, &self.powers) {
+        if seed.is_none()
+            && let Some(root) = backend.try_root(cols, &self.n, &self.lde, &self.powers)
+        {
             return root;
         }
         let lde_n = self.lde.n;
         let batch_cols = max_batch_cols.clamp(1, 8);
         let mut hasher = RowHashState::new(lde_n, cols.len());
-        let transform_one = |src: &&[F], parallel_inner: bool| {
-            let coeffs = self.n.inverse_column_from_slice(src);
+        let transform_one = |src: &&[F], index, parallel_inner: bool| {
+            let coeffs = self.interpolate(src, index, seed);
             let mut out = vec![F::ZERO; lde_n];
-            zkhol_field::simd::mul_slice(&mut out[..self.n.n], &coeffs, &self.powers);
+            zkhol_field::simd::mul_slice(&mut out[..coeffs.len()], &coeffs, &self.powers);
             if parallel_inner {
                 self.lde.forward(&mut out);
             } else {
@@ -62,14 +92,18 @@ impl Plans {
             }
             out
         };
-        for chunk in cols.chunks(batch_cols) {
+        for (batch, chunk) in cols.chunks(batch_cols).enumerate() {
+            let start = batch * batch_cols;
             if chunk.len() > 1 && self.n.n >= 64 {
-                let batch: Vec<Vec<F>> =
-                    chunk.par_iter().map(|c| transform_one(c, false)).collect();
+                let batch: Vec<Vec<F>> = chunk
+                    .par_iter()
+                    .enumerate()
+                    .map(|(i, c)| transform_one(c, start + i, false))
+                    .collect();
                 hasher.absorb_columns(&batch);
             } else {
-                for c in chunk {
-                    let col = transform_one(c, true);
+                for (i, c) in chunk.iter().enumerate() {
+                    let col = transform_one(c, start + i, true);
                     hasher.absorb_column(&col);
                 }
             }
@@ -92,23 +126,26 @@ impl Plans {
     pub fn commit_slices(
         &self,
         eval_slices: &[&[F]],
+        seed: Option<[u8; 32]>,
         backend: &dyn ComputeBackend,
         ssd: Option<&Arc<SsdStreamStore>>,
         stream_batch_cols: usize,
     ) -> Result<Commitment, SsdError> {
-        if backend.gpu_available(self.n.n) {
+        if seed.is_none() && backend.gpu_available(self.n.n) {
             let owned = eval_slices.iter().map(|c| c.to_vec()).collect();
             return self.prepare(owned, true, backend, ssd, stream_batch_cols);
         }
         let coeffs: Vec<Vec<F>> = if self.n.n >= 256 {
             eval_slices
                 .par_iter()
-                .map(|c| self.n.inverse_column_from_slice(c))
+                .enumerate()
+                .map(|(i, c)| self.interpolate(c, i, seed))
                 .collect()
         } else {
             eval_slices
                 .iter()
-                .map(|c| self.n.inverse_column_from_slice(c))
+                .enumerate()
+                .map(|(i, c)| self.interpolate(c, i, seed))
                 .collect()
         };
         self.prepare(coeffs, false, backend, ssd, stream_batch_cols)
@@ -123,12 +160,13 @@ impl Plans {
         stream_batch_cols: usize,
     ) -> Result<Commitment, SsdError> {
         let n = self.lde.n;
+        let powers = &self.powers[..coeffs[0].len()];
         if ssd.is_none()
             && let Some(result) = backend.try_encode(
                 &mut coeffs,
                 interpolate.then_some(&self.n),
                 &self.lde,
-                &self.powers,
+                powers,
             )
         {
             return Ok(Commitment {
@@ -156,8 +194,9 @@ impl Plans {
             let mut hasher = RowHashState::new(n, coeffs.len());
             let batch_cols = stream_batch_cols.clamp(1, 8);
             let extend_col = |c: &Vec<F>, parallel_inner: bool| {
+                assert!(c.len() <= n);
                 let mut col = vec![F::ZERO; n];
-                zkhol_field::simd::mul_slice(&mut col[..self.n.n], c, &self.powers);
+                zkhol_field::simd::mul_slice(&mut col[..c.len()], c, &self.powers[..c.len()]);
                 if parallel_inner {
                     self.lde.forward(&mut col);
                 } else {
@@ -166,12 +205,9 @@ impl Plans {
                 col
             };
             for chunk in coeffs.chunks_mut(batch_cols) {
-                if let Some(cols) = backend.try_extend(
-                    chunk,
-                    interpolate.then_some(&self.n),
-                    &self.lde,
-                    &self.powers,
-                ) {
+                if let Some(cols) =
+                    backend.try_extend(chunk, interpolate.then_some(&self.n), &self.lde, powers)
+                {
                     for col in &cols {
                         writer.push_column(col)?;
                     }
@@ -217,12 +253,23 @@ impl Plans {
 
     pub fn commit(
         &self,
-        coeffs: Vec<Vec<F>>,
+        mut cols: Vec<Vec<F>>,
+        seed: Option<[u8; 32]>,
         backend: &dyn ComputeBackend,
         ssd: Option<&Arc<SsdStreamStore>>,
         stream_batch_cols: usize,
     ) -> Result<Commitment, SsdError> {
-        self.prepare(coeffs, true, backend, ssd, stream_batch_cols)
+        if let Some(seed) = seed {
+            let mask = Mask {
+                seed,
+                auxiliary: true,
+            };
+            cols.par_iter_mut().enumerate().for_each(|(i, col)| {
+                self.n.inverse_column(col);
+                mask.apply(i, col);
+            });
+        }
+        self.prepare(cols, seed.is_none(), backend, ssd, stream_batch_cols)
     }
 }
 

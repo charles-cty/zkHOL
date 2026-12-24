@@ -7,7 +7,7 @@ zkHOL converts a proof into a set of related tables. Each table describes one pa
 1. **Read the source.** The frontend executes a HOL+ script or imports a checked [HOLTrace file](../guides/hol-light.md). The kernel applies the [HOL+ rules](hol-semantics.md) and records the resulting judgements.
 2. **Share immutable nodes.** The kernel stores types, terms, hypothesis sets and theorems in a directed acyclic graph (DAG). Hash-consing gives identical structures a shared identifier. Each proof step can refer to earlier steps.
 3. **Build the tables.** The prover converts the DAG into a typed intermediate representation (IR) in static single assignment form. A row can refer to a value by its identifier. The prover counts reads and stores the data in aligned columns for parallel evaluation.
-4. **Plan segments.** The scheduler partitions proof steps in dependency order. The first segment also holds global tables. References can cross segment boundaries. The [AIR constraints](air.md) check the references across the whole proof.
+4. **Plan segments.** The scheduler partitions proof steps in dependency order during lowering. The first segment also holds global tables. References can cross segment boundaries. The [AIR constraints](air.md) check the references across the whole proof.
 
 The IR defines [17 table types](../../crates/zkhol-ir/src/tables.rs) and [35 typed lookup buses](../../crates/zkhol-ir/src/bus.rs). Each bus connects the rows that supply a tuple to the rows that consume it. This lets workers evaluate rows in parallel while the proof preserves dependencies.
 
@@ -23,12 +23,18 @@ The compiler accepts at most 256 root inputs, a nesting depth of 256 and one mil
 
 The base field is BabyBear, with prime $p = 2^{31} - 2^{27} + 1$. The extension field is $\mathbb{F}_p[X]/(X^4 - 11)$. Poseidon2 uses a state width of 16 and an S-box exponent of 7.
 
-1. The prover evaluates each main table on an extended domain and commits to the rows with a Merkle tree. The transcript binds the public statement, FRI configuration and main roots in segment and table order.
+1. The prover joins the rule rows in step order and removes intermediate padding. It evaluates each main table on an extended domain and commits to the rows with a Merkle tree. The transcript binds the public statement, FRI configuration, main roots and any hiding roots in segment and table order.
 2. The prover and verifier derive shared challenges for syntax tree digests and LogUp lookups. The prover builds the auxiliary columns and commits to them.
 3. For each active table, the prover evaluates the constraints, commits to the quotient chunks and opens polynomials at points outside the evaluation domain. DEEP composition combines the opening claims. FRI checks the degree bound through folding and sampled openings.
 4. A binary tree combines segment digests with Poseidon2 and adds their LogUp sums. The verifier checks every segment and table proof, reconstructs the tree and checks the root sum against the public inputs.
 
-The tree gives one root commitment. Proof size and verification work still include all leaves.
+Each Merkle tree has one multiproof for all sampled rows. The prover sorts the distinct indices and sends one digest per missing subtree, in left-to-right order. The verifier derives the same indices from the transcript and rejects missing or extra digests. Each FRI layer stores one pair of values per distinct fold position. The query count includes repeated samples.
+
+The verifier checks at most two proof domains. The first holds the global tables and up to $2^{25}$ rule rows. A second can hold only the remaining rule rows. A proof has at most 18 FRI instances. For fixed query count the proof body grows at most quadratically in the logarithm of the largest padded table height. Public input processing includes the CV compiler and definition checks.
+
+## Zero knowledge
+
+Use `--require-zk` on the prover and verifier. The prover masks the main and auxiliary polynomials, the per-table LogUp totals, the quotient chunks and the DEEP composition. The verifier checks the hiding commitments, lookup balance and degree bound. Both transcripts bind the selected profile. See [zero knowledge and proof size](zero-knowledge.md) for the algebra, public inputs and assumptions.
 
 ## Execution and storage
 

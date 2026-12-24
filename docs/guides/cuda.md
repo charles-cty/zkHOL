@@ -66,7 +66,9 @@ The scheduler considers LogUp and out-of-domain evaluation from 256 rows, transf
 
 ### Main tables
 
-The scheduler plans space for up to 64 main tables in commitment order. Each selected table has at least 8,192 extended rows and a fourfold domain extension. It needs `(width + 16) × extended_rows + 2 × width × input_rows` field elements.
+The scheduler plans space for up to 64 main tables in commitment order. Each selected table has at least 8,192 extended rows and a fourfold domain extension. It needs `(width + 16) × extended_rows + width × (input_rows + coefficient_count)` field elements. Each column has `input_rows` coefficients by default and `5 × input_rows / 4` with the [ZK profile](../design/zero-knowledge.md).
+
+For masked resident commitments, the host generates the random coefficients. The GPU applies the mask after the inverse transform and retains the masked coefficients for both openings. The forward transform uses the full padded array. The original rows remain available for LogUp.
 
 The GPU retains the trace for LogUp, extended columns for AIR and DEEP, coefficients for openings and the Merkle tree for query extraction. A generation ID identifies each cached region. An overlapping write invalidates that generation. A new pool invalidates all generations.
 
@@ -74,7 +76,9 @@ For tables stored on disk, the host supplies batches of columns and windows of r
 
 ### Quotient and FRI
 
-For a fourfold extension of a table with `N` rows, the GPU checks every quotient coefficient in `[3N, 4N)`. Any nonzero coefficient stops proving before the quotient root enters the transcript. The GPU stores the three lower chunks as 12 base-field columns. It can reuse their storage for FRI after evaluation.
+For the public profile with a fourfold extension of a table with `N` rows, the fused GPU kernel checks every quotient coefficient in `[3N, 4N)`. Any nonzero coefficient stops proving before the quotient root enters the transcript. The GPU stores the three lower chunks as 12 base-field columns. It can reuse their storage for FRI after evaluation.
+
+For the ZK profile, the GPU can evaluate AIR and interpolate the quotient. The host checks the high coefficients, applies the lookup correction and randomizes the three chunks. The GPU can commit to these longer chunks and keep the extended columns in VRAM. The host supplies the additive hiding polynomial values. The DEEP kernel adds them before it commits the first FRI layer.
 
 For at least 8,192 input values, the GPU can retain large FRI layers and their trees. This needs 160 bytes per input value plus query indices and packed openings. The CPU finishes the folds at 128 values on devices with at least 32 streaming multiprocessors and 512 values on smaller devices.
 

@@ -1,6 +1,8 @@
 use crate::fri::FriConfig;
 #[cfg(feature = "prover")]
 mod cpu;
+#[cfg(feature = "prover")]
+mod layout;
 use crate::stark::{ChipStarkProof, StarkError, verify_chip_stark};
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "prover")]
@@ -12,9 +14,15 @@ use zkhol_field::{
 use zkhol_ir::RelationalIrProgram;
 use zkhol_ir::{ChipKind, PublicStatement};
 
-const PROGRAM_DOMAIN: &[u8] = b"zkHOL::TransparentProgram::v5";
+pub(crate) const MAX_RULE_ROWS: usize = PublicStatement::MAX_TABLE_ROWS;
 
-/// Cryptographic proof of a single memory-bounded topological DAG segment.
+fn invalid_layout() -> StarkError {
+    StarkError::VerificationFailed("invalid logical table layout".into())
+}
+
+const PROGRAM_DOMAIN: &[u8] = b"zkHOL::Program::FRI";
+
+/// One logical proof domain and its range of HOL steps.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SegmentProof {
     pub segment_id: usize,
@@ -22,7 +30,7 @@ pub struct SegmentProof {
     pub chip_proofs: Vec<ChipStarkProof>,
     /// Sum of `claimed_logup_sum` across all chips in this segment.
     pub segment_logup_sum: Ext4,
-    /// Poseidon2 digest binding all chip roots & LogUp sums in this segment.
+    /// Poseidon2 digest of the table commitments and the segment sum.
     pub segment_digest: Digest,
 }
 
@@ -73,11 +81,16 @@ impl AggregationTree {
     }
 
     /// Collect all leaf main roots in deterministic segment order for Fiat-Shamir replay.
-    pub fn collect_main_roots(&self, out: &mut Vec<(usize, ChipKind, Digest)>) {
+    pub fn collect_main_roots(&self, out: &mut Vec<(usize, ChipKind, Digest, Option<Digest>)>) {
         match self {
             AggregationTree::Leaf(seg) => {
                 for cp in &seg.chip_proofs {
-                    out.push((seg.segment_id, cp.chip, cp.main_root));
+                    out.push((
+                        seg.segment_id,
+                        cp.chip,
+                        cp.main_root,
+                        cp.hiding.as_ref().map(|h| h.root),
+                    ));
                 }
             }
             AggregationTree::Branch { left, right, .. } => {
@@ -88,7 +101,7 @@ impl AggregationTree {
     }
 }
 
-/// Transparent STARK artifact. No witness privacy is claimed.
+/// Transparent STARK artifact bound to the statement and the selected profile.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ZkHolProof {
     pub statement: PublicStatement,
@@ -98,8 +111,10 @@ pub struct ZkHolProof {
 }
 
 fn absorb_statement(transcript: &mut Transcript, stmt: &PublicStatement, cfg: &FriConfig) {
-    transcript.absorb_u64(cfg.blowup as u64);
-    transcript.absorb_u64(cfg.num_queries as u64);
+    cfg.absorb(transcript);
+    for n in stmt.table_domains {
+        transcript.absorb_u64(n as u64);
+    }
     let theory = serde_json::to_vec(&stmt.theory).expect("serializable public theory");
     transcript.absorb_digest(&poseidon2_hash_bytes(&theory));
     let semantics = serde_json::to_vec(&stmt.semantics).expect("serializable public theory");
@@ -136,14 +151,16 @@ fn compute_segment_digest(seg_id: usize, chips: &[ChipStarkProof], logup_sum: Ex
         elems.push(BabyBear::new(cp.chip as u32));
         elems.push(BabyBear::from_u64(cp.domain_size as u64));
         elems.extend_from_slice(&cp.main_root);
+        if let Some(h) = &cp.hiding {
+            elems.extend_from_slice(&h.root);
+        }
         elems.extend_from_slice(&cp.aux_root);
         elems.extend_from_slice(&cp.quotient_root);
     }
     poseidon2_hash(&elems)
 }
 
-/// Prove an entire `RelationalIrProgram` across all segments with adaptive RAM<->SSD spilling,
-/// AST-hash Schwartz-Zippel commitment `H_zeta`, in-row algebraically bound LogUp, and binary aggregation!
+/// Prove the logical tables independently of the lowering segment size.
 #[cfg(feature = "prover")]
 pub fn prove_zkhol_program(
     ir: &mut RelationalIrProgram,
@@ -155,7 +172,7 @@ pub fn prove_zkhol_program(
             "invalid public theory or CV program".into(),
         ));
     }
-    let leaves = cpu::prove(ir, &fri_cfg, rt)?;
+    let leaves = layout::prove(ir, &fri_cfg, rt)?;
     let tree = fold_aggregation_tree(leaves)?;
     let root_digest = tree.digest();
 
@@ -172,7 +189,8 @@ pub fn prove_zkhol_program(
 pub fn fold_aggregation_tree(
     mut nodes: Vec<AggregationTree>,
 ) -> Result<AggregationTree, StarkError> {
-    if nodes.is_empty()
+    if nodes.len() > 2
+        || nodes.is_empty()
         || nodes
             .iter()
             .any(|node| !matches!(node, AggregationTree::Leaf(_)))
@@ -194,28 +212,17 @@ pub fn fold_aggregation_tree(
     for node in &nodes {
         check_layout(node, &mut layout, total)?;
     }
-    while nodes.len() > 1 {
-        let mut next = Vec::with_capacity(nodes.len().div_ceil(2));
-        let mut it = nodes.into_iter();
-        while let Some(left) = it.next() {
-            if let Some(right) = it.next() {
-                let combined_logup_sum = left.logup_sum() + right.logup_sum();
-                let combined_steps = left.steps() + right.steps();
-                let combined_digest = poseidon2_compress(&left.digest(), &right.digest());
-                next.push(AggregationTree::Branch {
-                    left: Box::new(left),
-                    right: Box::new(right),
-                    combined_logup_sum,
-                    combined_steps,
-                    combined_digest,
-                });
-            } else {
-                next.push(left);
-            }
-        }
-        nodes = next;
-    }
-    Ok(nodes.pop().expect("at least one leaf"))
+    let right = nodes.pop().unwrap();
+    let Some(left) = nodes.pop() else {
+        return Ok(right);
+    };
+    Ok(AggregationTree::Branch {
+        combined_logup_sum: left.logup_sum() + right.logup_sum(),
+        combined_steps: left.steps() + right.steps(),
+        combined_digest: poseidon2_compress(&left.digest(), &right.digest()),
+        left: Box::new(left),
+        right: Box::new(right),
+    })
 }
 
 /// Check the application-approved statement (including theory and CV definitions)
@@ -244,32 +251,62 @@ pub fn verify_zkhol_proof(proof: &ZkHolProof) -> Result<(), StarkError> {
             "invalid public theory or CV program".into(),
         ));
     }
+    let total = proof.statement.total_proof_steps;
+    match (&proof.tree, total > MAX_RULE_ROWS) {
+        (AggregationTree::Leaf(_), false) => {}
+        (AggregationTree::Branch { left, right, .. }, true)
+            if matches!(**left, AggregationTree::Leaf(_))
+                && matches!(**right, AggregationTree::Leaf(_)) => {}
+        _ => return Err(invalid_layout()),
+    }
+    check_layout(&proof.tree, &mut (0, 0), total)?;
     let mut main_roots = Vec::new();
     proof.tree.collect_main_roots(&mut main_roots);
-    let mut seen = std::collections::HashSet::new();
-    for &(seg, k, _) in &main_roots {
-        if (seg != 0 && k != ChipKind::ProofRuleTable) || !seen.insert((seg, k)) {
-            return Err(StarkError::VerificationFailed(
-                "duplicate or misplaced chip".into(),
-            ));
-        }
+    let expected = ChipKind::ALL
+        .into_iter()
+        .filter(|&k| proof.statement.table_domains[k as usize] != 0)
+        .map(|k| (0, k))
+        .chain((total > MAX_RULE_ROWS).then_some((1, ChipKind::ProofRuleTable)));
+    if !main_roots
+        .iter()
+        .map(|&(seg, k, _, _)| (seg, k))
+        .eq(expected)
+    {
+        return Err(invalid_layout());
     }
-
     let mut global_transcript = Transcript::new(PROGRAM_DOMAIN);
-    check_layout(&proof.tree, &mut (0, 0), proof.statement.total_proof_steps)?;
     absorb_statement(&mut global_transcript, &proof.statement, &proof.fri_cfg);
-    for (seg_id, chip, root) in &main_roots {
+    for (seg_id, chip, root, mask_root) in &main_roots {
         global_transcript.absorb_u64(*seg_id as u64);
         global_transcript.absorb_u64(*chip as u64);
         global_transcript.absorb_digest(root);
+        if let Some(root) = mask_root {
+            global_transcript.absorb_digest(root);
+        }
     }
     let zeta = global_transcript.challenge_ext4();
     let alpha = global_transcript.challenge_ext4();
     let beta = global_transcript.challenge_ext4();
 
     // Recursively verify the entire aggregation tree
-    verify_tree_node(&proof.tree, zeta, alpha, beta, &proof.fri_cfg)?;
+    verify_tree_node(
+        &proof.tree,
+        zeta,
+        alpha,
+        beta,
+        &proof.fri_cfg,
+        &proof.statement,
+    )?;
 
+    if proof.fri_cfg.zero_knowledge {
+        let mut balance = [Ext4::ZERO; 4];
+        sum_edges(&proof.tree, &mut balance);
+        if balance != [Ext4::ZERO; 4] {
+            return Err(StarkError::VerificationFailed(
+                "unbalanced lookup masks".into(),
+            ));
+        }
+    }
     if proof.tree.digest() != proof.root_digest {
         return Err(StarkError::VerificationFailed(
             "root digest mismatch".into(),
@@ -301,7 +338,15 @@ fn check_layout(
     match tree {
         AggregationTree::Leaf(seg) => {
             let (start, end) = seg.proof_step_range;
+            let max_chips = if seg.segment_id == 0 {
+                ChipKind::ALL.len()
+            } else {
+                1
+            };
             if (seg.segment_id, start) != *next
+                || seg.chip_proofs.len() > max_chips
+                || start != seg.segment_id * MAX_RULE_ROWS
+                || end != (start + MAX_RULE_ROWS).min(total)
                 || end > total
                 || end < start
                 || (end == start && (total != 0 || seg.segment_id != 0))
@@ -336,11 +381,21 @@ fn verify_tree_node(
     alpha: Ext4,
     beta: Ext4,
     fri_cfg: &FriConfig,
+    statement: &PublicStatement,
 ) -> Result<(), StarkError> {
     match node {
         AggregationTree::Leaf(seg) => {
+            let (start, end) = seg.proof_step_range;
             let mut sum = Ext4::ZERO;
             for cp in &seg.chip_proofs {
+                let bound = if cp.chip == ChipKind::ProofRuleTable {
+                    (end - start).max(8).next_power_of_two()
+                } else {
+                    statement.table_domains[cp.chip as usize]
+                };
+                if cp.domain_size != fri_cfg.trace_rows(bound) {
+                    return Err(invalid_layout());
+                }
                 verify_chip_stark(cp, zeta, alpha, beta, fri_cfg)?;
                 sum += cp.claimed_logup_sum;
             }
@@ -367,8 +422,8 @@ fn verify_tree_node(
             combined_steps,
             combined_digest,
         } => {
-            verify_tree_node(left, zeta, alpha, beta, fri_cfg)?;
-            verify_tree_node(right, zeta, alpha, beta, fri_cfg)?;
+            verify_tree_node(left, zeta, alpha, beta, fri_cfg, statement)?;
+            verify_tree_node(right, zeta, alpha, beta, fri_cfg, statement)?;
             if left.logup_sum() + right.logup_sum() != *combined_logup_sum {
                 return Err(StarkError::VerificationFailed(
                     "aggregation branch LogUp sum mismatch".into(),
@@ -386,5 +441,57 @@ fn verify_tree_node(
             }
             Ok(())
         }
+    }
+}
+
+fn sum_edges(tree: &AggregationTree, sum: &mut [Ext4; 4]) {
+    match tree {
+        AggregationTree::Leaf(seg) => {
+            for cp in &seg.chip_proofs {
+                if let Some(h) = &cp.hiding {
+                    for (total, value) in sum.iter_mut().zip(h.shared) {
+                        *total += value;
+                    }
+                }
+            }
+        }
+        AggregationTree::Branch { left, right, .. } => {
+            sum_edges(left, sum);
+            sum_edges(right, sum);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn rule_domain_boundaries_use_at_most_two_leaves() {
+    let leaf = |segment_id, start, end| {
+        AggregationTree::Leaf(Box::new(SegmentProof {
+            segment_id,
+            proof_step_range: (start, end),
+            chip_proofs: Vec::new(),
+            segment_logup_sum: Ext4::ZERO,
+            segment_digest: zkhol_field::ZERO_DIGEST,
+        }))
+    };
+    let n = MAX_RULE_ROWS;
+    for end in [0, 1, n - 1, n] {
+        let tree = fold_aggregation_tree(vec![leaf(0, 0, end)]).unwrap();
+        assert_eq!(tree.steps(), end);
+        assert_eq!(tree.num_leaves(), 1);
+    }
+    for end in [n + 1, 2 * n - 1] {
+        let tree = fold_aggregation_tree(vec![leaf(0, 0, n), leaf(1, n, end)]).unwrap();
+        assert_eq!(tree.steps(), end);
+        assert_eq!(tree.num_leaves(), 2);
+    }
+    for invalid in [
+        vec![leaf(0, 0, n + 1)],
+        vec![leaf(0, 0, n - 1), leaf(1, n - 1, n + 1)],
+        vec![leaf(0, 0, n), leaf(1, n, n)],
+        vec![leaf(0, 0, n), leaf(1, n, 2 * n)],
+        vec![leaf(0, 0, 1), leaf(1, 1, 2), leaf(2, 2, 3)],
+    ] {
+        assert!(fold_aggregation_tree(invalid).is_err());
     }
 }

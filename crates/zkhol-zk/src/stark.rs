@@ -1,5 +1,14 @@
+mod hiding;
+pub use hiding::HidingProof;
+use hiding::Mixing;
+#[cfg(feature = "prover")]
+pub(crate) use hiding::prover::{Oracle, Secrets};
 #[cfg(feature = "prover")]
 mod coset;
+#[cfg(feature = "prover")]
+mod mask;
+#[cfg(feature = "prover")]
+pub(crate) use mask::{Mask, random_mask_seed};
 #[cfg(feature = "prover")]
 mod prepare;
 #[cfg(feature = "prover")]
@@ -17,7 +26,9 @@ use crate::fri::fri_prove;
 use crate::fri::{FriConfig, FriProof, fri_verify};
 #[cfg(feature = "prover")]
 use crate::logup::ChipAuxTrace;
-use crate::merkle::{MerkleProof, MerkleTree};
+use crate::merkle::MerkleProof;
+#[cfg(feature = "prover")]
+use crate::merkle::MerkleTree;
 #[cfg(feature = "prover")]
 use coset::{Challenges, Coset, Deep};
 #[cfg(feature = "prover")]
@@ -33,7 +44,28 @@ use zkhol_field::{BabyBear, Digest, Ext4, GENERATOR, Transcript, poseidon2_hash}
 use zkhol_ir::AstDigestLookup;
 use zkhol_ir::ChipKind;
 
-const CHIP_DOMAIN: &[u8] = b"zkHOL::TransparentChip::v5";
+const CHIP_DOMAIN: &[u8] = b"zkHOL::Chip::FRI";
+
+fn nonzero(transcript: &mut Transcript) -> Result<Ext4, StarkError> {
+    let v = transcript.challenge_ext4();
+    if v.is_zero() {
+        return Err(StarkError::VerificationFailed(
+            "zero batching challenge".into(),
+        ));
+    }
+    Ok(v)
+}
+
+fn check_points(z: Ext4, zeta: Ext4, cfg: &FriConfig) -> Result<(), StarkError> {
+    // The quadratic subfield is spanned by 1 and X^2 in this basis.
+    let quartic = |x: Ext4| !x.0[1].is_zero() || !x.0[3].is_zero();
+    if !quartic(z) || (cfg.zero_knowledge && !quartic(zeta)) {
+        return Err(StarkError::VerificationFailed(
+            "invalid extension point".into(),
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Error, Debug)]
 pub enum StarkError {
@@ -52,6 +84,9 @@ pub enum StarkError {
     ConstraintViolation { chip: ChipKind, bad_idx: usize },
     #[error("STARK verification failed: {0}")]
     VerificationFailed(String),
+    #[cfg(feature = "prover")]
+    #[error("secure randomness failed: {0}")]
+    Randomness(String),
 }
 
 /// Out-of-domain polynomial evaluations at `z` and `g * z`.
@@ -67,13 +102,9 @@ pub struct OodEvaluations {
 /// Merkle openings of main, aux, and quotient LDE matrices at a single FRI query index.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StarkQueryOpening {
-    pub query_idx: usize,
     pub main_row: Vec<BabyBear>,
-    pub main_proof: MerkleProof,
     pub aux_row: Vec<BabyBear>,
-    pub aux_proof: MerkleProof,
     pub quot_row: Vec<BabyBear>,
-    pub quot_proof: MerkleProof,
 }
 
 /// Complete cryptographic STARK proof for one relational SSA chip (table).
@@ -87,8 +118,13 @@ pub struct ChipStarkProof {
     pub aux_root: Digest,
     pub quotient_root: Digest,
     pub claimed_logup_sum: Ext4,
+    pub hiding: Option<HidingProof>,
     pub ood: OodEvaluations,
+    /// Rows in ascending order of distinct transcript query indices.
     pub openings: Vec<StarkQueryOpening>,
+    pub main_proof: MerkleProof,
+    pub aux_proof: MerkleProof,
+    pub quot_proof: MerkleProof,
     pub fri: FriProof,
 }
 
@@ -114,13 +150,28 @@ pub fn prove_chip_stark(
     fri_cfg: &FriConfig,
     backend: &dyn ComputeBackend,
 ) -> Result<ChipStarkProof, StarkError> {
-    let n = raw_main_cols[0].len().max(8).next_power_of_two();
-    let plans = Plans::new(n, fri_cfg.blowup);
-    let mut padded = raw_main_cols.to_vec();
-    for c in &mut padded {
-        c.resize(n, BabyBear::ZERO);
+    if !fri_cfg.supported()
+        || raw_main_cols.len() != chip.num_cols()
+        || raw_main_cols
+            .iter()
+            .any(|col| col.len() != raw_main_cols[0].len())
+        || raw_main_cols[0].len() > 1 << 25
+    {
+        return Err(StarkError::VerificationFailed(
+            "invalid trace shape or configuration".into(),
+        ));
     }
-    let slices: Vec<_> = padded.iter().map(Vec::as_slice).collect();
+    let n = fri_cfg
+        .trace_rows(raw_main_cols[0].len())
+        .next_power_of_two();
+    if chip == ChipKind::ByteTable && raw_main_cols[0].len() != 256 {
+        return Err(StarkError::VerificationFailed(
+            "invalid byte table height".into(),
+        ));
+    }
+    let plans = Plans::new(n, fri_cfg);
+    let slices: Vec<_> = raw_main_cols.iter().map(Vec::as_slice).collect();
+    let mask_seed = fri_cfg.zero_knowledge.then(random_mask_seed).transpose()?;
     prove_prepared(
         chip,
         &slices,
@@ -131,6 +182,7 @@ pub fn prove_chip_stark(
         fri_cfg,
         backend,
         &plans,
+        mask_seed.map(|seed| Oracle::new(&plans, Secrets::single(seed), backend)),
         None,
         None,
         true,
@@ -152,6 +204,7 @@ pub(crate) fn prove_prepared(
     fri_cfg: &FriConfig,
     backend: &dyn ComputeBackend,
     plans: &Plans,
+    oracle: Option<Oracle>,
     prepared: Option<Prepared>,
     prefetched: Option<Vec<Vec<BabyBear>>>,
     parallel: bool,
@@ -169,6 +222,7 @@ pub(crate) fn prove_prepared(
         fri_cfg,
         backend,
         plans,
+        oracle.as_ref(),
         prepared,
         prefetched,
         parallel,
@@ -197,6 +251,7 @@ pub(crate) fn prove_prepared(
         fri_cfg,
         &zkhol_backend::CpuSimdBackend,
         plans,
+        oracle.as_ref(),
         None,
         None,
         parallel,
@@ -218,6 +273,7 @@ fn prove_attempt(
     fri_cfg: &FriConfig,
     backend: &dyn ComputeBackend,
     plans: &Plans,
+    oracle: Option<&Oracle>,
     prepared: Option<Prepared>,
     prefetched: Option<Vec<Vec<BabyBear>>>,
     parallel: bool,
@@ -242,6 +298,28 @@ fn prove_attempt(
     assert_eq!(num_main_cols, chip.num_cols());
     let num_aux_cols = chip.num_aux_cols();
     let domain_size = plans.n.n;
+    let padded;
+    let slices;
+    let main_cols = if main_cols[0].len() < domain_size {
+        padded = main_cols
+            .iter()
+            .map(|column| {
+                let mut col = column.to_vec();
+                col.resize(domain_size, BabyBear::ZERO);
+                col
+            })
+            .collect::<Vec<_>>();
+        slices = padded.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        &slices[..]
+    } else {
+        main_cols
+    };
+    let mask_seed = oracle.map(|v| v.secret.seed);
+    if mask_seed.is_some() != fri_cfg.zero_knowledge {
+        return Err(StarkError::VerificationFailed(
+            "inconsistent mask configuration".into(),
+        ));
+    }
     let blowup = fri_cfg.blowup;
     let plan_lde = &plans.lde;
     let lde_size = plan_lde.n;
@@ -262,9 +340,13 @@ fn prove_attempt(
     };
     let mut main = match prepared {
         Some(data) => data,
-        None => {
-            Prepared::Host(plans.commit_slices(main_cols, backend, ssd_main, stream_batch_cols)?)
-        }
+        None => Prepared::Host(plans.commit_slices(
+            main_cols,
+            mask_seed,
+            backend,
+            ssd_main,
+            stream_batch_cols,
+        )?),
     };
     let (main_root, device_main, main_coeffs) = match &mut main {
         Prepared::Host(data) => (data.tree.root(), None, std::mem::take(&mut data.coeffs)),
@@ -273,12 +355,16 @@ fn prove_attempt(
 
     // Chip Fiat-Shamir transcript bound to chip id, domain size, (zeta, alpha, beta), and main_root
     let mut transcript = Transcript::new(CHIP_DOMAIN);
+    fri_cfg.absorb(&mut transcript);
     transcript.absorb_u64(chip as u64);
     transcript.absorb_u64(domain_size as u64);
     transcript.absorb_ext4(zeta);
     transcript.absorb_ext4(alpha);
     transcript.absorb_ext4(beta);
     transcript.absorb_digest(&main_root);
+    if let Some(mask) = oracle {
+        transcript.absorb_digest(&mask.tree.root());
+    }
 
     phase("main");
     // 2. Build in-row algebraically bound Aux trace (AST digests + LogUp slot quotients + phi)
@@ -287,9 +373,19 @@ fn prove_attempt(
         Device(zkhol_backend::engine::ResidentAux),
     }
     let mut prefetched = prefetched;
-    let fused = if stream_mode == StreamMode::None && backend.gpu_available(domain_size) {
+    let fused = if stream_mode == StreamMode::None
+        && domain_size >= 2048
+        && backend.gpu_available(domain_size)
+    {
         let columns =
             prefetched.get_or_insert_with(|| ChipAuxTrace::gather(chip, main_cols, digests));
+        let masks = mask_seed.map(|seed| {
+            Mask {
+                seed,
+                auxiliary: true,
+            }
+            .matrix(domain_size, num_aux_cols)
+        });
         backend.try_logup_commit(
             device_main,
             &zkhol_backend::engine::LogupBatch {
@@ -302,6 +398,7 @@ fn prove_attempt(
             &plans.n,
             plan_lde,
             &plans.powers,
+            masks.as_deref(),
         )
     } else {
         None
@@ -321,17 +418,18 @@ fn prove_attempt(
         phase("logup");
         assert_eq!(aux.cols.len(), num_aux_cols);
         let Commitment { coeffs, lde, tree } =
-            plans.commit(aux.cols, backend, ssd_aux, stream_batch_cols)?;
+            plans.commit(aux.cols, mask_seed, backend, ssd_aux, stream_batch_cols)?;
         let root = tree.root();
         phase("aux_commit");
         (coeffs, Aux::Host(lde, tree), root, aux.claimed_sum)
     };
 
     transcript.absorb_digest(&aux_root);
-    transcript.absorb_ext4(claimed_sum);
+    let public_sum = claimed_sum + oracle.map_or(Ext4::ZERO, |mask| mask.offset);
+    transcript.absorb_ext4(public_sum);
 
     // 3. Constraint batching challenge `lambda` and quotient evaluation over coset D
-    let lambda = transcript.challenge_ext4();
+    let lambda = nonzero(&mut transcript)?;
     let g = BabyBear::two_adic_generator(log_n);
     let g_last = g.pow((domain_size - 1) as u64);
     let omega_lde = BabyBear::two_adic_generator(log_lde);
@@ -502,8 +600,14 @@ fn prove_attempt(
             g_last,
             challenges: &challenges,
         };
-        if let Some(result) =
-            backend.try_air_commit(resident, &batch, plan_lde, &inv_shift_powers, &plans.powers)
+        if oracle.is_none()
+            && let Some(result) = backend.try_air_commit(
+                resident,
+                &batch,
+                plan_lde,
+                &inv_shift_powers,
+                &plans.powers[..domain_size],
+            )
         {
             resident_quotient =
                 Some(result.map_err(|bad_idx| StarkError::ConstraintViolation { chip, bad_idx })?);
@@ -536,6 +640,9 @@ fn prove_attempt(
     drop(inv_shift_powers);
     drop(quot_evals_ext4);
 
+    if let Some(mask) = oracle {
+        mask.blind_quotient(&mut quot_chunk_coeffs, g_last);
+    }
     let (quot_chunk_coeffs, quotient, quotient_root) = if let Some(q) = resident_quotient {
         let root = q.root;
         (None, Quotient::Device(q), root)
@@ -557,6 +664,7 @@ fn prove_attempt(
     phase("quotient");
     // 5. Out-of-domain point `z ∈ F_{p^4}` and exact polynomial openings at `z` and `g * z`
     let z = transcript.challenge_ext4();
+    check_points(z, zeta, fri_cfg)?;
     let gz = z.mul_base(g);
 
     let parallel = parallel && domain_size >= 256;
@@ -603,9 +711,14 @@ fn prove_attempt(
         transcript.absorb_ext4(v);
     }
 
+    let shared = zeta.mul_base(g_last);
+    let mut hiding = oracle.map(|mask| mask.claims(z, shared));
+    if let Some(claims) = &hiding {
+        claims.absorb(&mut transcript);
+    }
     phase("ood");
     // 6. DEEP composition polynomial D(X) over coset D
-    let eta = transcript.challenge_ext4();
+    let eta = nonzero(&mut transcript)?;
     let d = Composition {
         quotient: &quotient,
         z,
@@ -621,12 +734,17 @@ fn prove_attempt(
         Host(Vec<Ext4>),
         Committed(FriProof, Vec<usize>),
     }
+    let mut mixing = hiding
+        .as_ref()
+        .map(|_| Mixing::draw(&mut transcript))
+        .transpose()?;
     let output = match &aux_data {
         Aux::Host(..) => DeepOutput::Host(traverse(Some(d))?),
         Aux::Device(resident) => {
             let (weights, z_sum, gz_sum) =
                 Deep::weights(d.eta, d.at_z, d.at_gz, NUM_QUOTIENT_CHUNKS * 4);
             let mut batch = zkhol_backend::DeepBatch {
+                additive: None,
                 lease: None,
                 columns: &[],
                 common: num_main_cols + num_aux_cols,
@@ -639,6 +757,15 @@ fn prove_attempt(
             };
             match d.quotient {
                 Quotient::Device(q) => {
+                    // Add the hiding contribution before the GPU commits layer zero.
+                    let mut additive = Vec::new();
+                    if let (Some(mask), Some(claims), Some(weights)) =
+                        (oracle, &hiding, mixing.take())
+                    {
+                        additive.resize(lde_size, Ext4::ZERO);
+                        mask.mix(&mut additive, claims, &weights, z, shared);
+                        batch.additive = Some(&additive);
+                    }
                     if let Some((proof, indices)) = crate::fri::try_prefix(
                         zkhol_backend::engine::FriInput::Resident(resident, q, &batch),
                         shift,
@@ -669,75 +796,70 @@ fn prove_attempt(
         }
     };
     drop(device_points);
-    let (fri, query_indices) = match output {
+    let (fri, mut query_indices) = match output {
         DeepOutput::Committed(proof, indices) => {
             phase("deep_fri");
             (proof, indices)
         }
-        DeepOutput::Host(evals) => {
+        DeepOutput::Host(mut evals) => {
+            if let (Some(mask), Some(claims), Some(weights)) = (oracle, &hiding, mixing) {
+                mask.mix(&mut evals, claims, &weights, z, shared);
+            }
             phase("deep");
             let result = fri_prove(evals, shift, fri_cfg, &mut transcript, backend);
             phase("fri");
             result
         }
     };
-    // 8. Open main, aux, and quotient Merkle trees at every FRI query index (batched for SSD)
-    let main_rows = match &main {
-        Prepared::Host(data) => data
-            .lde
-            .rows(&query_indices)?
-            .into_iter()
-            .zip(&query_indices)
-            .map(|(row, &idx)| (row, data.tree.open(idx).siblings))
-            .collect(),
-        Prepared::Device(data) => backend
-            .try_open_main(data, &query_indices)
-            .ok_or(StarkError::AuxUnavailable)?,
+    // 8. Read each sampled row once, including on SSD.
+    query_indices.sort_unstable();
+    query_indices.dedup();
+    if let (Some(mask), Some(claims)) = (oracle, &mut hiding) {
+        mask.open(claims, &query_indices);
+    }
+    let device_rows = |rows: Vec<zkhol_backend::engine::AuxOpening>| {
+        let path = MerkleProof::collect(lde_size, &query_indices, |i, level| rows[i].1[level]);
+        (
+            rows.into_iter().map(|(row, _)| row).collect::<Vec<_>>(),
+            path,
+        )
     };
-    let aux_rows = match &aux_data {
-        Aux::Host(lde, tree) => lde
-            .rows(&query_indices)?
-            .into_iter()
-            .zip(&query_indices)
-            .map(|(row, &idx)| (row, tree.open(idx).siblings))
-            .collect(),
-        Aux::Device(resident) => backend
-            .try_open_aux(resident, &query_indices)
-            .ok_or(StarkError::AuxUnavailable)?,
+    let (main_rows, main_proof) = match &main {
+        Prepared::Host(data) => (
+            data.lde.rows(&query_indices)?,
+            data.tree.open_many(&query_indices),
+        ),
+        Prepared::Device(data) => device_rows(
+            backend
+                .try_open_main(data, &query_indices)
+                .ok_or(StarkError::AuxUnavailable)?,
+        ),
     };
-    let quot_rows = match &quotient {
-        Quotient::Host(lde, tree) => lde
-            .rows(&query_indices)?
-            .into_iter()
-            .zip(&query_indices)
-            .map(|(row, &idx)| (row, tree.open(idx).siblings))
-            .collect(),
-        Quotient::Device(q) => backend
-            .try_open_quotient(q, &query_indices)
-            .ok_or(StarkError::AuxUnavailable)?,
+    let (aux_rows, aux_proof) = match &aux_data {
+        Aux::Host(lde, tree) => (lde.rows(&query_indices)?, tree.open_many(&query_indices)),
+        Aux::Device(resident) => device_rows(
+            backend
+                .try_open_aux(resident, &query_indices)
+                .ok_or(StarkError::AuxUnavailable)?,
+        ),
     };
-    let openings: Vec<StarkQueryOpening> = query_indices
+    let (quot_rows, quot_proof) = match &quotient {
+        Quotient::Host(lde, tree) => (lde.rows(&query_indices)?, tree.open_many(&query_indices)),
+        Quotient::Device(q) => device_rows(
+            backend
+                .try_open_quotient(q, &query_indices)
+                .ok_or(StarkError::AuxUnavailable)?,
+        ),
+    };
+    let openings = main_rows
         .into_iter()
-        .zip(main_rows)
         .zip(aux_rows)
         .zip(quot_rows)
-        .map(
-            |(((idx, (main_row, main_path)), (aux_row, siblings)), (quot_row, quot_path))| {
-                StarkQueryOpening {
-                    query_idx: idx,
-                    main_row,
-                    main_proof: MerkleProof {
-                        siblings: main_path,
-                    },
-                    aux_row,
-                    aux_proof: MerkleProof { siblings },
-                    quot_row,
-                    quot_proof: MerkleProof {
-                        siblings: quot_path,
-                    },
-                }
-            },
-        )
+        .map(|((main_row, aux_row), quot_row)| StarkQueryOpening {
+            main_row,
+            aux_row,
+            quot_row,
+        })
         .collect();
 
     phase("opening");
@@ -749,7 +871,8 @@ fn prove_attempt(
         main_root,
         aux_root,
         quotient_root,
-        claimed_logup_sum: claimed_sum,
+        claimed_logup_sum: public_sum,
+        hiding,
         ood: OodEvaluations {
             main_at_z,
             main_at_gz,
@@ -758,6 +881,9 @@ fn prove_attempt(
             quot_at_z,
         },
         openings,
+        main_proof,
+        aux_proof,
+        quot_proof,
         fri,
     })
 }
@@ -772,9 +898,10 @@ pub fn verify_chip_stark(
 ) -> Result<(), StarkError> {
     let n = proof.domain_size;
     if !fri_cfg.supported()
+        || proof.hiding.is_some() != fri_cfg.zero_knowledge
         || !n.is_power_of_two()
-        || !(8..=(1 << 25)).contains(&n)
-        || (proof.chip == ChipKind::ByteTable && n != 256)
+        || !(fri_cfg.trace_rows(0)..=(1 << 25)).contains(&n)
+        || (proof.chip == ChipKind::ByteTable && n != fri_cfg.trace_rows(256))
     {
         return Err(StarkError::VerificationFailed("invalid domain size".into()));
     }
@@ -809,19 +936,24 @@ pub fn verify_chip_stark(
 
     // 1. Replay Fiat-Shamir transcript identically
     let mut transcript = Transcript::new(CHIP_DOMAIN);
+    fri_cfg.absorb(&mut transcript);
     transcript.absorb_u64(proof.chip as u64);
     transcript.absorb_u64(n as u64);
     transcript.absorb_ext4(zeta);
     transcript.absorb_ext4(alpha);
     transcript.absorb_ext4(beta);
     transcript.absorb_digest(&proof.main_root);
+    if let Some(h) = &proof.hiding {
+        transcript.absorb_digest(&h.root);
+    }
     transcript.absorb_digest(&proof.aux_root);
     transcript.absorb_ext4(proof.claimed_logup_sum);
 
-    let lambda = transcript.challenge_ext4();
+    let lambda = nonzero(&mut transcript)?;
     transcript.absorb_digest(&proof.quotient_root);
 
     let z = transcript.challenge_ext4();
+    check_points(z, zeta, fri_cfg)?;
     let gz = z.mul_base(g);
 
     for &v in proof
@@ -836,6 +968,10 @@ pub fn verify_chip_stark(
         transcript.absorb_ext4(v);
     }
 
+    let shared = zeta.mul_base(g_last);
+    if let Some(h) = &proof.hiding {
+        h.absorb(&mut transcript);
+    }
     // 2. Verify DEEP-ALI constraint identity at OOD point `z`!
     let mut folder = ConstraintFolder::new(z, n, g_last, lambda);
     eval_chip_full_air(
@@ -844,7 +980,11 @@ pub fn verify_chip_stark(
         &proof.ood.main_at_gz,
         &proof.ood.aux_at_z,
         &proof.ood.aux_at_gz,
-        proof.claimed_logup_sum,
+        proof.claimed_logup_sum
+            - proof
+                .hiding
+                .as_ref()
+                .map_or(Ext4::ZERO, HidingProof::boundary),
         zeta,
         alpha,
         beta,
@@ -891,66 +1031,68 @@ pub fn verify_chip_stark(
     }
 
     // 3. Verify FRI low-degree proof on DEEP composition polynomial
-    let eta = transcript.challenge_ext4();
-    let verified_fri_l0 = fri_verify(&proof.fri, lde_size, shift, fri_cfg, &mut transcript)
+    let eta = nonzero(&mut transcript)?;
+    let mixing = proof
+        .hiding
+        .as_ref()
+        .map(|_| Mixing::draw(&mut transcript))
+        .transpose()?;
+    let mut verified_fri_l0 = fri_verify(&proof.fri, lde_size, shift, fri_cfg, &mut transcript)
         .ok_or_else(|| {
             StarkError::VerificationFailed(format!("FRI verification failed for {:?}", proof.chip))
         })?;
 
+    verified_fri_l0.sort_unstable_by_key(|&(idx, _)| idx);
+    verified_fri_l0.dedup_by_key(|v| v.0);
     if proof.openings.len() != verified_fri_l0.len() {
         return Err(StarkError::VerificationFailed(
             "opening count mismatch with FRI queries".into(),
         ));
     }
 
-    // 4. Verify every query's Merkle openings & DEEP composition binding to FRI layer-0!
-    for (opening, &(expected_idx, fri_l0_val)) in proof.openings.iter().zip(verified_fri_l0.iter())
+    // 4. Authenticate the distinct rows and bind them to the DEEP values.
+    if proof.openings.iter().any(|row| {
+        row.main_row.len() != proof.num_main_cols
+            || row.aux_row.len() != proof.num_aux_cols
+            || row.quot_row.len() != NUM_QUOTIENT_CHUNKS * 4
+    }) {
+        return Err(StarkError::VerificationFailed(
+            "opened row width mismatch".into(),
+        ));
+    }
+    let indices: Vec<_> = verified_fri_l0.iter().map(|&(idx, _)| idx).collect();
+    if !proof
+        .main_proof
+        .verify(&proof.main_root, lde_size, &indices, |i| {
+            poseidon2_hash(&proof.openings[i].main_row)
+        })
+        || !proof
+            .aux_proof
+            .verify(&proof.aux_root, lde_size, &indices, |i| {
+                poseidon2_hash(&proof.openings[i].aux_row)
+            })
+        || !proof
+            .quot_proof
+            .verify(&proof.quotient_root, lde_size, &indices, |i| {
+                poseidon2_hash(&proof.openings[i].quot_row)
+            })
     {
-        if opening.query_idx != expected_idx {
-            return Err(StarkError::VerificationFailed(
-                "query index mismatch".into(),
-            ));
-        }
-        if opening.main_row.len() != proof.num_main_cols
-            || opening.aux_row.len() != proof.num_aux_cols
-            || opening.quot_row.len() != NUM_QUOTIENT_CHUNKS * 4
-        {
-            return Err(StarkError::VerificationFailed(
-                "opened row width mismatch".into(),
-            ));
-        }
-
-        if !MerkleTree::verify(
-            &proof.main_root,
-            expected_idx,
-            &poseidon2_hash(&opening.main_row),
-            &opening.main_proof,
-        ) {
-            return Err(StarkError::VerificationFailed(
-                "main trace Merkle proof invalid".into(),
-            ));
-        }
-        if !MerkleTree::verify(
-            &proof.aux_root,
-            expected_idx,
-            &poseidon2_hash(&opening.aux_row),
-            &opening.aux_proof,
-        ) {
-            return Err(StarkError::VerificationFailed(
-                "aux LogUp trace Merkle proof invalid".into(),
-            ));
-        }
-        if !MerkleTree::verify(
-            &proof.quotient_root,
-            expected_idx,
-            &poseidon2_hash(&opening.quot_row),
-            &opening.quot_proof,
-        ) {
-            return Err(StarkError::VerificationFailed(
-                "quotient trace Merkle proof invalid".into(),
-            ));
-        }
-
+        return Err(StarkError::VerificationFailed(
+            "invalid table Merkle multiproof".into(),
+        ));
+    }
+    if proof
+        .hiding
+        .as_ref()
+        .is_some_and(|h| !h.authenticate(lde_size, &indices))
+    {
+        return Err(StarkError::VerificationFailed(
+            "invalid hiding oracle multiproof".into(),
+        ));
+    }
+    for (slot, (opening, (expected_idx, fri_l0_val))) in
+        proof.openings.iter().zip(verified_fri_l0).enumerate()
+    {
         let x = Ext4::from_base(shift * omega_lde.pow(expected_idx as u64));
         let inv_xz = (x - z).inv();
         let inv_xgz = (x - gz).inv();
@@ -977,7 +1119,13 @@ pub fn verify_chip_stark(
             eta_pow *= eta;
         }
 
-        let recomputed_deep = acc_z * inv_xz + acc_gz * inv_xgz;
+        let mut recomputed_deep = acc_z * inv_xz + acc_gz * inv_xgz;
+        if let (Some(h), Some(mix)) = (&proof.hiding, &mixing) {
+            let inv_shared = (x - shared).try_inv().ok_or_else(|| {
+                StarkError::VerificationFailed("lookup challenge on coset".into())
+            })?;
+            recomputed_deep += mix.apply(h, &h.rows[slot], inv_xz, inv_shared);
+        }
         if recomputed_deep != fri_l0_val {
             return Err(StarkError::VerificationFailed(format!(
                 "DEEP composition mismatch at query idx {expected_idx} for {:?}",
@@ -993,18 +1141,38 @@ pub fn verify_chip_stark(
 #[test]
 #[ignore = "requires an active CUDA device"]
 fn cuda_spilled_proof_matches_cpu_and_rejects_bad_degree() {
-    use zkhol_backend::{ComputeTier, CpuSimdBackend, HeterogeneousRuntime};
-    use zkhol_field::BabyBear as F;
+    for zero_knowledge in [false, true] {
+        let rt = zkhol_backend::HeterogeneousRuntime::auto(None).unwrap();
+        assert_eq!(rt.backend.tier(), zkhol_backend::ComputeTier::Tier0GpuCuda);
+        check_spilled_proofs(&rt, zero_knowledge);
+        let stats = rt.backend.gpu_stats();
+        assert_eq!(stats.air, 7);
+        assert_eq!(stats.interpolations, 5);
+        assert_eq!(stats.failures, 0);
+    }
+}
 
-    let rt = HeterogeneousRuntime::auto(None).unwrap();
-    assert_eq!(rt.backend.tier(), ComputeTier::Tier0GpuCuda);
-    let cfg = FriConfig::default();
+#[cfg(all(test, feature = "prover"))]
+#[test]
+fn masked_streaming_matches_memory_across_tile_boundaries() {
+    let rt = zkhol_backend::HeterogeneousRuntime::cpu_with_budget(64 << 20).unwrap();
+    check_spilled_proofs(&rt, true);
+}
+
+#[cfg(all(test, feature = "prover"))]
+fn check_spilled_proofs(rt: &zkhol_backend::HeterogeneousRuntime, zero_knowledge: bool) {
+    use zkhol_backend::CpuSimdBackend;
+    use zkhol_field::BabyBear as F;
+    let cfg = FriConfig {
+        zero_knowledge,
+        ..FriConfig::default()
+    };
     let digests = AstDigestLookup {
         type_digests: Vec::new(),
         term_digests: Vec::new(),
         hyp_digests: Vec::new(),
     };
-    let zeta = Ext4::from_u32(3);
+    let zeta = Ext4([F::new(3), F::ONE, F::ZERO, F::ZERO]);
     let alpha = Ext4::from_u32(5);
     let beta = Ext4([F::TWO, F::ONE, F::ZERO, F::ZERO]);
     let mut bytes = vec![
@@ -1013,7 +1181,7 @@ fn cuda_spilled_proof_matches_cpu_and_rejects_bad_degree() {
         vec![F::TWO; 256],
     ];
     let prove = |chip, cols: &[Vec<F>], backend: &dyn ComputeBackend, mode| {
-        let plans = Plans::new(cols[0].len(), cfg.blowup);
+        let plans = Plans::new(cols[0].len(), &cfg);
         let slices: Vec<_> = cols.iter().map(Vec::as_slice).collect();
         prove_prepared(
             chip,
@@ -1025,6 +1193,7 @@ fn cuda_spilled_proof_matches_cpu_and_rejects_bad_degree() {
             &cfg,
             backend,
             &plans,
+            zero_knowledge.then(|| Oracle::new(&plans, Secrets::single([13; 32]), backend)),
             None,
             None,
             true,
@@ -1056,16 +1225,19 @@ fn cuda_spilled_proof_matches_cpu_and_rejects_bad_degree() {
         ),
         Err(StarkError::ConstraintViolation { .. })
     ));
-    let stats = rt.backend.gpu_stats();
-    assert_eq!(stats.air, 7);
-    assert_eq!(stats.interpolations, 5);
-    assert_eq!(stats.failures, 0);
 }
 
 #[cfg(all(test, feature = "cuda"))]
 #[test]
 #[ignore = "requires an active CUDA device"]
 fn cuda_main_retry_matches_cpu_and_checks_high_coefficients() {
+    for zero_knowledge in [false, true] {
+        check_cuda_main(zero_knowledge);
+    }
+}
+
+#[cfg(all(test, feature = "cuda"))]
+fn check_cuda_main(zero_knowledge: bool) {
     use zkhol_backend::{ComputeTier, CpuSimdBackend, HeterogeneousRuntime};
     use zkhol_field::BabyBear as F;
     let rt = HeterogeneousRuntime::auto(None).unwrap();
@@ -1073,23 +1245,44 @@ fn cuda_main_retry_matches_cpu_and_checks_high_coefficients() {
     assert_eq!(gpu.tier(), ComputeTier::Tier0GpuCuda);
     let n = 4096;
     let chip = ChipKind::EqTable;
-    let cfg = FriConfig::default();
-    let plans = Plans::new(n, cfg.blowup);
+    let cfg = FriConfig {
+        zero_knowledge,
+        ..FriConfig::default()
+    };
+    let seed = zero_knowledge.then_some([42u8; 32]);
+    let plans = Plans::new(n, &cfg);
     let digests = AstDigestLookup {
         type_digests: Vec::new(),
         term_digests: Vec::new(),
         hyp_digests: Vec::new(),
     };
-    let zeta = Ext4::from_u32(3);
+    let zeta = Ext4([F::new(3), F::ONE, F::ZERO, F::ZERO]);
     let alpha = Ext4::from_u32(5);
     let beta = Ext4([F::TWO, F::ONE, F::ZERO, F::ZERO]);
     let mut cols = vec![vec![F::ONE; n]; chip.num_cols()];
     cols[zkhol_ir::eq_cols::LHS_ID] = (0..n as u32).map(F::new).collect();
     let commit = |cols: &[Vec<F>]| {
-        let slot = gpu.plan_main(&[(chip, n)]).remove(0).unwrap();
+        let slot = gpu
+            .plan_main(&[(chip, n)], cfg.zero_knowledge)
+            .remove(0)
+            .unwrap();
         let input: Vec<_> = cols.iter().map(Vec::as_slice).collect();
-        gpu.try_commit_main(slot, &input, &plans.n, &plans.lde, &plans.powers)
-            .unwrap()
+        let mask = seed.map(|seed| {
+            Mask {
+                seed,
+                auxiliary: false,
+            }
+            .matrix(n, chip.num_cols())
+        });
+        gpu.try_commit_main(
+            slot,
+            &input,
+            &plans.n,
+            &plans.lde,
+            &plans.powers,
+            mask.as_deref(),
+        )
+        .unwrap()
     };
     let prove = |cols: &[Vec<F>], backend: &dyn ComputeBackend, prepared| {
         let input: Vec<_> = cols.iter().map(Vec::as_slice).collect();
@@ -1103,6 +1296,7 @@ fn cuda_main_retry_matches_cpu_and_checks_high_coefficients() {
             &cfg,
             backend,
             &plans,
+            seed.map(|seed| Oracle::new(&plans, Secrets::single(seed), backend)),
             prepared,
             None,
             true,
@@ -1123,7 +1317,10 @@ fn cuda_main_retry_matches_cpu_and_checks_high_coefficients() {
         );
     }
     assert_eq!(gpu.gpu_stats().air, 1);
-    assert_eq!(gpu.gpu_stats().resident_quotients, 1);
+    assert_eq!(
+        gpu.gpu_stats().resident_quotients,
+        u64::from(!zero_knowledge)
+    );
     assert_eq!(gpu.gpu_stats().resident_deep, 1);
     cols[zkhol_ir::eq_cols::ACTIVE][n / 2] = F::TWO;
     assert!(matches!(

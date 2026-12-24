@@ -65,9 +65,10 @@ mod tests {
         let fri_cfg = FriConfig {
             blowup: 4,
             num_queries: 16,
+            ..FriConfig::default()
         };
         let proof = prove_zkhol_program(&mut ir, fri_cfg, &rt).unwrap();
-        assert!(proof.tree.num_leaves() >= 3);
+        assert_eq!(proof.tree.num_leaves(), 1);
 
         // 0. Honest proof MUST verify!
         verify_zkhol_proof(&proof).expect("honest hardened zkHOL proof must verify");

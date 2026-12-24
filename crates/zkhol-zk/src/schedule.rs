@@ -1,6 +1,6 @@
 //! Plan the padded domains before sampling global challenges. After that
 //! barrier only cache residency and independent work batches may change.
-use crate::{FriConfig, StarkError, logup::BLOCK};
+use crate::{FriConfig, StarkError, logup::BLOCK, recursion::MAX_RULE_ROWS};
 use zkhol_ir::ChipKind;
 use zkhol_store::{BudgetError, MemoryBudget};
 
@@ -8,6 +8,7 @@ use zkhol_store::{BudgetError, MemoryBudget};
 pub(crate) struct Cost {
     pub plan: u64,
     pub main: u64,
+    pub hiding: u64,
     pub root_only: u64,
     pub workspace: u64,
     pub aux_streamed: u64,
@@ -37,8 +38,22 @@ impl Cost {
                 + 32 * depth * (depth + 5)
                 + 128 * depth
                 + 256);
-        let plan = 4096 + 44 * n;
-        let main = n * (20 * m + 256) + 64 * m;
+        // A masked trace adds n/4 field elements per column and shift
+        // vector. Small tables also need a padded input for LogUp.
+        let mask_bytes = if cfg.zero_knowledge { n } else { 0 };
+        let padding = if cfg.zero_knowledge && n == cfg.trace_rows(0) as u64 {
+            4 * m * n
+        } else {
+            0
+        };
+        let proof = proof
+            + if cfg.zero_knowledge {
+                1024 + q * (64 + 32 * (depth + 2))
+            } else {
+                0
+            };
+        let plan = 4096 + 44 * n + mask_bytes;
+        let main = n * (20 * m + 256) + 64 * m + mask_bytes * m;
         let workers = rayon::current_num_threads() as u64;
         // The table itself is charged by the store. Include the three
         // coefficient/LDE sets, trees, FRI, coset data and per-task scratch.
@@ -49,7 +64,7 @@ impl Cost {
         let tile = (n * 4).min(4096);
         // Phase-1 zero-SSD column-streaming root: SoA sponge state (256*n)
         // plus bounded working column batch (up to 4 columns = 80*n).
-        let root_only = n * 336 + 65536;
+        let root_only = n * 336 + 4 * mask_bytes + 65536;
         // Hybrid mode: keep main and quotient LDE in RAM, stream only the wide aux LDE.
         // Coefficients are dropped before DEEP/FRI, so compute the true phase-wise peak:
         //   - step 3 (quotient eval): main_lde + main/aux coeffs + 2 trees + quot_evals + aux tile
@@ -67,20 +82,25 @@ impl Cost {
             .max(n * (4 * (m + a) + 256) + slots * BLOCK as u64 * 112)
             + 65536
             + workers.min(n) * 32768;
+        // The hiding oracle has 16 columns on 4n rows and one tree.
+        // Include the extra quotient coefficients and temporary mixing buffers.
+        let hiding = mask_bytes * 576;
+        let extra = hiding + mask_bytes * (m + a + 96) + padding;
         Ok(Self {
-            streamed,
-            aux_streamed,
+            streamed: streamed + extra,
+            aux_streamed: aux_streamed + extra,
             root_only,
             plan,
             main,
-            workspace,
+            hiding,
+            workspace: workspace + extra,
             proof,
         })
     }
 }
 
-/// Select the largest feasible power of two. Avoid rounding a small tail
-/// up to a complete extra domain. A caller's explicit cap is an upper bound.
+/// Budget proof storage per logical domain and IR metadata per lowering segment.
+/// Smaller lowering tiles cannot reduce the logical proof workspace.
 pub fn segment_rows(
     steps: usize,
     cap: usize,
@@ -92,29 +112,25 @@ pub fn segment_rows(
             "invalid segment limit, step count or FRI configuration".into(),
         ));
     }
-    let max = steps.max(1).min(cap).min(1 << 25);
-    let mut rows = if max <= 8 { max } else { 1usize << max.ilog2() };
     let available = budget.available();
-    let mut minimum = u64::MAX;
-    loop {
-        let cost = Cost::new(ChipKind::ProofRuleTable, rows.max(8), cfg)?;
-        let count = zkhol_ir::lower::proof_segment_count(steps, rows) as u64;
-        let output = count.saturating_mul(cost.proof + 8192);
-        // Allow for fixed chips, retained proofs, allocator fragmentation
-        // and the IR still to be constructed.
-        let need = cost.workspace + cost.plan + output + steps as u64 * 320 + (2 << 20);
-
-        // Multiple segments reuse worker arenas. Keep room for resident
-        // output and a second allocation while old pages are reclaimed.
-        let extra = if count > 1 { cost.workspace / 3 } else { 0 };
-        minimum = minimum.min(need + extra);
-        if need + extra <= available / 5 * 4 && output <= 256 << 20 {
-            return Ok(rows);
-        }
-        if rows <= 8 {
-            break;
-        }
-        rows /= 2;
+    let rows = steps.max(1).min(cap).min(MAX_RULE_ROWS);
+    let count = zkhol_ir::lower::proof_segment_count(steps, rows) as u64;
+    let mut workspace = 0;
+    let mut retained = count * 8192 + (2 << 20);
+    let width = ChipKind::ProofRuleTable.num_cols() as u64;
+    for start in (0..steps.max(1)).step_by(MAX_RULE_ROWS) {
+        let domain = (steps - start).clamp(8, MAX_RULE_ROWS).next_power_of_two();
+        let cost = Cost::new(ChipKind::ProofRuleTable, cfg.trace_rows(domain), cfg)?;
+        workspace = workspace.max(cost.workspace.min(cost.aux_streamed).min(cost.streamed));
+        retained += cost.plan + cost.proof + 4 * width * domain.max(16) as u64;
+    }
+    // Retain the source IR during the merge. A single table is used in place.
+    if count > 1 {
+        retained += 4 * width * count * rows.max(16).next_power_of_two() as u64;
+    }
+    let minimum = retained + workspace.max(steps as u64 * 96);
+    if minimum <= available / 5 * 4 {
+        return Ok(rows);
     }
     Err(BudgetError {
         phase: "segment planning (including safety margin)".into(),
@@ -131,9 +147,11 @@ mod tests {
     fn padding_and_budget() {
         let cfg = FriConfig::default();
         let roomy = MemoryBudget::new(1 << 30, 0);
-        assert_eq!(segment_rows(4097, 8192, &cfg, &roomy).unwrap(), 4096);
-        let tight = MemoryBudget::new(48 << 20, 0);
-        assert!(segment_rows(16384, 16384, &cfg, &tight).unwrap() < 16384);
+        assert_eq!(segment_rows(4097, 8192, &cfg, &roomy).unwrap(), 4097);
+        let tight = MemoryBudget::new(24 << 20, 0);
+        assert!(segment_rows(16384, 16384, &cfg, &tight).is_err());
+        assert!(segment_rows(16384, 64, &cfg, &tight).is_err());
+        assert_eq!(segment_rows(4097, 64, &cfg, &roomy).unwrap(), 64);
         assert!(segment_rows(4096, 64, &cfg, &MemoryBudget::new(1024, 0)).is_err());
         assert!(segment_rows(usize::MAX, usize::MAX, &cfg, &roomy).is_err());
         assert!(Cost::new(ChipKind::ProofRuleTable, 1 << 26, &cfg).is_err());

@@ -807,6 +807,8 @@ dependencies = [
 name = "zkhol-zk"
 version = "0.1.0"
 dependencies = [
+ "blake3",
+ "getrandom",
  "rayon",
  "serde",
  "serde_json",

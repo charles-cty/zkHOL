@@ -160,6 +160,11 @@ pub fn eval_air_with_buf<E: AirField>(
 ) {
     let num_digs = chip.num_aux_digests();
     let num_slots = chip.num_logup_slots();
+    // Keep the terminal boundary at weight one. The hiding prover adds
+    // its polynomial correction after the shared AIR interpolation.
+    let phi = aux[num_digs + num_slots];
+    let row_q_sum: E = aux[num_digs..num_digs + num_slots].iter().copied().sum();
+    f.assert_zero_last_row(claimed_sum - phi - row_q_sum);
     let cur_digs = &aux[..num_digs];
     eval_chip_main_and_ast_air(chip, cur_main, next_main, cur_digs, zeta, f);
 
@@ -175,19 +180,14 @@ pub fn eval_air_with_buf<E: AirField>(
     debug_assert_eq!(slots.len(), num_slots);
 
     let one = E::from_u32(1);
-    let mut row_q_sum = E::from_u32(0);
     for (s_idx, slot) in slots.iter().enumerate() {
         let q = aux[num_digs + s_idx];
         f.assert_zero_everywhere(q * slot.denom - slot.mult);
         f.assert_zero_everywhere((one - slot.gate) * q);
-        row_q_sum += q;
     }
-
-    let phi = aux[num_digs + num_slots];
 
     f.assert_zero_first_row(phi);
     f.assert_zero_transition(next_phi - phi - row_q_sum);
-    f.assert_zero_last_row(claimed_sum - phi - row_q_sum);
 }
 
 #[inline(always)]
@@ -581,10 +581,18 @@ fn eval_chip_main_and_ast_air<E: AirField>(
         }
         ChipKind::ByteTable => {
             let val = cur[byte_cols::VAL];
-            f.assert_zero_everywhere(cur[byte_cols::ACTIVE] - one);
+            let active = cur[byte_cols::ACTIVE];
+            let next_active = next[byte_cols::ACTIVE];
+            let end = val - E::from_u32(255);
+            f.assert_bool(active);
+            f.assert_zero_first_row(active - one);
             f.assert_zero_first_row(val);
-            f.assert_zero_transition(next[byte_cols::VAL] - val - one);
-            f.assert_zero_last_row(val - E::from_u32(255));
+            f.assert_zero_transition((one - active) * next_active);
+            f.assert_zero_transition(next_active * (next[byte_cols::VAL] - val - one));
+            f.assert_zero_transition((active - next_active) * end);
+            f.assert_zero_last_row(active * end);
+            f.assert_zero_everywhere((one - active) * val);
+            f.assert_zero_everywhere((one - active) * cur[byte_cols::MULT]);
         }
         _ => {}
     }

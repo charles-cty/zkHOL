@@ -285,12 +285,12 @@ struct ZkholContext {
     // The coefficients expire before the LDE and tree when FRI starts.
     size_t quotient_coeff_offset = 0;
     uint64_t aux_id = 0;
-    size_t aux_offset = 0, aux_width = 0, aux_rows = 0;
+    size_t aux_offset = 0, aux_width = 0, aux_rows = 0, aux_coeffs = 0;
     // Each slot has a generation and an exclusive end in pool words.
     // Rotate the bounded metadata array across successive proofs.
     struct Main {
         uint64_t id;
-        size_t offset, end, width, rows;
+        size_t offset, end, width, rows, coeffs;
     };
     Main mains[64]{};
     size_t next_main = 0;
@@ -515,6 +515,38 @@ __global__ void scale_rows(uint32_t* data, size_t n, size_t stride, size_t width
     data[j] = bb_mul(data[j], powers ? powers[row] : factor);
 }
 
+// Read the compact result of the inverse NTT. The trace remains
+// available for LogUp in its own buffer above the coefficients.
+__global__ void mask_trace(uint32_t* data, const uint32_t* input, const uint32_t* mask,
+                           unsigned n, unsigned count) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count)
+        return;
+    unsigned col = i >> (__ffs(n) - 1);
+    unsigned row = i & (n - 1);
+    unsigned j = col * (4 * n) + row;
+    uint32_t value = input[i];
+    if (row < n / 4) {
+        uint32_t r = mask[col * (n / 4) + row];
+        value = bb_sub(value, r);
+        data[j + n] = r;
+    }
+    data[j] = value;
+}
+
+// Masked coefficients span 5n/4 entries. Only the forward transform
+// has a power-of-two length. Keep the original shift kernel for that case.
+__global__ void scale_coefficients(uint32_t* data, unsigned length, unsigned stride,
+                                   unsigned count, const uint32_t* powers) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) {
+        unsigned col = i / length;
+        unsigned row = i - col * length;
+        unsigned j = col * stride + row;
+        data[j] = bb_mul(data[j], powers[row]);
+    }
+}
+
 // A 4x extension has three zero quarters. Reverse only the nonzero
 // coefficients into a compact temporary, applying the coset shift on load.
 // Both sides of the shared transpose have consecutive warp accesses.
@@ -715,7 +747,7 @@ static cudaError_t enqueue_batch(ZkholContext* ctx, cudaStream_t stream, const Z
     } else if (!b.columns && !logup_input && !chunks) {
         return cudaErrorInvalidValue;
     }
-    if ((b.inverse || b.forward) && ((b.n & (b.n - 1)) || (rows & (rows - 1))))
+    if ((b.inverse && (b.n & (b.n - 1))) || (b.forward && (rows & (rows - 1))))
         return cudaErrorInvalidValue;
     if (b.forward && !b.powers)
         return cudaErrorInvalidValue;
@@ -728,10 +760,13 @@ static cudaError_t enqueue_batch(ZkholContext* ctx, cudaStream_t stream, const Z
         (retain && (b.tree != 2 || !b.digests || b.packed || !b.forward || !b.inverse ||
                      rows != 4 * b.n || b.coefficients)))
         return cudaErrorInvalidValue;
+    if (b.mask && (!(logup_input || b.main_id) || b.offset < b.n * width || !retain))
+        return cudaErrorInvalidValue;
+    const size_t length = b.n + (b.mask ? b.n / 4 : 0);
     // Retain the coefficients after the tree. The original main trace
     // follows them so LogUp can read it after global challenge sampling.
     const size_t coeffs = retain ? b.n * width : 0;
-    const size_t end = b.offset + matrix + (hashes ? hashes : rows) + coeffs;
+    const size_t end = b.offset + matrix + (hashes ? hashes : rows) + (retain ? length * width : 0);
     if (b.main_id) {
         if (b.pool_words < end + coeffs || b.pool_words > ctx->limit / sizeof(uint32_t))
             return cudaErrorInvalidValue;
@@ -746,7 +781,7 @@ static cudaError_t enqueue_batch(ZkholContext* ctx, cudaStream_t stream, const Z
     // Borrow the unused tree space or the future AIR workspace. Preserve
     // the generic transform for other blowups and tight memory layouts.
     uint32_t* compact = nullptr;
-    if (b.forward && rows == 4 * b.n && b.n >= 1024) {
+    if (!b.mask && b.forward && rows == 4 * b.n && b.n >= 1024) {
         if (b.n * width + rows <= hashes)
             compact = scratch + rows;
         else if (b.n * width <= b.offset)
@@ -758,14 +793,14 @@ static cudaError_t enqueue_batch(ZkholContext* ctx, cudaStream_t stream, const Z
     uint32_t* input = packed_input ? scratch + hashes : data;
     const size_t pitch = packed_input ? b.n : rows;
     if (b.main_id) {
-        CHECK(upload_columns(ctx, input + coeffs, b.columns, width, b.n, b.n));
-        CHECK(cudaMemcpyAsync(input, input + coeffs, coeffs * sizeof(uint32_t),
+        CHECK(upload_columns(ctx, input + length * width, b.columns, width, b.n, b.n));
+        CHECK(cudaMemcpyAsync(input, input + length * width, coeffs * sizeof(uint32_t),
                               cudaMemcpyDeviceToDevice, stream));
     } else if (chunks) {
         if (!compact || b.inverse || packed_input || b.columns || b.packed)
             return cudaErrorInvalidValue;
     } else if (logup_input) {
-        if (!compact || !b.aux_id)
+        if ((!compact && !b.mask) || !b.aux_id)
             return cudaErrorInvalidValue;
     } else if (!b.packed) {
         if (b.n < rows && !compact)
@@ -785,14 +820,27 @@ static cudaError_t enqueue_batch(ZkholContext* ctx, cudaStream_t stream, const Z
         if (b.coefficients)
             CHECK(download(ctx, b.coefficients, data, width, b.n, rows));
     }
+    if (b.mask) {
+        CHECK(cudaMemcpyAsync(ctx->pool, b.mask, (b.n / 4) * width * sizeof(uint32_t),
+                              cudaMemcpyHostToDevice, stream));
+        CHECK(cudaMemsetAsync(data, 0, matrix * sizeof(uint32_t), stream));
+        mask_trace<<<blocks(coeffs), THREADS, 0, stream>>>(data, input, ctx->pool, b.n, coeffs);
+        CHECK(cudaGetLastError());
+        // Preserve unshifted masked coefficients for both OOD evaluations.
+        CHECK(cudaMemcpy2DAsync(input, length * 4, data, rows * 4, length * 4, width,
+                                cudaMemcpyDeviceToDevice, stream));
+    }
     if (b.forward) {
-        CHECK(cudaMemcpyAsync(scratch, b.powers, b.n * 4, cudaMemcpyHostToDevice, stream));
+        CHECK(cudaMemcpyAsync(scratch, b.powers, length * 4, cudaMemcpyHostToDevice, stream));
         if (compact) {
             unsigned log_n = 0;
             for (size_t len = b.n; len > 1; len >>= 1)
                 ++log_n;
             reverse_coset<<<b.n * width / 1024, 256, 0, stream>>>(
                 compact, chunks ? chunks : input, scratch, log_n, chunks ? b.n : pitch);
+        } else if (length & (length - 1)) {
+            scale_coefficients<<<blocks(length * width), THREADS, 0, stream>>>(
+                data, length, rows, length * width, scratch);
         } else {
             scale_rows<<<blocks(b.n * width), THREADS, 0, stream>>>(data, b.n, rows, width, 0, scratch);
         }
@@ -819,7 +867,7 @@ static cudaError_t enqueue_batch(ZkholContext* ctx, cudaStream_t stream, const Z
     if (b.extended)
         CHECK(download(ctx, b.extended, data, width, rows, rows));
     if (b.main_id) {
-        ctx->mains[ctx->next_main] = {b.main_id, b.offset, end + coeffs, width, rows};
+        ctx->mains[ctx->next_main] = {b.main_id, b.offset, end + coeffs, width, rows, length};
         ctx->next_main = (ctx->next_main + 1) % (sizeof(ctx->mains) / sizeof(ctx->mains[0]));
     }
     if (b.aux_id) {
@@ -830,6 +878,7 @@ static cudaError_t enqueue_batch(ZkholContext* ctx, cudaStream_t stream, const Z
         ctx->aux_offset = b.offset;
         ctx->aux_width = width;
         ctx->aux_rows = rows;
+        ctx->aux_coeffs = length;
     }
     return cudaSuccess;
 }
@@ -843,7 +892,8 @@ int zkhol_cuda_batch(ZkholContext* ctx, const ZkholBatch* batch) {
 int zkhol_cuda_quotient_commit(ZkholContext* ctx, uint64_t aux_id, uint64_t id, const ZkholBatch* b) {
     if (!aux_id || aux_id != ctx->aux_id || ctx->trace_id != aux_id)
         return -1;
-    if (!id || b->width != 12 || b->rows != ctx->aux_rows || b->rows != 4 * b->n ||
+    if (!id || b->width != 12 || b->rows != ctx->aux_rows ||
+        (b->n != b->rows / 4 && b->n != b->rows / 4 + b->rows / 16) ||
         b->tree != 2 || b->aux_id || b->main_id || b->inverse || !b->forward || !b->digests)
         return cudaErrorInvalidValue;
     if (b->offset > ctx->trace_offset || 28 * b->rows > ctx->trace_offset - b->offset)

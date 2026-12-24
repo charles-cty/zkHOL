@@ -29,29 +29,119 @@ impl MerkleTree {
         self.nodes[1]
     }
 
-    pub fn open(&self, leaf_idx: usize) -> MerkleProof {
-        assert!(leaf_idx < self.num_leaves);
-        let depth = self.num_leaves.trailing_zeros() as usize;
-        let mut siblings = Vec::with_capacity(depth);
-        let mut idx = self.num_leaves + leaf_idx;
-        for _ in 0..depth {
-            siblings.push(self.nodes[idx ^ 1]);
-            idx >>= 1;
-        }
-        MerkleProof { siblings }
+    #[cfg(feature = "prover")]
+    pub(crate) fn open_many(&self, indices: &[usize]) -> MerkleProof {
+        MerkleProof::collect(self.num_leaves, indices, |slot, level| {
+            self.nodes[((self.num_leaves + indices[slot]) >> level) ^ 1]
+        })
+    }
+}
+
+// Descend through the requested leaves in order. A missing child consumes
+// one digest. A pair of present children needs no authentication data.
+fn visit<T>(
+    height: usize,
+    indices: &[usize],
+    start: usize,
+    leaf: &impl Fn(usize) -> T,
+    sibling: &mut impl FnMut(usize, usize) -> Option<T>,
+    merge: &impl Fn(T, T) -> T,
+) -> Option<T> {
+    if height == 0 {
+        return Some(leaf(start));
+    }
+    let level = height - 1;
+    let split = indices.partition_point(|i| i & (1 << level) == 0);
+    let left = if split == 0 {
+        sibling(start, level)?
+    } else {
+        visit(level, &indices[..split], start, leaf, sibling, merge)?
+    };
+    let right = if split == indices.len() {
+        sibling(start, level)?
+    } else {
+        visit(
+            level,
+            &indices[split..],
+            start + split,
+            leaf,
+            sibling,
+            merge,
+        )?
+    };
+    Some(merge(left, right))
+}
+
+impl MerkleProof {
+    // The same traversal reads from a host tree or from CUDA paths.
+    #[cfg(feature = "prover")]
+    pub(crate) fn collect(
+        n: usize,
+        indices: &[usize],
+        mut get: impl FnMut(usize, usize) -> Digest,
+    ) -> Self {
+        assert!(n.is_power_of_two() && !indices.is_empty() && indices[indices.len() - 1] < n);
+        assert!(indices.windows(2).all(|w| w[0] < w[1]));
+        let mut siblings = Vec::new();
+        visit(
+            n.ilog2() as usize,
+            indices,
+            0,
+            &|_| (),
+            &mut |i, level| {
+                siblings.push(get(i, level));
+                Some(())
+            },
+            &|_, _| (),
+        )
+        .unwrap();
+        Self { siblings }
     }
 
-    pub fn verify(root: &Digest, leaf_idx: usize, leaf: &Digest, proof: &MerkleProof) -> bool {
-        let mut cur = *leaf;
-        let mut idx = leaf_idx;
-        for sib in &proof.siblings {
-            if idx & 1 == 0 {
-                cur = poseidon2_compress(&cur, sib);
-            } else {
-                cur = poseidon2_compress(sib, &cur);
-            }
-            idx >>= 1;
+    pub(crate) fn verify(
+        &self,
+        root: &Digest,
+        n: usize,
+        indices: &[usize],
+        leaf: impl Fn(usize) -> Digest,
+    ) -> bool {
+        if !n.is_power_of_two()
+            || indices.is_empty()
+            || indices[indices.len() - 1] >= n
+            || indices.windows(2).any(|w| w[0] >= w[1])
+        {
+            return false;
         }
-        &cur == root
+        let mut path = self.siblings.iter().copied();
+        let computed = visit(
+            n.ilog2() as usize,
+            indices,
+            0,
+            &leaf,
+            &mut |_, _| path.next(),
+            &|left, right| poseidon2_compress(&left, &right),
+        );
+        computed.as_ref() == Some(root) && path.next().is_none()
+    }
+}
+
+#[cfg(all(test, feature = "prover"))]
+#[test]
+fn shared_paths_cover_every_nonempty_subset() {
+    use zkhol_backend::CpuSimdBackend;
+    use zkhol_field::BabyBear;
+    let leaves: Vec<_> = (0..8).map(|i| [BabyBear::new(i); 8]).collect();
+    let tree = MerkleTree::build(&leaves, &CpuSimdBackend);
+    for mask in 1..256 {
+        let indices: Vec<_> = (0..8).filter(|&i| mask & (1 << i) != 0).collect();
+        let mut proof = tree.open_many(&indices);
+        let check = |p: &MerkleProof| p.verify(&tree.root(), 8, &indices, |i| leaves[indices[i]]);
+        assert!(check(&proof));
+        proof.siblings.push(leaves[0]);
+        assert!(!check(&proof));
+        proof.siblings.pop();
+        if proof.siblings.pop().is_some() {
+            assert!(!check(&proof));
+        }
     }
 }

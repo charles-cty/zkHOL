@@ -13,6 +13,7 @@ fn round_trip(ir: &mut RelationalIrProgram, runtime: &HeterogeneousRuntime) {
         FriConfig {
             blowup: 4,
             num_queries: 8,
+            ..FriConfig::default()
         },
         runtime,
     )
