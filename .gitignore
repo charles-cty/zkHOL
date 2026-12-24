@@ -6,4 +6,5 @@
 *.a
 *.ptx
 .DS_Store
+.env
 /tmp_spill*

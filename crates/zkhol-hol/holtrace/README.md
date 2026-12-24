@@ -25,4 +25,4 @@ Local changes for integration include the following.
 - The verifier rejects missing numeric digits and extra arguments on `;`
   before any pruning. Whitespace at the ends of source lines was removed.
 
-See the [import guide](../../../docs/HOL_LIGHT.md) for usage and input trust.
+See the [import guide](../../../docs/guides/hol-light.md) for usage and input trust.

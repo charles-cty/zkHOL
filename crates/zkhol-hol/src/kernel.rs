@@ -48,7 +48,7 @@ pub struct ProofStep {
     pub label: Option<String>,
 }
 
-/// HOL+ logical kernel. See docs/ITP_COMPATIBILITY.md for source system coverage.
+/// HOL+ logical kernel. See docs/design/hol-semantics.md for the inference rules.
 /// - HOL equality rules, typeclasses and arXiv:2002.10212 overloading
 /// - Locally-nameless hash-consed Term & Type DAGs (alpha-equivalence = O(1) ID equality)
 /// - Immutable SSA proof DAG ready for lowering to zkHOL Typed Relational SSA Proof IR
