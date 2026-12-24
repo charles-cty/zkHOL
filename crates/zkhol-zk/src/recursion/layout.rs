@@ -186,6 +186,10 @@ pub(super) fn domains<'a, const LIMIT: usize>(
             || (id > 0 && seg.tables.len() != 1)
             || seg
                 .tables
+                .iter()
+                .any(|(k, _)| !ChipKind::PROGRAM.contains(k))
+            || seg
+                .tables
                 .windows(2)
                 .any(|w| w[0].0 as usize >= w[1].0 as usize)
         {

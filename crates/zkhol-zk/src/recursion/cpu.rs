@@ -438,7 +438,7 @@ pub(super) fn prove(
         mut plans,
         largest,
     } = commitments?;
-    let mut domains = [0; ChipKind::ALL.len()];
+    let mut domains = [0; ChipKind::PROGRAM.len()];
     for ((kind, table), entry) in segments[0].tables.iter().zip(&entries) {
         if entry.is_some() {
             if domains[*kind as usize] != 0 {

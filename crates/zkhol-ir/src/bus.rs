@@ -58,6 +58,24 @@ pub enum BusId {
     Definition,
     ConstantInstance,
     ProofIndex,
+    Permutation,
+    MerkleNode,
+    FriStep,
+    FriSeed,
+    FriSample,
+    FriWords,
+    FriGamma,
+    FriCoefficients,
+    FriValue,
+    FriFold,
+    VerifierInput,
+    TranscriptBlock,
+    DeepWeights,
+    DeepValue,
+    VerifierCode,
+    VerifierWire,
+    VerifierPort,
+    VerifierPublic,
 }
 
 impl BusId {
@@ -111,7 +129,7 @@ pub struct PublicAxiom {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublicStatement {
     /// Public padded row bounds in ChipKind order. Zero denotes an absent table.
-    pub table_domains: [usize; crate::ChipKind::ALL.len()],
+    pub table_domains: [usize; crate::ChipKind::PROGRAM.len()],
     pub exported_theorems: Vec<ExportedTheorem>,
     pub axioms_used: Vec<PublicAxiom>,
     pub total_proof_steps: usize,

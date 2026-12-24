@@ -262,8 +262,9 @@ pub fn verify_zkhol_proof(proof: &ZkHolProof) -> Result<(), StarkError> {
     check_layout(&proof.tree, &mut (0, 0), total)?;
     let mut main_roots = Vec::new();
     proof.tree.collect_main_roots(&mut main_roots);
-    let expected = ChipKind::ALL
-        .into_iter()
+    let expected = ChipKind::PROGRAM
+        .iter()
+        .copied()
         .filter(|&k| proof.statement.table_domains[k as usize] != 0)
         .map(|k| (0, k))
         .chain((total > MAX_RULE_ROWS).then_some((1, ChipKind::ProofRuleTable)));
@@ -339,12 +340,16 @@ fn check_layout(
         AggregationTree::Leaf(seg) => {
             let (start, end) = seg.proof_step_range;
             let max_chips = if seg.segment_id == 0 {
-                ChipKind::ALL.len()
+                ChipKind::PROGRAM.len()
             } else {
                 1
             };
             if (seg.segment_id, start) != *next
                 || seg.chip_proofs.len() > max_chips
+                || seg
+                    .chip_proofs
+                    .iter()
+                    .any(|cp| !ChipKind::PROGRAM.contains(&cp.chip))
                 || start != seg.segment_id * MAX_RULE_ROWS
                 || end != (start + MAX_RULE_ROWS).min(total)
                 || end > total

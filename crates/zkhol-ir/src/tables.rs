@@ -14,10 +14,14 @@ pub enum ChipKind {
     ComputeTable = 7,
     ByteTable = 8,
     Rom, Binding, Resolve, TypeImage, HypImage, SortPart, Execution, NatEquation,
+    Permutation, FriVerifier, VerifierCode, VerifierGate, VerifierHash,
 }
 
 impl ChipKind {
-    pub const ALL: [ChipKind; 17] = [
+    /// Only these chips have domains in a HOL statement.
+    pub const PROGRAM: &'static [Self] = Self::ALL.split_at(Self::Permutation as usize).0;
+
+    pub const ALL: [ChipKind; 22] = [
         ChipKind::TypeTable,
         ChipKind::TermTable,
         ChipKind::EqTable,
@@ -28,7 +32,8 @@ impl ChipKind {
         ChipKind::ComputeTable,
         ChipKind::ByteTable,
         Self::Rom, Self::Binding, Self::Resolve, Self::TypeImage, Self::HypImage,
-        Self::SortPart, Self::Execution, Self::NatEquation,
+        Self::SortPart, Self::Execution, Self::NatEquation, Self::Permutation, Self::FriVerifier,
+        Self::VerifierCode, Self::VerifierGate, Self::VerifierHash,
     ];
 
     pub fn name(self) -> &'static str {
@@ -45,6 +50,11 @@ impl ChipKind {
             Self::Rom => "Rom", Self::Binding => "Binding", Self::Resolve => "Resolve",
             Self::TypeImage => "TypeImage", Self::HypImage => "HypImage", Self::SortPart => "SortPart",
             Self::Execution => "Execution", Self::NatEquation => "NatEquation",
+            Self::Permutation => "Permutation",
+            Self::FriVerifier => "FriVerifier",
+            Self::VerifierCode => "VerifierCode",
+            Self::VerifierGate => "VerifierGate",
+            Self::VerifierHash => "VerifierHash",
         }
     }
 
@@ -155,12 +165,29 @@ impl ChipKind {
                 "is_mod", "div_inv", "is_const", "is_pair", "is_fst", "is_snd", "is_pair_test",
             ],
             ChipKind::ByteTable => &["active", "val", "mult"],
+            Self::VerifierCode | Self::VerifierGate | Self::VerifierHash => {
+                return (0..self.num_cols()).map(|i| format!("{}_{}", self.name(), i)).collect();
+            }
+            Self::Permutation => return crate::semantics::hash::names(),
+            Self::FriVerifier => return crate::semantics::fri::names(),
             _ => crate::semantics::names(self),
         };
         names.iter().map(|s| (*s).to_string()).collect()
     }
 
     pub fn num_cols(self) -> usize {
+        match self {
+            Self::VerifierCode => return crate::semantics::circuit::CODE,
+            Self::VerifierGate => return crate::semantics::circuit::WIDTH,
+            Self::VerifierHash => return crate::semantics::circuit::HASH,
+            _ => {}
+        }
+        if self == Self::Permutation {
+            return crate::semantics::hash::COLUMNS;
+        }
+        if self == Self::FriVerifier {
+            return crate::semantics::fri::COLUMNS;
+        }
         self.col_names().len()
     }
 }
@@ -443,4 +470,16 @@ pub mod byte_cols {
     pub const ACTIVE: usize = 0;
     pub const VAL: usize = 1;
     pub const MULT: usize = 2;
+}
+
+/// Split the last partial IR table once if this saves at least 8192 padded rows.
+pub fn proof_segment_count(steps: usize, cap: usize) -> usize {
+    let cap = cap.max(1);
+    let count = steps.div_ceil(cap).max(1);
+    let tail = steps % cap;
+    if tail <= 16384 || !cap.is_power_of_two() {
+        return count;
+    }
+    let domain = tail.next_power_of_two();
+    count + usize::from(tail <= domain / 2 + domain / 4)
 }

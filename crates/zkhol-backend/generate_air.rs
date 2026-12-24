@@ -32,10 +32,22 @@ enum Expr {
     Local(usize),
 }
 
+// Keep even the permutation kernel within the 4 KiB argument limit.
+// Reconstruct high powers from two entries in the parameter cache.
+const LAMBDA_LIMIT: usize = 192;
+
 impl fmt::Display for Expr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::One => write!(f, "1u"),
+            Self::Power("lambda", k) if *k > LAMBDA_LIMIT => {
+                write!(
+                    f,
+                    "mul(powers.lambda[{}],powers.lambda[{}])",
+                    LAMBDA_LIMIT - 1,
+                    k - LAMBDA_LIMIT - 1
+                )
+            }
             Self::Power(name, k) => write!(f, "powers.{name}[{}]", k - 1),
             Self::Local(i) => write!(f, "v{i}"),
         }
@@ -65,7 +77,10 @@ impl Kernel {
         match e {
             Expr::One => (),
             Expr::Power("beta", k) => self.beta = self.beta.max(k),
-            Expr::Power("lambda", k) => self.lambda = self.lambda.max(k),
+            Expr::Power("lambda", k) => {
+                assert!(k <= 2 * LAMBDA_LIMIT);
+                self.lambda = self.lambda.max(k.min(LAMBDA_LIMIT));
+            }
             Expr::Power(..) => unreachable!(),
             Expr::Local(i) => match LOCALS.with_borrow_mut(|l| l[i].take()) {
                 None => (),

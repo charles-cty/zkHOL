@@ -19,17 +19,7 @@ use zkhol_hol::{
 };
 use zkhol_store::{MemoryBudget, SoaTable, SsdError, SsdStreamStore};
 
-/// Split the last partial IR table once if this saves at least 8192 padded rows.
-pub fn proof_segment_count(steps: usize, cap: usize) -> usize {
-    let cap = cap.max(1);
-    let count = steps.div_ceil(cap).max(1);
-    let tail = steps % cap;
-    if tail <= 16384 || !cap.is_power_of_two() {
-        return count;
-    }
-    let domain = tail.next_power_of_two();
-    count + usize::from(tail <= domain / 2 + domain / 4)
-}
+pub use crate::tables::proof_segment_count;
 
 /// Self-contained Relational SSA IR segment bounded in proof-rule row count.
 #[derive(Debug)]
@@ -190,7 +180,7 @@ impl PublicStatement {
             })
             .collect();
         Self {
-            table_domains: [0; ChipKind::ALL.len()],
+            table_domains: [0; ChipKind::PROGRAM.len()],
             theory: crate::theory::Theory::from_kernel(kernel),
             semantics: crate::semantics::PublicSemantics::new(kernel, compute_traces),
             exported_theorems,

@@ -29,8 +29,9 @@ impl Lowering {
         consumers: &mut crate::witness::Consumers,
     ) -> Result<Self, SsdError> {
         let public = &statement.semantics;
-        let tables = K::ALL
-            .into_iter()
+        let tables = K::PROGRAM
+            .iter()
+            .copied()
             .skip(K::Rom as usize)
             .map(|kind| {
                 Ok((

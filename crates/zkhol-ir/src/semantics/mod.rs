@@ -1,4 +1,7 @@
 //! Symbolic lookup descriptions shared by lowering, packed AIR and scalar OOD.
+pub mod circuit;
+pub mod fri;
+pub mod hash;
 mod logic;
 mod public;
 pub(crate) mod spine;
@@ -63,6 +66,20 @@ pub trait Check<E: AirField> {
 }
 
 pub fn constrain<E: AirField>(k: K, r: &[E], n: &[E], f: &mut impl Check<E>) {
+    match k {
+        K::VerifierCode => return,
+        K::VerifierGate => return circuit::arithmetic(r, f),
+        K::VerifierHash => return circuit::hash(r, n, f),
+        _ => {}
+    }
+    if k == K::FriVerifier {
+        fri::constrain(r, n, f);
+        return;
+    }
+    if k == K::Permutation {
+        hash::constrain(r, n, f);
+        return;
+    }
     if k as u8 >= K::Rom as u8 {
         f.bit(r[0]);
         let inactive = E::from_u32(1) - r[0];
@@ -83,6 +100,20 @@ enum Flow {
 }
 type Emit<'a, E> = dyn FnMut(B, E, &[E], Flow) + 'a;
 fn links<E: zkhol_field::packed::LookupValue>(k: K, r: &[E], emit: &mut Emit<E>) {
+    match k {
+        K::VerifierCode => return emit(B::VerifierCode, r[0], r, Flow::Once),
+        K::VerifierGate => return circuit::arithmetic_links(r, emit),
+        K::VerifierHash => return circuit::hash_links(r, emit),
+        _ => {}
+    }
+    if k == K::FriVerifier {
+        fri::links(r, emit);
+        return;
+    }
+    if k == K::Permutation {
+        hash::links(r, emit);
+        return;
+    }
     if k == K::Rom {
         emit(B::PublicRom, r[0], &r[rom::TAG..rom::MULT], Flow::Read);
         emit(

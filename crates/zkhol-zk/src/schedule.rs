@@ -136,7 +136,18 @@ impl Cost {
         // The hiding oracle has 16 columns on 4n rows and one tree.
         // Include the extra quotient coefficients and temporary mixing buffers.
         let hiding = mask_bytes * 576;
-        let extra = hiding + mask_bytes * (m + a + 96) + padding;
+        // The verifier tables are wide. Each SIMD worker can hold both
+        // main rows, the packed auxiliary row and all lookup expressions.
+        let wide_scratch = if matches!(
+            chip,
+            ChipKind::Permutation | ChipKind::FriVerifier | ChipKind::VerifierHash
+        ) {
+            let packed = 16 * size_of::<zkhol_field::Ext4>() as u64;
+            workers.min(n) * packed * (2 * m + a / 4 + 4 * slots)
+        } else {
+            0
+        };
+        let extra = hiding + mask_bytes * (m + a + 96) + padding + wide_scratch;
         Ok(Self {
             streamed: streamed + extra,
             aux_streamed: aux_streamed + extra,
@@ -187,7 +198,7 @@ pub(crate) fn split_proof_bytes(
     cfg: &FriConfig,
 ) -> Result<u64, StarkError> {
     let mut proof = ProofMemory::rules(public.total_proof_steps, Some(cap), cfg)?;
-    for chip in ChipKind::ALL {
+    for &chip in ChipKind::PROGRAM {
         let rows = public.table_domains[chip as usize];
         if rows > 0 && chip != ChipKind::ProofRuleTable {
             proof.include(Cost::new(chip, cfg.trace_rows(rows), cfg)?);
