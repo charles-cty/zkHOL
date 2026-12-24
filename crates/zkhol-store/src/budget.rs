@@ -70,7 +70,7 @@ pub struct MemoryBudget {
     peak_committed: AtomicU64,
     gate: Mutex<()>,
     sample: Mutex<Option<(std::time::Instant, MemorySnapshot)>>,
-    max_vram_bytes: u64,
+    max_vram_bytes: std::sync::OnceLock<u64>,
     live_ram_bytes: AtomicU64,
     peak_ram_bytes: AtomicU64,
     live_vram_bytes: AtomicU64,
@@ -111,7 +111,7 @@ impl MemoryBudget {
 
     /// The runtime owns a single reusable device pool.
     pub fn set_live_vram(&self, bytes: u64) {
-        assert!(bytes <= self.max_vram_bytes);
+        assert!(bytes <= self.max_vram_bytes());
         self.live_vram_bytes.store(bytes, Ordering::Relaxed);
     }
 
@@ -124,7 +124,11 @@ impl MemoryBudget {
             peak_committed: AtomicU64::default(),
             gate: Mutex::new(()),
             sample: Mutex::new(None),
-            max_vram_bytes,
+            max_vram_bytes: if max_vram_bytes == 0 {
+                Default::default()
+            } else {
+                max_vram_bytes.into()
+            },
             live_ram_bytes: AtomicU64::new(0),
             peak_ram_bytes: AtomicU64::new(0),
             live_vram_bytes: AtomicU64::new(0),
@@ -144,7 +148,15 @@ impl MemoryBudget {
     }
 
     pub fn max_vram_bytes(&self) -> u64 {
+        self.max_vram_bytes.get().copied().unwrap_or(0)
+    }
+
+    /// Attach the device limit once, after the driver reports free memory.
+    /// Existing host reservations stay on the same account.
+    pub fn attach_device(&self, limit: u64) {
         self.max_vram_bytes
+            .set(limit)
+            .expect("device already attached");
     }
 
     pub fn live_ram_bytes(&self) -> u64 {
@@ -291,7 +303,7 @@ impl MemoryBudget {
             max_ram_bytes: self.max_ram_bytes,
             live_ram_bytes: self.live_ram_bytes(),
             peak_ram_bytes: self.peak_ram_bytes(),
-            max_vram_bytes: self.max_vram_bytes,
+            max_vram_bytes: self.max_vram_bytes(),
             live_vram_bytes: self.live_vram_bytes.load(Ordering::Relaxed),
             spilled_ssd_bytes: self.spilled_ssd_bytes.load(Ordering::Relaxed),
             total_ssd_writes: self.total_ssd_writes.load(Ordering::Relaxed),

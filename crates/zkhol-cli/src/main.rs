@@ -97,6 +97,11 @@ enum Command {
 
 fn runtime(requested: Option<u64>) -> Result<HeterogeneousRuntime> {
     let rt = HeterogeneousRuntime::auto(requested)?;
+    report_runtime(&rt, requested);
+    Ok(rt)
+}
+
+fn report_runtime(rt: &HeterogeneousRuntime, requested: Option<u64>) {
     println!(
         "[zkHOL] {} | Requested {} | Effective target {} MiB",
         rt.plan.summary(),
@@ -105,7 +110,6 @@ fn runtime(requested: Option<u64>) -> Result<HeterogeneousRuntime> {
             .unwrap_or_else(|| "auto".into()),
         rt.budget.max_ram_bytes() >> 20
     );
-    Ok(rt)
 }
 
 fn memory_report(rt: &HeterogeneousRuntime) {
@@ -188,49 +192,55 @@ fn main() -> Result<()> {
                 })
             });
             anyhow::ensure!(output != input, "input and output paths must differ");
-            let rt = if statement_only {
-                None
-            } else {
-                Some(runtime(ram_budget_mb)?)
-            };
-            let _source = rt
-                .as_ref()
-                .map(|rt| {
-                    rt.budget.try_reserve(
-                        std::fs::metadata(&input)
-                            .map_or(0, |m| m.len())
-                            .saturating_mul(24)
-                            .saturating_add(256 << 10),
-                        "source parsing",
-                    )
-                })
-                .transpose()?;
-            let src = std::fs::read_to_string(&input)
-                .with_context(|| format!("failed to read {}", input.display()))?;
-            let holtrace = match format {
-                InputFormat::Auto => {
-                    input.extension().is_some_and(|ext| ext == "50") || src.starts_with("HOLTrace ")
-                }
-                InputFormat::Holtrace => true,
-                InputFormat::Holp => false,
-            };
-            let t0 = Instant::now();
-            let mut kernel = HolKernel::new();
-            let mut script_res = if holtrace {
-                let res = import_holtrace(&mut kernel, &src, &theorems)?;
-                println!(
-                    "[zkHOL] HOLTrace 1 checked by holtrace-verify (C) | {} exported theorems",
-                    res.exported_theorems.len()
-                );
-                res
-            } else {
-                anyhow::ensure!(theorems.is_empty(), "--theorem requires HOLTrace 1 input");
-                execute_holp_script(&mut kernel, &src)?
-            };
+            let setup = Instant::now();
+            let load = || -> Result<_> {
+                let src = std::fs::read_to_string(&input)
+                    .with_context(|| format!("failed to read {}", input.display()))?;
+                let holtrace = match format {
+                    InputFormat::Auto => {
+                        input.extension().is_some_and(|ext| ext == "50")
+                            || src.starts_with("HOLTrace ")
+                    }
+                    InputFormat::Holtrace => true,
+                    InputFormat::Holp => false,
+                };
+                let t0 = Instant::now();
+                let mut kernel = HolKernel::new();
+                let script_res = if holtrace {
+                    let res = import_holtrace(&mut kernel, &src, &theorems)?;
+                    println!(
+                        "[zkHOL] HOLTrace 1 checked by holtrace-verify (C) | {} exported theorems",
+                        res.exported_theorems.len()
+                    );
+                    res
+                } else {
+                    anyhow::ensure!(theorems.is_empty(), "--theorem requires HOLTrace 1 input");
+                    execute_holp_script(&mut kernel, &src)?
+                };
 
-            drop(src);
-            drop(_source);
-            let imported = Instant::now();
+                drop(src);
+                Ok((kernel, script_res, t0, Instant::now()))
+            };
+            let (rt, input_result) = if statement_only {
+                (None, load())
+            } else {
+                let bytes = std::fs::metadata(&input)
+                    .map_or(0, |m| m.len())
+                    .saturating_mul(24)
+                    .saturating_add(256 << 10);
+                let (rt, result) = HeterogeneousRuntime::with_input(ram_budget_mb, bytes, load)?;
+                report_runtime(&rt, ram_budget_mb);
+                (Some(rt), result)
+            };
+            let (mut kernel, mut script_res, t0, imported) = input_result?;
+            let compute_start = Instant::now();
+            if std::env::var_os("ZKHOL_PROFILE").is_some() {
+                eprintln!(
+                    "[zkHOL] Setup and import {:.2} ms | Runtime wait {:.2} ms",
+                    (compute_start - setup).as_secs_f64() * 1000.0,
+                    (compute_start - imported).as_secs_f64() * 1000.0
+                );
+            }
             let mut compute_traces = Vec::new();
             if let Some(spec) = compute {
                 let (thm_name, thm_id, trace) = run_compute_spec(&mut kernel, &spec, 1)?;
@@ -311,7 +321,7 @@ fn main() -> Result<()> {
                 eprintln!(
                     "[zkHOL] Import {:.2} ms | Compute witness {:.2} ms | Lowering {:.2} ms | Prove {:.2} ms | Finalize {:.2} ms",
                     (imported - t0).as_secs_f64() * 1000.0,
-                    (lowering - imported).as_secs_f64() * 1000.0,
+                    (lowering - compute_start).as_secs_f64() * 1000.0,
                     (t_prove - lowering).as_secs_f64() * 1000.0,
                     prove_ms,
                     proved.elapsed().as_secs_f64() * 1000.0,

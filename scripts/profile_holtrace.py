@@ -99,7 +99,7 @@ def profile_data(text):
     data["phases_ms"] = {
         name: float(t) for name, t in re.findall(
             r"(?:^\[(?:HOLTrace|zkHOL)\] |\| |^\S+ )(Verify|Select|Recheck|Name index|"
-            r"Parse and replay|Import|Compute witness|Lowering|Prove|Finalize|"
+            r"Parse and replay|Setup and import|Runtime wait|Import|Compute witness|Lowering|Prove|Finalize|"
             r"Serialize and persist|main commitments) ([\d.]+) ms", text, re.M)
     }
     cached = re.search(r"main commitments [\d.]+ ms, (\d+) cached, (\d+) device", text)

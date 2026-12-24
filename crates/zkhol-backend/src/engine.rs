@@ -576,6 +576,16 @@ pub struct HeterogeneousRuntime {
 impl HeterogeneousRuntime {
     /// Auto-detect hardware and initialize the optimal 3-tier runtime.
     pub fn auto(ram_budget_mib: Option<u64>) -> Result<Self, SsdError> {
+        Ok(Self::with_input(ram_budget_mib, 0, || ())?.0)
+    }
+
+    /// Admit the input before reading it. Overlap device initialization with
+    /// replay only when there is room for both the input and the CUDA context.
+    pub fn with_input<T>(
+        ram_budget_mib: Option<u64>,
+        input_bytes: u64,
+        load: impl FnOnce() -> T,
+    ) -> Result<(Self, T), SsdError> {
         let policy = GpuEligibilityPolicy {
             allow_gpu: cfg!(feature = "cuda") && std::env::var_os("ZKHOL_CPU_ONLY").is_none(),
             ..Default::default()
@@ -589,24 +599,39 @@ impl HeterogeneousRuntime {
             )
         })?;
         let bytes = bytes.min(plan.recommended_ram_budget_mib << 20);
-        let cpu = || -> (Arc<dyn ComputeBackend>, Arc<MemoryBudget>) {
-            (
-                Arc::new(CpuSimdBackend::new()),
-                MemoryBudget::process_target(bytes),
-            )
+        let budget = MemoryBudget::process_target(bytes);
+        let init = || {
+            let cpu = || -> Arc<dyn ComputeBackend> { Arc::new(CpuSimdBackend::new()) };
+            #[cfg(feature = "cuda")]
+            let backend = crate::cuda::select(&mut plan, &policy, &budget).unwrap_or_else(cpu);
+            #[cfg(not(feature = "cuda"))]
+            let backend = cpu();
+            plan.selected_compute_tier = backend.tier();
+            let ssd = Arc::new(SsdStreamStore::new_temp(budget.clone())?);
+            Ok::<_, SsdError>(Self {
+                plan,
+                backend,
+                budget: budget.clone(),
+                ssd,
+            })
         };
-        #[cfg(feature = "cuda")]
-        let (backend, budget) = crate::cuda::select(&mut plan, &policy, bytes).unwrap_or_else(cpu);
-        #[cfg(not(feature = "cuda"))]
-        let (backend, budget) = cpu();
-        plan.selected_compute_tier = backend.tier();
-        let ssd = Arc::new(SsdStreamStore::new_temp(budget.clone())?);
-        Ok(Self {
-            plan,
-            backend,
-            budget,
-            ssd,
-        })
+        if policy.allow_gpu
+            && input_bytes != 0
+            && budget.available().saturating_sub(input_bytes) >= 256 << 20
+        {
+            let _source = budget.try_reserve(input_bytes, "source parsing")?;
+            return std::thread::scope(|scope| {
+                let device = scope.spawn(init);
+                let input = load();
+                let rt = device
+                    .join()
+                    .unwrap_or_else(|e| std::panic::resume_unwind(e))?;
+                Ok((rt, input))
+            });
+        }
+        let rt = init()?;
+        let _source = budget.try_reserve(input_bytes, "source parsing")?;
+        Ok((rt, load()))
     }
 
     /// Force CPU-only backend with explicit RAM budget (used for deterministic tests/benchmarks).

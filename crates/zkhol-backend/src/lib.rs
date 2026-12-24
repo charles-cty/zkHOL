@@ -32,6 +32,17 @@ mod tests {
     }
 
     #[test]
+    fn input_admission_precedes_the_loader_and_releases_its_permit() {
+        let mut calls = 0;
+        let denied = HeterogeneousRuntime::with_input(Some(64), 65 << 20, || calls += 1);
+        assert!(denied.is_err());
+        assert_eq!(calls, 0);
+        let (rt, ()) = HeterogeneousRuntime::with_input(Some(64), 1024, || calls += 1).unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(rt.budget.stats().reserved_bytes, 0);
+    }
+
+    #[test]
     fn runtime_reports_the_active_backend() {
         let rt = HeterogeneousRuntime::auto(None).unwrap();
         assert_eq!(rt.plan.selected_compute_tier, rt.backend.tier());

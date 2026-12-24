@@ -83,8 +83,9 @@ impl Drop for CudaBackend {
 pub(super) fn select(
     plan: &mut HardwarePlan,
     policy: &GpuEligibilityPolicy,
-    ram: u64,
-) -> Option<(Arc<dyn ComputeBackend>, Arc<MemoryBudget>)> {
+    budget: &Arc<MemoryBudget>,
+) -> Option<Arc<dyn ComputeBackend>> {
+    let ram = budget.max_ram_bytes();
     // Leave room for the CUDA driver and its host allocations. A context
     // alone can consume more than a small CLI process target.
     if ram < 128 << 20 || !policy.allow_gpu {
@@ -148,7 +149,7 @@ pub(super) fn select(
         if requested.is_none() && (info.eligible == 0 || !profile.eligible) {
             continue;
         }
-        match CudaBackend::open(id, ram) {
+        match CudaBackend::open_with_budget(id, budget.clone()) {
             Ok(gpu) => {
                 let mode = if requested.is_some() {
                     "explicit"
@@ -164,8 +165,7 @@ pub(super) fn select(
                 if plan.detected_gpus.is_empty() {
                     plan.detected_gpus.push(profile);
                 }
-                let budget = gpu.budget.clone();
-                return Some((Arc::new(gpu), budget));
+                return Some(Arc::new(gpu));
             }
             Err(reason) => eprintln!("Cannot initialize CUDA device {id}: {reason}"),
         }
@@ -214,7 +214,13 @@ fn twiddles(n: usize, stages: &[Vec<u32>]) -> Vec<*const u32> {
 }
 
 impl CudaBackend {
+    #[cfg(test)]
     fn open(id: i32, ram: u64) -> Result<Self, String> {
+        Self::open_with_budget(id, MemoryBudget::process_target(ram))
+    }
+
+    fn open_with_budget(id: i32, budget: Arc<MemoryBudget>) -> Result<Self, String> {
+        let ram = budget.max_ram_bytes();
         let mut handle = ptr::null_mut();
         let mut limit = 0;
         // SAFETY: Both output pointers are valid. Drop releases the context.
@@ -226,7 +232,7 @@ impl CudaBackend {
         // as a portable hint for the CPU handoff, bounded for small chips.
         // SAFETY: The context was initialized by the successful open.
         let sms = unsafe { zkhol_cuda_sm_count(handle) }.clamp(1, 1024) as usize;
-        let budget = MemoryBudget::process_target_with_vram(ram, limit as u64);
+        budget.attach_device(limit as u64);
         // Optional pinned staging for batches of short, disjoint host columns.
         let bytes = (ram / 128).min(4 << 20);
         let staging = (bytes >= 1 << 20)
