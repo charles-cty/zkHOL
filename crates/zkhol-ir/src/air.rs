@@ -471,6 +471,7 @@ fn eval_chip_main_and_ast_air<E: AirField>(
 
             // Padding safety
             f.assert_zero_everywhere((one - active) * thm_id);
+            f.assert_zero_transition(next_active * (next[proof_cols::THM_ID] - thm_id - one));
             f.assert_zero_everywhere((one - active) * thm_mult);
             f.assert_zero_everywhere((one - active) * is_exp);
             f.assert_zero_transition((one - active) * next_active);

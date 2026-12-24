@@ -45,6 +45,23 @@ use zkhol_field::{BabyBear, Digest, Ext4, GENERATOR, Transcript, poseidon2::Obse
 use zkhol_ir::AstDigestLookup;
 use zkhol_ir::ChipKind;
 
+/// Keep the interval terms separate from the shared chip AIR.
+pub(crate) const RULE_WEIGHT_LOG: usize = 9;
+
+/// The active prefix and consecutive IDs determine all intermediate rows.
+pub(crate) fn rule_boundaries<T>(
+    n: usize,
+    len: usize,
+    first: T,
+    one: T,
+    zero: T,
+) -> impl Iterator<Item = (usize, usize, T)> {
+    use zkhol_ir::proof_cols::{ACTIVE, THM_ID};
+    [(THM_ID, 0, first), (ACTIVE, len - 1, one)]
+        .into_iter()
+        .chain((len < n).then_some((ACTIVE, len, zero)))
+}
+
 pub(crate) const CHIP_DOMAIN: &[u8] = b"zkHOL::Chip::FRI";
 
 fn nonzero(transcript: &mut Transcript<impl Observer>) -> Result<Ext4, StarkError> {
@@ -345,7 +362,7 @@ fn prove_attempt(
         Some(data) => data,
         None => Prepared::Host(plans.commit_main(
             input,
-            mask_seed,
+            mask_seed.filter(|_| chip != ChipKind::VerifierCode),
             backend,
             ssd_main,
             stream_batch_cols,
@@ -616,6 +633,7 @@ fn prove_attempt(
             challenges: &challenges,
         };
         if oracle.is_none()
+            && plans.rule_range.is_none()
             && let Some(result) = backend.try_air_commit(
                 resident,
                 &batch,
@@ -655,6 +673,40 @@ fn prove_attempt(
     drop(inv_shift_powers);
     drop(quot_evals_ext4);
 
+    if let Some((start, len)) = plans.rule_range {
+        // Bind the ordered rule interval with three boundary quotients.
+        // The first 512 powers are reserved for the shared chip AIR.
+        if chip != ChipKind::ProofRuleTable
+            || main_coeffs.is_empty()
+            || len == 0
+            || len > domain_size
+        {
+            return Err(StarkError::VerificationFailed(
+                "invalid rule interval".into(),
+            ));
+        }
+        let mut weight = lambda.pow(1 << RULE_WEIGHT_LOG);
+        let first = BabyBear::from(start + 1);
+        for (column, row, expected) in
+            rule_boundaries(domain_size, len, first, BabyBear::ONE, BabyBear::ZERO)
+        {
+            let x = g.pow(row as u64);
+            let coeffs = &main_coeffs[column];
+            let mut carry = BabyBear::ZERO;
+            for i in (1..coeffs.len()).rev() {
+                carry = carry * x + coeffs[i];
+                for (j, v) in weight.mul_base(carry).0.into_iter().enumerate() {
+                    quot_chunk_coeffs[4 * ((i - 1) / domain_size) + j][(i - 1) % domain_size] += v;
+                }
+            }
+            if carry * x + coeffs[0] != expected {
+                return Err(StarkError::VerificationFailed(
+                    "incorrect rule boundary".into(),
+                ));
+            }
+            weight *= lambda;
+        }
+    }
     if let Some(mask) = oracle {
         mask.blind_quotient(&mut quot_chunk_coeffs, g_last);
     }

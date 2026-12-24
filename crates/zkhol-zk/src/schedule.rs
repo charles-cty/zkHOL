@@ -227,6 +227,48 @@ fn segment_bytes(steps: usize, rows: usize, cfg: &FriConfig) -> Result<u64, Star
     Ok(metadata + lowering.max(resident + proof.bytes()))
 }
 
+/// Each recursive rule leaf has its own NTT domain. Lowering can spill
+/// completed rule tables. Check reduction costs once global shapes are known.
+pub fn recursive_segment_rows(
+    steps: usize,
+    cap: usize,
+    cfg: &FriConfig,
+    budget: &MemoryBudget,
+) -> Result<usize, StarkError> {
+    if cap == 0 || steps >= 1 << 26 || !cfg.supported() {
+        return Err(StarkError::VerificationFailed(
+            "invalid recursive segment parameters".into(),
+        ));
+    }
+    let mut rows = steps.max(1).min(cap).min(MAX_RULE_ROWS);
+    let available = budget.available();
+    let mut minimum = u64::MAX;
+    loop {
+        let n = cfg.trace_rows(rows.max(8).next_power_of_two());
+        let kind = ChipKind::ProofRuleTable;
+        let cost = Cost::new(kind, n, cfg)?;
+        let count = zkhol_ir::lower::proof_segment_count(steps, rows);
+        let input = 4 * kind.num_cols() as u64 * n.max(16) as u64;
+        let pending = cost.proof * (count.ilog2() as u64 + 2);
+        let leaf = cost.minimum_workspace() + cost.plan + pending;
+        let required = input + leaf.max(steps as u64 * 96) + 8192 * count as u64 + (2 << 20);
+        minimum = minimum.min(required);
+        if required.saturating_mul(5).div_ceil(4) <= available {
+            return Ok(rows);
+        }
+        if rows <= 16 {
+            break;
+        }
+        rows = 1 << (rows - 1).ilog2();
+    }
+    Err(BudgetError {
+        phase: "recursive leaf planning".into(),
+        required: minimum.saturating_mul(5).div_ceil(4),
+        available,
+    }
+    .into())
+}
+
 /// Try the requested cap, then smaller power-of-two caps. The logical
 /// domain stays fixed. The prover checks the actual global tables later.
 pub fn segment_rows(

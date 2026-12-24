@@ -231,7 +231,10 @@ fn commit_tables(
                 )
                 && rt.budget.available() >= cost.main + largest + digest_bytes;
             let input = tbl.input()?;
-            let mask_seed = cfg.zero_knowledge.then(random_mask_seed).transpose()?;
+            let secret = cfg.zero_knowledge.then(random_mask_seed).transpose()?;
+            // Only the fixed verifier instructions are public. The lookup
+            // masks and the rest of this STARK still use a fresh secret.
+            let mask_seed = secret.filter(|_| *chip != ChipKind::VerifierCode);
             let device = slot.and_then(|slot| {
                 let MainTrace::Columns(cols) = &input else {
                     return None;
@@ -293,7 +296,7 @@ fn commit_tables(
                 device,
                 proof,
                 prefetched: None,
-                secrets: mask_seed.map(Secrets::single),
+                secrets: secret.map(Secrets::single),
                 mask_root: None,
                 hiding: None,
             }));

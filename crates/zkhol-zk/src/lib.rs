@@ -10,6 +10,7 @@ pub mod stark;
 
 pub use fri::{FriConfig, FriProof};
 pub use merkle::{MerkleProof, MerkleTree};
+pub use recursion::recursive::{RecursiveKey, RecursiveProof};
 pub use recursion::{
     AggregationTree, SegmentProof, ZkHolProof, verify_zkhol_proof, verify_zkhol_proof_against,
 };

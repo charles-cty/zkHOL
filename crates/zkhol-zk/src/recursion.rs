@@ -7,6 +7,7 @@ pub mod hash_trace;
 #[cfg(feature = "prover")]
 pub(crate) mod layout;
 mod paths;
+pub mod recursive;
 
 use crate::stark::{ChipStarkProof, StarkError, verify_chip_observed};
 use crate::{FriConfig, FriProof, MerkleProof};

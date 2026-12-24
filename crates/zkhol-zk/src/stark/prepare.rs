@@ -11,6 +11,7 @@ use zkhol_field::{BabyBear as F, Digest, GENERATOR, NttPlan, poseidon2::RowHashS
 pub(crate) struct Plans {
     pub n: NttPlan,
     pub edge_width: usize,
+    pub rule_range: Option<(usize, usize)>,
     pub lde: NttPlan,
     pub(crate) powers: Vec<F>,
 }
@@ -20,6 +21,7 @@ impl Plans {
         let shift = F::new(GENERATOR);
         Self {
             edge_width: cfg.mask_width(),
+            rule_range: None,
             n: NttPlan::new(n.trailing_zeros() as usize),
             lde: NttPlan::new((n * cfg.blowup).trailing_zeros() as usize),
             powers: zkhol_field::ntt::geometric(
