@@ -48,6 +48,8 @@ pub(crate) struct Cost {
     pub workspace: u64,
     pub aux_streamed: u64,
     pub proof: u64,
+    /// Portion of the proof released after the parent witness is ready.
+    pub authentication: u64,
     pub streamed: u64,
 }
 
@@ -82,13 +84,14 @@ impl Cost {
         let q = cfg.num_queries as u64;
         // One row per commitment plus sibling paths, FRI openings and
         // vector headers. Each FRI round shortens both paths by one level.
-        let proof = 4096
+        let commitments = 3 + cfg.zero_knowledge as u64;
+        let authentication =
+            q * (32 * commitments * (depth + 2) + 32 * depth * (depth + 5) + 128 * depth);
+        let proof = authentication
+            + 4096
             + 32 * (m + a + 12)
-            + q * (4 * (m + a + 12)
-                + 96 * (depth + 2)
-                + 32 * depth * (depth + 5)
-                + 128 * depth
-                + 256);
+            + q * (4 * (m + a + 12) + 256)
+            + (cfg.zero_knowledge as u64) * (1024 + q * 64);
         // A masked trace adds n/4 field elements per column and shift
         // vector. Small tables also need a padded input for LogUp.
         let mask_bytes = if cfg.zero_knowledge { n } else { 0 };
@@ -97,12 +100,6 @@ impl Cost {
         } else {
             0
         };
-        let proof = proof
-            + if cfg.zero_knowledge {
-                1024 + q * (64 + 32 * (depth + 2))
-            } else {
-                0
-            };
         let plan = 4096 + 44 * n + mask_bytes;
         let main = n * (20 * m + 256) + 64 * m + mask_bytes * m;
         let workers = rayon::current_num_threads() as u64;
@@ -157,6 +154,7 @@ impl Cost {
             hiding,
             workspace: workspace + extra,
             proof,
+            authentication,
         })
     }
 }

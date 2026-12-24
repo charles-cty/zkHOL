@@ -358,3 +358,122 @@ fn permutation_batches_bind_the_selected_verifier_calls() {
     drop(trace);
     assert_eq!(rt.budget.stats().reserved_bytes, 0);
 }
+
+#[test]
+fn program_fri_aggregation_binds_every_table_to_the_approved_statement() {
+    use zkhol_field::{BabyBear, Ext4};
+    use zkhol_zk::{
+        AggregationTree,
+        recursion::fri_verifier::{AggregatedProof, TableQueries},
+    };
+
+    let rt = HeterogeneousRuntime::cpu_with_budget(128 << 20).unwrap();
+    let mut ir = segmented_chain(&rt, 7, 3);
+    assert_eq!(ir.segments.len(), 3);
+    let expected = ir.statement.clone();
+    let cfg = FriConfig {
+        num_queries: 2,
+        zero_knowledge: true,
+        ..FriConfig::default()
+    };
+    let source = prove_zkhol_program(&mut ir, cfg.clone(), &rt).unwrap();
+    drop(ir);
+    let root = source.root_digest;
+    let guard = rt
+        .budget
+        .try_reserve(rt.budget.available() - 1024, "other job")
+        .unwrap();
+    assert!(matches!(
+        AggregatedProof::aggregate(source.clone(), &expected, &cfg, &rt),
+        Err(StarkError::Budget(_))
+    ));
+    drop(guard);
+    let mut changed = source.clone();
+    let AggregationTree::Leaf(seg) = &mut changed.tree else {
+        panic!()
+    };
+    seg.chip_proofs[0].main_proof.siblings[0][0] += BabyBear::ONE;
+    assert!(AggregatedProof::aggregate(changed, &expected, &cfg, &rt).is_err());
+    assert_eq!(rt.budget.stats().reserved_bytes, 0);
+    let mut changed = source.clone();
+    let AggregationTree::Leaf(seg) = &mut changed.tree else {
+        panic!()
+    };
+    seg.chip_proofs[0].hiding.as_mut().unwrap().rows[0][15] += BabyBear::ONE;
+    assert!(AggregatedProof::aggregate(changed, &expected, &cfg, &rt).is_err());
+    let aggregate = AggregatedProof::aggregate(source, &expected, &cfg, &rt).unwrap();
+    assert_eq!(rt.budget.stats().reserved_bytes, 0);
+    assert_eq!(rt.budget.live_ram_bytes(), 0);
+    let bytes = serde_json::to_vec(&aggregate).unwrap();
+    drop(aggregate);
+    let proof: AggregatedProof = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(proof.program.root_digest, root);
+    let AggregationTree::Leaf(seg) = &proof.program.tree else {
+        panic!()
+    };
+    assert!(seg.chip_proofs.len() > 1);
+    assert!(
+        seg.chip_proofs
+            .iter()
+            .all(|cp| cp.fri.positions.len() == cfg.num_queries
+                && cp.openings.is_empty()
+                && cp.hiding.as_ref().unwrap().rows.is_empty())
+    );
+    assert_eq!(proof.fri[0].chip, ChipKind::Permutation);
+    assert_eq!(proof.fri[1].chip, ChipKind::FriVerifier);
+    assert!(proof.fri.iter().all(|cp| cp.hiding.is_some()));
+    proof.verify(&expected, &cfg).unwrap();
+
+    let mut other = expected.clone();
+    other.exported_theorems[0].name.push('x');
+    assert!(proof.verify(&other, &cfg).is_err());
+    let mut settings = cfg.clone();
+    settings.zero_knowledge = false;
+    assert!(proof.verify(&expected, &settings).is_err());
+    settings = cfg.clone();
+    settings.num_queries += 1;
+    assert!(proof.verify(&expected, &settings).is_err());
+    let check = |edit: fn(&mut AggregatedProof)| {
+        let mut changed = proof.clone();
+        edit(&mut changed);
+        assert!(changed.verify(&expected, &cfg).is_err());
+    };
+    check(|p| p.fri.swap(0, 1));
+    check(|p| p.fri[1].main_root[0] += BabyBear::ONE);
+    check(|p| p.fri[0].hiding = None);
+    check(|p| p.program.root_digest[0] += BabyBear::ONE);
+    let check_chip = |edit: fn(&mut zkhol_zk::ChipStarkProof<TableQueries, ()>)| {
+        let mut changed = proof.clone();
+        let AggregationTree::Leaf(seg) = &mut changed.program.tree else {
+            panic!()
+        };
+        edit(&mut seg.chip_proofs[0]);
+        assert!(changed.verify(&expected, &cfg).is_err());
+    };
+    check_chip(|cp| cp.fri.positions.clear());
+    check_chip(|cp| cp.fri.positions[0] = usize::MAX);
+    check_chip(|cp| cp.fri.draws.eta += Ext4::ONE);
+    check_chip(|cp| cp.fri.draws.lambda += Ext4::ONE);
+    check_chip(|cp| cp.fri.draws.z += Ext4::ONE);
+    check_chip(|cp| cp.fri.draws.hiding = None);
+    check_chip(|cp| cp.fri.draws.hiding.as_mut().unwrap()[0] += Ext4::ONE);
+    check_chip(|cp| cp.fri.draws.hiding.as_mut().unwrap()[1] += Ext4::ONE);
+    check_chip(|cp| cp.hiding.as_mut().unwrap().rows.push([BabyBear::ZERO; 16]));
+    check_chip(|cp| cp.ood.aux_at_gz[0] += Ext4::ONE);
+    check_chip(|cp| cp.ood.main_at_z.clear());
+    check_chip(|cp| cp.chip = ChipKind::FriVerifier);
+    // Swapping distinct draws preserves the set of authenticated rows.
+    // Only the FRI relation checks their order.
+    let mut changed = proof;
+    let AggregationTree::Leaf(seg) = &mut changed.program.tree else {
+        panic!()
+    };
+    if let Some(cp) = seg
+        .chip_proofs
+        .iter_mut()
+        .find(|cp| cp.fri.positions[0] != cp.fri.positions[1])
+    {
+        cp.fri.positions.swap(0, 1);
+        assert!(changed.verify(&expected, &cfg).is_err());
+    }
+}
