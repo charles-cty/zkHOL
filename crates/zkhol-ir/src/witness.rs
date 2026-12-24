@@ -14,14 +14,15 @@ pub(crate) type CloseKey = (u32, u32, u32, u32);
 #[derive(Default)]
 pub(crate) struct Consumers {
     pub ops: HashMap<HypKey, u32>,
-    pub structures: HashMap<u32, u32>,
+    pub structures: Vec<u32>,
     pub closes: HashMap<CloseKey, u32>,
     pub bytes: Vec<u32>,
 }
 
 impl Consumers {
-    pub fn new() -> Self {
+    pub fn new(hyps: usize) -> Self {
         Self {
+            structures: vec![0; hyps + 1],
             bytes: vec![0; 256],
             ..Self::default()
         }
@@ -109,18 +110,18 @@ impl Consumers {
             row[h::HA] = F::new(head);
             row[h::TA] = F::new(tail);
             row[h::HAS_HS_A] = F::ONE;
-            *self.structures.entry(lhs).or_default() += 1;
+            self.structures[lhs as usize] += 1;
         }
         if union {
             let (head, tail) = parts(rhs);
             row[h::HB] = F::new(head);
             row[h::TB] = F::new(tail);
             row[h::HAS_HS_B] = F::ONE;
-            *self.structures.entry(rhs).or_default() += 1;
+            self.structures[rhs as usize] += 1;
         }
         if union || matches!(case, h::C_SING | h::C_R_REC) {
             row[h::HAS_HS_RES] = F::ONE;
-            *self.structures.entry(res).or_default() += 1;
+            self.structures[res as usize] += 1;
         }
         if let Some((a, b, r)) = sub {
             row[h::HAS_SUB_OP] = F::ONE;

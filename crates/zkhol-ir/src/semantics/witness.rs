@@ -3,7 +3,9 @@ use crate::{sort_cols as s, symbol_fingerprint};
 use hashbrown::{HashMap, HashSet};
 use std::sync::Arc;
 use zkhol_compute::ComputeTrace;
-use zkhol_hol::{HolKernel, HypSetKey, RuleTag, SortWitnessKind, SubstKind as S, TermKey, TypeKey};
+use zkhol_hol::{
+    HolKernel, HypOpKind, HypSetKey, RuleTag, SortWitnessKind, SubstKind as S, TermKey, TypeKey,
+};
 use zkhol_store::SsdError;
 use zkhol_store::{MemoryBudget, NodeId as Id, SoaTable};
 
@@ -13,7 +15,9 @@ pub(crate) struct Lowering {
     pub subst_reads: Vec<u32>,
     rules: Vec<super::spine::Rule>,
     checks: HashMap<(Id, Id), u32>,
-    seen: HashSet<(u32, u32, Id, Id)>,
+    seen_types: HashSet<(u32, Id, Id)>,
+    roots: HashMap<[F; 5], usize>,
+    pub reads: super::Reads,
 }
 impl Lowering {
     pub fn new(
@@ -22,6 +26,7 @@ impl Lowering {
         statement: &crate::PublicStatement,
         traces: &[ComputeTrace],
         budget: Arc<MemoryBudget>,
+        consumers: &mut crate::witness::Consumers,
     ) -> Result<Self, SsdError> {
         let public = &statement.semantics;
         let tables = K::ALL
@@ -46,7 +51,9 @@ impl Lowering {
             bindings: vec![(F::ZERO, F::ZERO); k.terms.inst_maps().len() + 1],
             checks,
             subst_reads: vec![0; k.terms.subst_witnesses().len()],
-            seen: HashSet::new(),
+            seen_types: HashSet::new(),
+            roots: HashMap::new(),
+            reads: super::Reads::new(),
         };
         for r in public.facts(&statement.theory).unwrap_or_default() {
             this.push(K::Rom, &r)?;
@@ -99,28 +106,6 @@ impl Lowering {
         for map in k.terms.inst_maps() {
             this.bindings[map.id as usize] = this.binding(sharing.binding_id(map.id));
         }
-        for w in k.terms.subst_witnesses() {
-            if !matches!(w.kind, S::TermSubst | S::TypeInst) {
-                continue;
-            }
-            let addr = this.binding(w.subst_id).0.as_u32();
-            if w.kind == S::TypeInst {
-                this.type_image(
-                    k,
-                    addr,
-                    w.aux_param,
-                    k.terms.type_of(w.src_term),
-                    k.terms.type_of(w.dst_term),
-                )?;
-                if let (TermKey::Abs { binder_ty: x, .. }, TermKey::Abs { binder_ty: y, .. }) =
-                    (k.terms.get(w.src_term), k.terms.get(w.dst_term))
-                {
-                    this.type_image(k, addr, w.aux_param, *x, *y)?;
-                }
-            } else if matches!(k.terms.get(w.src_term), TermKey::FVar { .. }) {
-                this.resolve(addr, 3, w.src_term, w.dst_term)?;
-            }
-        }
         // A hypothesis and the conclusion can share the same substitution
         // node. Look up each root by the exact map and source term.
         let mut chain = Vec::new();
@@ -160,19 +145,90 @@ impl Lowering {
                         tail: k.hyps.empty,
                     })
                     .unwrap();
-                row[i::SUB] = F::new(acc.raw());
-                acc = k.hyps.union_result(single, acc).expect("witnessed union");
+                let sub = acc;
+                row[i::SUB] = F::new(sub.raw());
+                acc = k.hyps.union_result(single, sub).expect("witnessed union");
                 row[i::SRC] = F::new(set.raw());
                 row[i::DST] = F::new(acc.raw());
                 row[i::SINGLE] = F::new(single.raw());
                 row[i::HEAD] = F::new(head.raw());
                 row[i::TAIL] = F::new(tail.raw());
                 row[i::RESULT] = F::new(dst.raw());
+                // The set, head and tail come from the same immutable Cons
+                // node. Count both exact operations used by the image fold.
+                consumers.structures[set.raw() as usize] += 1;
+                *consumers
+                    .ops
+                    .entry((
+                        HypOpKind::Singleton as u32,
+                        k.hyps.empty.raw(),
+                        dst.raw(),
+                        single.raw(),
+                        0,
+                    ))
+                    .or_default() += 1;
+                *consumers
+                    .ops
+                    .entry((
+                        HypOpKind::Union as u32,
+                        single.raw(),
+                        sub.raw(),
+                        acc.raw(),
+                        0,
+                    ))
+                    .or_default() += 1;
                 this.push(K::HypImage, &row)?;
             }
         }
         Ok(this)
     }
+    // Preserve provider order, including unused roots. Only a live
+    // substitution row consumes a resolution, once per row.
+    pub fn substitutions(&mut self, k: &HolKernel) -> Result<(), SsdError> {
+        for (index, w) in k.terms.subst_witnesses().iter().enumerate() {
+            if !matches!(w.kind, S::TermSubst | S::TypeInst) {
+                continue;
+            }
+            let addr = self.binding(w.subst_id).0.as_u32();
+            if w.kind == S::TypeInst {
+                self.type_image(
+                    k,
+                    addr,
+                    w.aux_param,
+                    k.terms.type_of(w.src_term),
+                    k.terms.type_of(w.dst_term),
+                )?;
+                if let (TermKey::Abs { binder_ty: x, .. }, TermKey::Abs { binder_ty: y, .. }) =
+                    (k.terms.get(w.src_term), k.terms.get(w.dst_term))
+                {
+                    self.type_image(k, addr, w.aux_param, *x, *y)?;
+                }
+            } else if matches!(k.terms.get(w.src_term), TermKey::FVar { .. }) {
+                self.resolve(
+                    addr,
+                    3,
+                    w.src_term,
+                    w.dst_term,
+                    self.subst_reads[index] != 0,
+                )?;
+            }
+        }
+        // Zero denotes a hit or the end of the map. Batch inversion
+        // preserves these zeros and bounds scratch space per tile.
+        for tile in self
+            .table(K::Resolve)
+            .col_slice_mut(q::INV)
+            .unwrap()
+            .chunks_mut(4096)
+        {
+            let inverse = F::batch_inverse(tile);
+            tile.copy_from_slice(&inverse);
+        }
+        self.roots = HashMap::new();
+        self.seen_types = HashSet::new();
+        Ok(())
+    }
+
     // All consumers use the address and length of the same proof map.
     pub fn binding(&self, id: u32) -> (F, F) {
         self.bindings[id as usize]
@@ -182,6 +238,9 @@ impl Lowering {
         &mut self.tables[k as usize - K::Rom as usize].1
     }
     fn push(&mut self, k: K, r: &[F]) -> Result<(), SsdError> {
+        if matches!(k, K::Binding | K::TypeImage | K::SortPart | K::NatEquation) {
+            self.reads.row(k, r);
+        }
         self.table(k).try_push_row(r)?;
         Ok(())
     }
@@ -199,26 +258,61 @@ impl Lowering {
                 .unwrap()
                 .contains(&F::ONE)
     }
-    fn resolve(&mut self, addr: u32, kind: u32, src: Id, dst: Id) -> Result<(), SsdError> {
-        if !self.seen.insert((addr, kind, src, dst)) {
-            return Ok(());
+    fn resolve(
+        &mut self,
+        addr: u32,
+        kind: u32,
+        src: Id,
+        dst: Id,
+        live: bool,
+    ) -> Result<(), SsdError> {
+        let start = addr as usize - 1;
+        let left = self.table(K::Binding).col_slice(m::LEFT).unwrap()[start];
+        let key = [
+            F::new(addr),
+            F::new(kind),
+            left,
+            F::new(src.raw()),
+            F::new(dst.raw()),
+        ];
+        let root = self.table(K::Resolve).num_rows();
+        match self.roots.entry(key) {
+            hashbrown::hash_map::Entry::Occupied(entry) => {
+                let index = *entry.get();
+                if live {
+                    self.table(K::Resolve).col_slice_mut(q::MULT).unwrap()[index] += F::ONE;
+                }
+                return Ok(());
+            }
+            hashbrown::hash_map::Entry::Vacant(entry) => {
+                entry.insert(root);
+            }
         }
-        let mut pos = addr;
+        let mut pos = start;
         loop {
-            let b = self.table(K::Binding).get_row(pos as usize - 1);
+            // Copy the exact binding tuple and charge that provider once.
+            // Every continuation has one incoming MORE edge. Distinct
+            // maps occupy disjoint address intervals.
+            let b = self.table(K::Binding);
             let mut r = [F::ZERO; q::WIDTH];
             r[0] = F::ONE;
-            r[q::ADDR..=q::LEFT].copy_from_slice(&b[m::ADDR..=m::LEFT]);
             r[q::SRC] = F::new(src.raw());
             r[q::DST] = F::new(dst.raw());
-            r[q::KEY..=q::END].copy_from_slice(&b[m::KEY..=m::END]);
+            for col in m::ADDR..=m::LEFT {
+                r[q::ADDR + col - m::ADDR] = b.col_slice(col).unwrap()[pos];
+            }
+            for col in m::KEY..=m::END {
+                r[q::KEY + col - m::KEY] = b.col_slice(col).unwrap()[pos];
+            }
+            b.col_slice_mut(m::MULT).unwrap()[pos] += F::ONE;
+            r[q::MULT] = F::from(pos != start || live);
             let diff = r[q::SRC] - r[q::KEY];
             if r[q::END].is_zero() {
                 if diff.is_zero() {
                     r[q::HIT] = F::ONE;
                 } else {
                     r[q::MORE] = F::ONE;
-                    r[q::INV] = diff.inv();
+                    r[q::INV] = diff;
                 }
             }
             self.push(K::Resolve, &r)?;
@@ -237,7 +331,7 @@ impl Lowering {
         src: Id,
         dst: Id,
     ) -> Result<(), SsdError> {
-        if !self.seen.insert((addr, 0, src, dst)) {
+        if !self.seen_types.insert((addr, src, dst)) {
             return Ok(());
         }
         let mut r = [F::ZERO; u::WIDTH];
@@ -251,7 +345,7 @@ impl Lowering {
                 r[u::TV] = F::ONE;
                 r[u::SORT] = F::new(sort_id.raw());
                 (r[u::LO], r[u::HI]) = symbol_fingerprint(k.types.tvar_name(*name_id));
-                self.resolve(addr, 4, src, dst)?;
+                self.resolve(addr, 4, src, dst, true)?;
             }
             TypeKey::TCon { con_id, args } => {
                 let info = k.types.tcon_info(*con_id);

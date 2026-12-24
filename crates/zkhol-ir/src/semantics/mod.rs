@@ -8,7 +8,7 @@ mod witness;
 #[cfg(feature = "lowering")]
 use crate::IrSegment;
 #[cfg(feature = "lowering")]
-use crate::tables::{byte_cols as byte, hyp_cols as h, sort_cols as s};
+use crate::tables::{byte_cols as byte, sort_cols as s, term_cols as t};
 use crate::{BusId as B, ChipKind as K, SlotEval, rlc_tuple};
 #[cfg(feature = "lowering")]
 use hashbrown::HashMap;
@@ -155,7 +155,9 @@ fn key(bus: B, values: &[F]) -> Key {
 pub(crate) struct Reads {
     tuples: HashMap<Key, u32>,
     bytes: [u32; 256],
-    term_rows: Vec<u32>,
+    variables: Vec<[F; 3]>,
+    symbols: Vec<[F; 3]>,
+    starts: Vec<[F; 3]>,
 }
 
 #[cfg(feature = "lowering")]
@@ -164,170 +166,142 @@ impl Reads {
         Self {
             tuples: HashMap::new(),
             bytes: [0; 256],
-            term_rows: Vec::new(),
+            variables: Vec::new(),
+            symbols: Vec::new(),
+            starts: Vec::new(),
         }
     }
 
     fn add(&mut self, bus: B, fields: &[F]) {
-        if let (B::Range8, [value]) = (bus, fields)
-            && let Some(n) = self.bytes.get_mut(value.as_u32() as usize)
-        {
-            *n += 1;
-            return;
+        match bus {
+            B::Range8 => {
+                if let Some(n) = self.bytes.get_mut(fields[0].as_u32() as usize) {
+                    *n += 1;
+                }
+            }
+            B::Variable => self.variables.push(fields.try_into().unwrap()),
+            B::TermSymbol => self.symbols.push(fields.try_into().unwrap()),
+            B::MapStart => self.starts.push(fields.try_into().unwrap()),
+            B::Rom | B::TypeImage | B::TypeShape | B::SortCheck => {
+                *self.tuples.entry(key(bus, fields)).or_default() += 1;
+            }
+            // Recursive resolution and hypothesis edges are counted when
+            // their witnesses are built. Other buses have fixed multiplicity.
+            _ => {}
         }
-        let n = self.tuples.entry(key(bus, fields)).or_default();
-        if *n == 0 && matches!(bus, B::Variable | B::TermSymbol) {
-            self.term_rows.push(fields[0].as_u32());
-        }
-        *n += 1;
     }
 
-    fn take(&mut self, bus: B, fields: &[F]) -> Option<u32> {
-        if let (B::Range8, [value]) = (bus, fields)
-            && let Some(n) = self.bytes.get_mut(value.as_u32() as usize)
-        {
-            return Some(std::mem::take(n));
-        }
-        self.tuples.remove(&key(bus, fields))
+    /// Count before transposition. All segments contribute to the same
+    /// provider counts, including segments spilled immediately after build.
+    pub fn row(&mut self, kind: K, row: &[F]) {
+        links(kind, row, &mut |bus, gate, fields, flow| {
+            if matches!(flow, Flow::Read) && !gate.is_zero() {
+                self.add(bus, fields);
+            }
+        });
     }
 }
 
+/// IDs locate candidates only. Compare all fields and the provider gate
+/// before updating the multiplicity. Unmatched reads stay unbalanced.
 #[cfg(feature = "lowering")]
-pub(crate) fn count(segment: &IrSegment, reads: &mut Reads) {
-    for (k, t) in &segment.tables {
-        // Term rows only supply Variable and TermSymbol lookups.
-        if *k == K::TermTable || slot_count(*k) == 0 {
+fn indexed(
+    table: &mut zkhol_store::SoaTable,
+    requests: &[[F; 3]],
+    columns: [usize; 3],
+    mult: usize,
+    enabled: impl Fn(&zkhol_store::SoaTable, usize) -> bool,
+) {
+    for &fields in requests {
+        let Some(i) = (fields[0].as_u32() as usize).checked_sub(1) else {
             continue;
-        }
-        let columns = t.all_col_slices().unwrap();
-        let mut r = vec![F::ZERO; columns.len()];
-        for i in 0..t.num_rows() {
-            if columns[0][i].is_zero() {
-                break;
-            }
-            // Only type instantiation and free-variable term substitution
-            // can enable the semantic read gates on this chip.
-            if *k == K::SubstTable
-                && (columns[crate::subst_cols::K_TSUB][i].is_zero()
-                    || columns[crate::subst_cols::SRC_FVAR][i].is_zero())
-                && columns[crate::subst_cols::K_TINST][i].is_zero()
-            {
-                continue;
-            }
-            for (value, col) in r.iter_mut().zip(&columns) {
-                *value = col[i];
-            }
-            links(*k, &r, &mut |bus, g, v, flow| {
-                if matches!(flow, Flow::Read)
-                    && !g.is_zero()
-                    && matches!(
-                        bus,
-                        B::Rom
-                            | B::MapStart
-                            | B::TermSymbol
-                            | B::Binding
-                            | B::Resolve
-                            | B::TypeImage
-                            | B::TypeShape
-                            | B::Variable
-                            | B::HypOp
-                            | B::HypStruct
-                            | B::SortCheck
-                            | B::Range8
-                    )
-                {
-                    reads.add(bus, v);
-                }
-            });
+        };
+        if i < table.num_rows()
+            && enabled(table, i)
+            && columns.map(|col| table.col_slice(col).unwrap()[i]) == fields
+        {
+            table.col_slice_mut(mult).unwrap()[i] += F::ONE;
         }
     }
 }
 
 #[cfg(feature = "lowering")]
 pub(crate) fn plan(first: &mut IrSegment, mut reads: Reads) {
-    count(first, &mut reads);
-    for (k, t) in &mut first.tables {
-        if !matches!(
-            k,
-            K::TypeTable
-                | K::TermTable
-                | K::HypSetTable
-                | K::SortClassTable
-                | K::ByteTable
-                | K::Rom
-                | K::Binding
-                | K::Resolve
-                | K::TypeImage
-        ) {
-            continue;
-        }
-        let mut r = vec![F::ZERO; t.num_cols()];
-        // Term IDs are one-based and dense. Use the ID only to locate
-        // a candidate. The gate and full tuple must still match below.
-        let terms = *k == K::TermTable;
-        let rows = if terms {
-            reads.term_rows.len()
-        } else {
-            t.num_rows()
-        };
-        for index in 0..rows {
-            let i = if terms {
-                let id = reads.term_rows[index] as usize;
-                if id == 0 || id > t.num_rows() {
-                    continue;
-                }
-                id - 1
-            } else {
-                index
-            };
-            if t.col_slice(0).unwrap()[i].is_zero() {
-                if terms {
-                    continue;
-                }
-                break;
+    for (k, table) in &mut first.tables {
+        match k {
+            K::TermTable => {
+                indexed(
+                    table,
+                    &reads.variables,
+                    [t::TERM_ID, t::IS_FVAR, t::TY_ID],
+                    t::VARIABLE_MULT,
+                    |t, i| !t.col_slice(0).unwrap()[i].is_zero(),
+                );
+                indexed(
+                    table,
+                    &reads.symbols,
+                    [t::TERM_ID, t::SYM_LO, t::SYM_HI],
+                    t::SYMBOL_MULT,
+                    |t, i| {
+                        !(t.col_slice(t::IS_FVAR).unwrap()[i]
+                            + t.col_slice(t::IS_CONST).unwrap()[i])
+                            .is_zero()
+                    },
+                );
             }
-            for (j, value) in r.iter_mut().enumerate() {
-                *value = t.col_slice(j).unwrap()[i];
+            K::Binding => {
+                indexed(
+                    table,
+                    &reads.starts,
+                    [bind::ADDR, bind::KIND, bind::LEFT],
+                    bind::START_MULT,
+                    |t, i| !t.col_slice(bind::START).unwrap()[i].is_zero(),
+                );
             }
-            let mut put = |bus, g: F, v: &[F], flow| {
-                if let Flow::Write(col) = flow
-                    && !g.is_zero()
-                    && let Some(m) = reads.take(bus, v)
+            K::ByteTable => {
+                for (i, n) in reads
+                    .bytes
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .take(table.num_rows())
                 {
-                    t.col_slice_mut(col).unwrap()[i] += F::new(m);
+                    if !table.col_slice(0).unwrap()[i].is_zero()
+                        && table.col_slice(byte::VAL).unwrap()[i] == F::from(i)
+                    {
+                        table.col_slice_mut(byte::MULT).unwrap()[i] += F::new(n);
+                    }
                 }
-            };
-            links(*k, &r, &mut put);
-            match k {
-                K::SortClassTable => put(
-                    B::SortCheck,
-                    r[0],
-                    &r[s::WITNESS_ID..=s::SORT_ID],
-                    Flow::Write(s::BUS_MULT),
-                ),
-                K::HypSetTable => {
-                    put(
-                        B::HypStruct,
-                        r[h::IS_CONS],
-                        &r[h::SET_ID..=h::TAIL_SET],
-                        Flow::Write(h::STRUCT_MULT),
-                    );
-                    put(
-                        B::HypOp,
-                        r[h::IS_OP],
-                        &[
-                            r[h::OP_TAG],
-                            r[h::LHS_ID],
-                            r[h::RHS_ID],
-                            r[h::RES_ID],
-                            r[h::VAR_TY],
-                        ],
-                        Flow::Write(h::OP_MULT),
-                    );
-                }
-                K::ByteTable => put(B::Range8, r[0], &[r[byte::VAL]], Flow::Write(byte::MULT)),
-                _ => {}
             }
+            K::TypeTable | K::SortClassTable | K::Rom | K::TypeImage => {
+                let mut r = vec![F::ZERO; table.num_cols()];
+                for i in 0..table.num_rows() {
+                    if table.col_slice(0).unwrap()[i].is_zero() {
+                        break;
+                    }
+                    for (j, value) in r.iter_mut().enumerate() {
+                        *value = table.col_slice(j).unwrap()[i];
+                    }
+                    let mut put = |bus, g: F, v: &[F], flow| {
+                        if let Flow::Write(col) = flow
+                            && !g.is_zero()
+                            && let Some(m) = reads.tuples.remove(&key(bus, v))
+                        {
+                            table.col_slice_mut(col).unwrap()[i] += F::new(m);
+                        }
+                    };
+                    links(*k, &r, &mut put);
+                    if *k == K::SortClassTable {
+                        put(
+                            B::SortCheck,
+                            r[0],
+                            &r[s::WITNESS_ID..=s::SORT_ID],
+                            Flow::Write(s::BUS_MULT),
+                        );
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -363,16 +337,146 @@ fn base_field_lookup_planning_matches_extension_expressions() {
 #[cfg(all(test, feature = "lowering"))]
 #[test]
 fn lookup_indexes_preserve_full_keys_and_counts() {
+    use zkhol_store::{MemoryBudget, SoaTable};
     let mut reads = Reads::new();
     for _ in 0..3 {
         reads.add(B::Range8, &[F::new(255)]);
         reads.add(B::Variable, &[F::ONE, F::ONE, F::TWO]);
     }
     reads.add(B::Range8, &[F::new(511)]);
-    assert_eq!(reads.term_rows, [1]);
-    assert_eq!(reads.take(B::Range8, &[F::new(255)]), Some(3));
-    assert_eq!(reads.take(B::Range8, &[F::new(511)]), Some(1));
-    assert_eq!(reads.take(B::Variable, &[F::ONE, F::ONE, F::ONE]), None);
-    assert_eq!(reads.take(B::Variable, &[F::ONE, F::ONE, F::TWO]), Some(3));
-    assert_eq!(reads.take(B::Variable, &[F::ONE, F::ONE, F::TWO]), None);
+    assert_eq!(reads.bytes[255], 3);
+    for id in [0, 1, 2, 3] {
+        reads.add(B::Variable, &[F::new(id), F::ONE, F::ONE]);
+    }
+    let mut table = SoaTable::try_from_rows(
+        "terms",
+        vec![String::new(); 4],
+        2,
+        MemoryBudget::new(4096, 0),
+        [
+            [F::ONE, F::ONE, F::TWO, F::ZERO],
+            [F::TWO, F::ONE, F::ONE, F::ZERO],
+        ]
+        .into_iter(),
+    )
+    .unwrap();
+    indexed(&mut table, &reads.variables, [0, 1, 2], 3, |_, i| i == 0);
+    assert_eq!(table.col_slice(3).unwrap(), &[F::new(3), F::ZERO]);
+}
+
+#[cfg(all(test, feature = "lowering"))]
+#[test]
+fn recursive_lookup_counts_match_reads_across_segments() {
+    use zkhol_hol::{HolKernel, execute_holp_script};
+    use zkhol_store::MemoryBudget;
+    let mut k = HolKernel::new();
+    let script = r#"
+        (assume p (var p bool))
+        (inst a ((p bool (var x bool)) (q bool (var y bool))) p)
+        (inst b ((q bool (var y bool)) (p bool (var x bool))) p)
+        (class monoid)
+        (arity num monoid ())
+        (refl v (var x 'A::monoid))
+        (inst_type n ((A monoid num)) v)
+        (export a) (export b) (export n)
+    "#;
+    let result = execute_holp_script(&mut k, script).unwrap();
+    // An unused root reads no Resolve provider, but its MORE edge still
+    // consumes the continuation, which reads the terminating binding.
+    let ty = k.types.ty_bool;
+    let x = k.terms.mk_fvar("unused", ty);
+    let name = k.terms.intern_var_name("other");
+    let map = HashMap::from([((name, ty), x)]);
+    assert_eq!(k.terms.subst_term(x, &map), x);
+    let ir = crate::RelationalIrProgram::lower(
+        &k,
+        &[],
+        &result.exported_theorems,
+        1,
+        MemoryBudget::default_cpu(),
+    );
+    assert!(ir.verify_bus_conservation());
+
+    // Reconstruct the full tuple counts from the final columns. This path
+    // does not use the planner's dense indexes or construction order.
+    let mut reads = HashMap::<Key, F>::new();
+    let mut providers = Vec::new();
+    let mut unused = false;
+    for seg in &ir.segments {
+        for (kind, table) in &seg.tables {
+            for index in 0..table.num_rows() {
+                let row = table.get_row(index);
+                if row[0].is_zero() {
+                    continue;
+                }
+                if *kind == K::Resolve {
+                    let diff = row[scan::SRC] - row[scan::KEY];
+                    assert_eq!(diff * row[scan::INV], row[scan::MORE]);
+                    if row[scan::MORE].is_zero() {
+                        assert_eq!(row[scan::INV], F::ZERO);
+                    } else {
+                        unused |= row[scan::MULT].is_zero();
+                    }
+                }
+                links(*kind, &row, &mut |bus, gate, fields, flow| {
+                    if gate.is_zero()
+                        || !matches!(
+                            bus,
+                            B::Resolve
+                                | B::Binding
+                                | B::MapStart
+                                | B::Variable
+                                | B::TermSymbol
+                                | B::TypeImage
+                                | B::TypeShape
+                                | B::Rom
+                        )
+                    {
+                        return;
+                    }
+                    let tuple = key(bus, fields);
+                    match flow {
+                        Flow::Read => *reads.entry(tuple).or_default() += gate,
+                        Flow::Write(col) => providers.push((tuple, row[col])),
+                        Flow::Once => unreachable!(),
+                    }
+                });
+            }
+        }
+    }
+    assert!(unused);
+    assert!(
+        providers
+            .iter()
+            .any(|((bus, _), mult)| *bus == B::MapStart && *mult == F::TWO)
+    );
+    for (tuple, mult) in providers {
+        assert_eq!(mult, reads.remove(&tuple).unwrap_or_default(), "{tuple:?}");
+    }
+    assert!(reads.is_empty());
+
+    // With little free space the later segments leave RAM before the
+    // planner fills the base segment's provider columns.
+    let budget = MemoryBudget::new(16 << 20, 0);
+    let _pressure = budget.try_reserve(12 << 20, "other tables").unwrap();
+    let ssd = zkhol_store::SsdStreamStore::new_temp(budget.clone()).unwrap();
+    let spilled = crate::RelationalIrProgram::try_lower(
+        &k,
+        &[],
+        &result.exported_theorems,
+        1,
+        budget,
+        Some(&ssd),
+    )
+    .unwrap();
+    assert!(spilled.segments[1].tables[0].1.is_spilled());
+    assert!(spilled.check_bus_conservation(Some(&ssd)).unwrap());
+    for ((kind, a), (other, b)) in ir.segments[0]
+        .tables
+        .iter()
+        .zip(&spilled.segments[0].tables)
+    {
+        assert_eq!(kind, other);
+        assert_eq!(a.all_col_slices().unwrap(), b.all_col_slices().unwrap());
+    }
 }

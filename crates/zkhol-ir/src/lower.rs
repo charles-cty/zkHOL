@@ -88,6 +88,65 @@ fn extract_eq_row(kernel: &HolKernel, term: TermId) -> Option<EqRow> {
     None
 }
 
+/// Transpose set and operation rows directly into their final columns.
+/// Recursive operations can read earlier providers, so fill both counts last.
+fn build_hyp_table(
+    kernel: &HolKernel,
+    consumers: &mut Consumers,
+    dag: &mut dag::Dag,
+    digests: &[u32],
+    budget: Arc<MemoryBudget>,
+) -> Result<SoaTable, SsdError> {
+    use hyp_cols as h;
+    let hyps = &kernel.hyps;
+    let sets = hyps.dag.iter().map(|(id, key, _)| {
+        let mut row = [BabyBear::ZERO; h::WIDTH];
+        row[h::ACTIVE] = BabyBear::ONE;
+        row[h::SET_ID] = BabyBear::new(id.raw());
+        row[h::DIG_MULT] = BabyBear::new(digests[id.raw() as usize]);
+        match *key {
+            HypSetKey::Empty => row[h::IS_EMPTY] = BabyBear::ONE,
+            HypSetKey::Cons { head, tail } => {
+                row[h::IS_CONS] = BabyBear::ONE;
+                row[h::HEAD_TERM] = BabyBear::new(head.raw());
+                row[h::TAIL_SET] = BabyBear::new(tail.raw());
+            }
+        }
+        dag.push_hyp(&row);
+        row
+    });
+    let ops = hyps.ops.iter().map(|op| consumers.hyp_row(kernel, op));
+    let mut table = SoaTable::try_from_rows(
+        "seg0_HypSetTable",
+        ChipKind::HypSetTable.col_names(),
+        hyps.dag.len() + hyps.ops.len(),
+        budget,
+        sets.chain(ops),
+    )?;
+    let counts = std::mem::take(&mut consumers.structures);
+    for (mult, &count) in table
+        .col_slice_mut(h::STRUCT_MULT)
+        .unwrap()
+        .iter_mut()
+        .zip(&counts[1..])
+    {
+        *mult = BabyBear::new(count);
+    }
+    let counts = std::mem::take(&mut consumers.ops);
+    let mult = &mut table.col_slice_mut(h::OP_MULT).unwrap()[hyps.dag.len()..];
+    for (dst, op) in mult.iter_mut().zip(&hyps.ops) {
+        let key = (
+            op.kind as u32,
+            op.lhs.raw(),
+            op.rhs,
+            op.result.raw(),
+            op.var_ty.raw(),
+        );
+        *dst = BabyBear::new(counts.get(&key).copied().unwrap_or(0));
+    }
+    Ok(table)
+}
+
 impl PublicStatement {
     /// Derive an approval document without generating witnesses for the STARK.
     pub fn from_kernel(
@@ -179,12 +238,14 @@ impl RelationalIrProgram {
         let normalized = statement.semantics.binary_kernel(kernel);
         let kernel = normalized.as_ref().unwrap_or(kernel);
         let sharing = kernel.terms.inst_sharing();
+        let mut consumers = Consumers::new(kernel.hyps.dag.len());
         let mut extra = crate::semantics::Lowering::new(
             kernel,
             &sharing,
             &statement,
             compute_traces,
             budget.clone(),
+            &mut consumers,
         )?;
 
         // ---------------------------------------------------------------------
@@ -198,7 +259,6 @@ impl RelationalIrProgram {
         let mut term_struct_consumers = vec![0u32; kernel.terms.dag.len() + 1];
         let mut eq_consumers = vec![0u32; kernel.terms.dag.len() + 1];
         let mut hyp_dig_consumers = vec![0u32; kernel.hyps.dag.len() + 1];
-        let mut consumers = Consumers::new();
         let hyp_op_consumers = &mut consumers.ops;
         let mut thm_consumers = vec![0u32; kernel.steps().len() + 1];
         let mut compute_consumers: HashMap<(u32, u32, u32, u32), u32> = HashMap::new();
@@ -446,21 +506,15 @@ impl RelationalIrProgram {
             term_struct_consumers[r.eq_const_id as usize] += 1;
         }
 
-        // Count each distinct recursive operation's outgoing lookups exactly once.
-        let mut unique_hyp_ops = Vec::with_capacity(kernel.hyps.ops.len());
-        for op in &kernel.hyps.ops {
-            let key = (
-                op.kind as u32,
-                op.lhs.raw(),
-                op.rhs,
-                op.result.raw(),
-                op.var_ty.raw(),
-            );
-            unique_hyp_ops.push((key, consumers.hyp_row(kernel, op)));
-        }
-        for (key, row) in &mut unique_hyp_ops {
-            row[hyp_cols::OP_MULT] = BabyBear::new(consumers.ops.get(key).copied().unwrap_or(0));
-        }
+        // NotFv operations add close roots before we propagate substitution reads.
+        let mut hyp_table = Some(build_hyp_table(
+            kernel,
+            &mut consumers,
+            &mut dag,
+            &hyp_dig_consumers,
+            budget.clone(),
+        )?);
+        drop(hyp_dig_consumers);
 
         // ---------------------------------------------------------------------
         // Include NotFv and ABS roots. Only live providers read term
@@ -479,6 +533,7 @@ impl RelationalIrProgram {
         }
         sharing.propagate_subst_reads(&mut extra.subst_reads);
         drop(sharing);
+        extra.substitutions(kernel)?;
         let mut subst_rows = 0;
         for (w, &count) in witnesses.iter().zip(&extra.subst_reads) {
             if count == 0 {
@@ -502,7 +557,6 @@ impl RelationalIrProgram {
             "segment metadata",
         )?;
         let mut segments = Vec::with_capacity(num_segments);
-        let mut reads = crate::semantics::Reads::new();
         let mut spilling = false;
 
         let mut cursor = 0;
@@ -568,6 +622,7 @@ impl RelationalIrProgram {
                             row[type_cols::HAS_ARG1] = BabyBear::from_bool(args.len() >= 2);
                         }
                     }
+                    extra.reads.row(ChipKind::TypeTable, &row);
                     dag.push_type(&row);
                     type_tbl.try_push_row(&row)?;
                 }
@@ -668,36 +723,7 @@ impl RelationalIrProgram {
                 tables.push((ChipKind::EqTable, eq_tbl));
 
                 // 4. HypSetTable
-                let mut hyp_tbl = SoaTable::try_new(
-                    format!("seg{seg_idx}_HypSetTable"),
-                    ChipKind::HypSetTable.col_names(),
-                    kernel.hyps.dag.len() + unique_hyp_ops.len(),
-                    budget.clone(),
-                )?;
-                for (id, key, _) in kernel.hyps.dag.iter() {
-                    let dmult = hyp_dig_consumers[id.raw() as usize];
-                    let mut row = [BabyBear::ZERO; hyp_cols::WIDTH];
-                    row[hyp_cols::STRUCT_MULT] =
-                        BabyBear::new(consumers.structures.get(&id.raw()).copied().unwrap_or(0));
-                    row[hyp_cols::ACTIVE] = BabyBear::ONE;
-                    row[hyp_cols::SET_ID] = BabyBear::from_u64(id.raw() as u64);
-                    row[hyp_cols::DIG_MULT] = BabyBear::from_u64(dmult as u64);
-                    match *key {
-                        HypSetKey::Empty => {
-                            row[hyp_cols::IS_EMPTY] = BabyBear::ONE;
-                        }
-                        HypSetKey::Cons { head, tail } => {
-                            row[hyp_cols::IS_CONS] = BabyBear::ONE;
-                            row[hyp_cols::HEAD_TERM] = BabyBear::from_u64(head.raw() as u64);
-                            row[hyp_cols::TAIL_SET] = BabyBear::from_u64(tail.raw() as u64);
-                        }
-                    }
-                    dag.push_hyp(&row);
-                    hyp_tbl.try_push_row(&row)?;
-                }
-                for (_, row) in &unique_hyp_ops {
-                    hyp_tbl.try_push_row(row)?;
-                }
+                let mut hyp_tbl = hyp_table.take().unwrap();
                 hyp_tbl.try_pad(8)?;
                 tables.push((ChipKind::HypSetTable, hyp_tbl));
 
@@ -732,26 +758,28 @@ impl RelationalIrProgram {
                     row[sort_cols::ARG1] = BabyBear::from_u64(a1 as u64);
                     row[sort_cols::BUS_MULT] = BabyBear::ZERO;
                     extra.sort(kernel, w, &mut row)?;
+                    extra.reads.row(ChipKind::SortClassTable, &row);
                     sort_tbl.try_push_row(&row)?;
                 }
                 sort_tbl.try_pad(8)?;
                 tables.push((ChipKind::SortClassTable, sort_tbl));
 
                 // 6. SubstTable
-                let rows = witnesses
-                    .iter()
-                    .zip(&extra.subst_reads)
-                    .filter_map(|(w, &count)| {
-                        if count == 0 {
-                            return None;
-                        }
-                        let mut row = consumers.subst_row(kernel, w, count);
-                        if matches!(w.kind, SubstKind::TermSubst | SubstKind::TypeInst) {
-                            (row[subst_cols::SUBST_ID], row[subst_cols::AUX_PARAM]) =
-                                extra.binding(w.subst_id);
-                        }
-                        Some(row)
-                    });
+                let subst_reads = std::mem::take(&mut extra.subst_reads);
+                let rows = witnesses.iter().zip(subst_reads).filter_map(|(w, count)| {
+                    if count == 0 {
+                        return None;
+                    }
+                    let mut row = consumers.subst_row(kernel, w, count);
+                    if matches!(w.kind, SubstKind::TermSubst | SubstKind::TypeInst) {
+                        (row[subst_cols::SUBST_ID], row[subst_cols::AUX_PARAM]) =
+                            extra.binding(w.subst_id);
+                    }
+                    if w.kind == SubstKind::TypeInst {
+                        extra.reads.row(ChipKind::SubstTable, &row);
+                    }
+                    Some(row)
+                });
                 let mut subst_tbl = SoaTable::try_from_rows(
                     format!("seg{seg_idx}_SubstTable"),
                     ChipKind::SubstTable.col_names(),
@@ -980,6 +1008,7 @@ impl RelationalIrProgram {
                         row[proof_cols::AUX2] = BabyBear::from_u64(step.aux2 as u64); // fn_id
                     }
                 }
+                extra.reads.row(ChipKind::ProofRuleTable, &row);
                 row
             });
             let mut proof_tbl = SoaTable::try_from_rows(
@@ -1045,7 +1074,6 @@ impl RelationalIrProgram {
                 proof_step_range: (step_start, step_end),
             };
             if !include_base {
-                crate::semantics::count(&segment, &mut reads);
                 if let Some(store) = ssd {
                     let free = budget.available();
                     if free < budget.max_ram_bytes() / 3 {
@@ -1068,7 +1096,7 @@ impl RelationalIrProgram {
             table.try_pad(8)?;
             segments[0].tables.push((kind, table));
         }
-        crate::semantics::plan(&mut segments[0], reads);
+        crate::semantics::plan(&mut segments[0], extra.reads);
         Ok(Self {
             segments,
             statement,
