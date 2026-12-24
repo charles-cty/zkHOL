@@ -22,6 +22,7 @@ thread_local! {
 
 enum Node {
     Input(String),
+    Slot { column: usize, prefix: Option<Expr> },
     Binary(&'static str, Expr, Expr),
 }
 
@@ -87,6 +88,12 @@ impl Kernel {
                 Some(Node::Input(input)) => {
                     writeln!(self.code, "const auto {e} = {input};").unwrap()
                 }
+                Some(Node::Slot { column, prefix }) => {
+                    writeln!(self.code, "const auto {e} = r.aux({column},i);").unwrap();
+                    if let Some(sum) = prefix {
+                        self.emit(sum);
+                    }
+                }
                 Some(Node::Binary(op, a, b)) => {
                     self.emit(a);
                     self.emit(b);
@@ -106,8 +113,32 @@ impl Expr {
         })
     }
 
+    fn weighted_row(self, inv_zh: Self) -> Option<(Self, Self)> {
+        let (weight, value) = match self.operands("mul") {
+            Some((w @ Self::Power("lambda", _), v)) => (w, v),
+            _ => (Self::One, self),
+        };
+        let (c, d) = value.operands("mul")?;
+        (d == inv_zh).then_some((weight, c))
+    }
+
+    // Combine consecutive LogUp constraints with the same slot q:
+    // L^k (q*d - m) + L^(k+1) (g*q) = L^k (q*(d + L*g) - m).
+    // Check both the expression shape and the exact challenge powers.
+    fn combine_slot(self, weight: Self, next: Self, inv_zh: Self) -> Option<Self> {
+        let (next_weight, next_value) = next.weighted_row(inv_zh)?;
+        let lambda = Self::Power("lambda", 1);
+        let (product, mult) = self.operands("sub")?;
+        let (q, denom) = product.operands("mul")?;
+        let (gate, other) = next_value.operands("mul")?;
+        if q == other && next_weight == weight * lambda {
+            Some(q * (denom + lambda * gate) - mult)
+        } else {
+            None
+        }
+    }
+
     // Factor the common vanishing polynomial inverse out of the sum.
-    // Each lambda power stays attached to its original numerator.
     // Terms with a different shape or denominator pass through unchanged.
     fn factor_zh(mut self, inv_zh: Self) -> Self {
         let mut terms = Vec::new();
@@ -116,14 +147,14 @@ impl Expr {
             self = acc;
         }
         let mut numerator = Self::from_u32(0);
-        for term in terms.into_iter().rev() {
-            let (weight, value) = match term.operands("mul") {
-                Some((w @ Self::Power("lambda", _), v)) => (w, v),
-                _ => (Self::One, term),
-            };
-            if let Some((c, d)) = value.operands("mul")
-                && d == inv_zh
-            {
+        while let Some(term) = terms.pop() {
+            if let Some((weight, mut c)) = term.weighted_row(inv_zh) {
+                if let Some(&next) = terms.last()
+                    && let Some(combined) = c.combine_slot(weight, next, inv_zh)
+                {
+                    c = combined;
+                    terms.pop();
+                }
                 numerator += weight * c;
             } else {
                 self += term;
@@ -188,7 +219,19 @@ impl MulAssign for Expr {
 }
 impl Sum for Expr {
     fn sum<I: Iterator<Item = Self>>(iter: I) -> Self {
-        iter.fold(Self::from_u32(0), Add::add)
+        // Accumulate the row sum as each LogUp slot is loaded. Otherwise
+        // all four coordinates of every slot stay live until the transition.
+        iter.fold(Self::from_u32(0), |acc, value| {
+            let sum = acc + value;
+            if let Self::Local(i) = value {
+                LOCALS.with_borrow_mut(|locals| {
+                    if let Some(Node::Slot { prefix, .. }) = &mut locals[i] {
+                        *prefix = Some(sum);
+                    }
+                });
+            }
+            sum
+        })
     }
 }
 
@@ -198,7 +241,16 @@ fn kernel(chip: ChipKind, logup: bool, code: &mut String) -> (usize, usize) {
     let a = chip.num_aux_cols() / 4;
     let cur: Vec<_> = (0..m).map(|k| expr(format!("r.main({k},i)"))).collect();
     let aux: Vec<_> = (0..if logup { d } else { a })
-        .map(|k| expr(format!("r.aux({k},i)")))
+        .map(|k| {
+            if (d..a - 1).contains(&k) {
+                local(Node::Slot {
+                    column: k,
+                    prefix: None,
+                })
+            } else {
+                expr(format!("r.aux({k},i)"))
+            }
+        })
         .collect();
     let alpha = expr("r.alpha");
     let beta = Expr::Power("beta", 1);

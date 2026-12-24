@@ -401,6 +401,46 @@ struct EvalPowers {
     Ext at[2][7];
 };
 
+// Generate z^0 through z^127 once per point. Store each coordinate
+// separately so a warp can load consecutive powers for each dot product.
+__global__ void evaluation_powers(U* table, EvalPowers powers) {
+    U i = threadIdx.x;
+    Ext p = ext(1);
+#pragma unroll
+    for (int k = 0; k < 7; ++k)
+        if (i & (1u << k))
+            p = mul(p, powers.at[blockIdx.x][k]);
+    p.store(table + blockIdx.x * 4 * THREADS + i, THREADS);
+}
+
+// Base-field coefficients let us reduce four terms per coordinate at
+// once. Each lane sums the same four positions as the recursive kernel.
+__global__ void evaluate_base(const U* in, Ext* out, U n, U groups, const U* table, U jobs) {
+    U job = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    if (job >= jobs)
+        return;
+    U lane = threadIdx.x % 32;
+    U offset = (job % groups) * THREADS + lane;
+    in += (job / groups) * n;
+    table += blockIdx.y * 4 * THREADS + lane;
+    Ext values{offset < n ? in[offset] : 0,
+               offset + 32 < n ? in[offset + 32] : 0,
+               offset + 64 < n ? in[offset + 64] : 0,
+               offset + 96 < n ? in[offset + 96] : 0};
+    U result[4];
+#pragma unroll
+    for (U k = 0; k < 4; ++k) {
+        const U* p = table + k * THREADS;
+        U sum = dot4(values, p[0], p[32], p[64], p[96]);
+#pragma unroll
+        for (int d = 16; d; d >>= 1)
+            sum = add(sum, __shfl_down_sync(0xffffffff, sum, d));
+        result[k] = sum;
+    }
+    if (!lane)
+        out[job + blockIdx.y * jobs] = {result[0], result[1], result[2], result[3]};
+}
+
 template <class T>
 __global__ void evaluate(const T* in, Ext* out, U n, U groups, EvalPowers powers, bool shared_input,
                          U jobs) {
@@ -455,7 +495,11 @@ static int evaluate_many(ZkholContext* ctx, const U* const* columns, size_t widt
     return submit(ctx, [&](cudaStream_t stream) {
         U groups = blocks(n);
         // Ping-pong the two reduction buffers below the trace matrices.
-        const size_t first_words = width * (id ? 4 * groups * count : n);
+        // A resident first pass can borrow the unused reduction buffer
+        // for its power table. For uploaded columns, place it after the input.
+        const bool use_table = width * groups >= THREADS;
+        const size_t power_words = use_table ? 4 * THREADS * count : 0;
+        const size_t first_words = id ? width * 4 * groups * count : width * n + power_words;
         const size_t words = first_words + width * 4 * groups * count;
         if (id && words > offset)
             return cudaErrorInvalidValue;
@@ -480,10 +524,16 @@ static int evaluate_many(ZkholContext* ctx, const U* const* columns, size_t widt
             }
             U jobs = width * groups;
             dim3 grid(blocks(jobs, THREADS / 32), count);
-            if (first)
+            if (first && use_table) {
+                U* table = ctx->pool + first_words - power_words;
+                evaluation_powers<<<count, THREADS, 0, stream>>>(table, powers);
+                CHECK(cudaGetLastError());
+                evaluate_base<<<grid, THREADS, 0, stream>>>(input, dst, length, groups, table, jobs);
+            } else if (first) {
                 evaluate<<<grid, THREADS, 0, stream>>>(input, dst, length, groups, powers, true, jobs);
-            else
+            } else {
                 evaluate<<<grid, THREADS, 0, stream>>>(tmp, dst, length, groups, powers, false, jobs);
+            }
             CHECK(cudaGetLastError());
             if (groups == 1)
                 break;

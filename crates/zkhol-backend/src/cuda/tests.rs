@@ -188,7 +188,15 @@ fn all_chip_kernels_match_scalar_constraints_and_slots() {
     for chip in ChipKind::ALL {
         let main = matrix(chip.num_cols(), n + 4);
         let mut aux = matrix(chip.num_aux_cols(), n + 4);
-        for stride in [n, n + 4] {
+        // Zero isolates the unweighted boundary and its row sum. One
+        // gives equal weights to both constraints of every LogUp slot.
+        for (stride, lambda) in [
+            (n, c.lambda),
+            (n + 4, c.lambda),
+            (n, Ext4::ZERO),
+            (n, Ext4::ONE),
+        ] {
+            let c = crate::Challenges { lambda, ..c };
             let m: Vec<_> = main.iter().map(|col| &col[..stride]).collect();
             let a: Vec<_> = aux.iter().map(|col| &col[..stride]).collect();
             let values = gpu
@@ -234,7 +242,10 @@ fn all_chip_kernels_match_scalar_constraints_and_slots() {
                     c.beta,
                     &mut f,
                 );
-                assert_eq!(values[i], f.acc, "AIR {chip:?} row {i}, stride {stride}");
+                assert_eq!(
+                    values[i], f.acc,
+                    "AIR {chip:?} row {i}, stride {stride}, lambda {lambda:?}"
+                );
             }
         }
         let m: Vec<_> = main.iter().map(Vec::as_slice).collect();
@@ -304,6 +315,16 @@ fn extension_field_kernels_match_cpu() {
             gpu.try_evaluate(&cols, z).unwrap(),
             zkhol_field::ntt::evaluate_columns(&cols, z, false)
         );
+    }
+    // Cross the power table threshold with a partial final group. Zero
+    // and one also check the constant coefficient and the sum of a column.
+    for groups in [127, 128, 129] {
+        let cols = matrix(1, groups * 128 - 17);
+        let (constant, sum) = gpu
+            .try_evaluate_pair(&cols, [Ext4::ZERO, Ext4::ONE])
+            .unwrap();
+        assert_eq!(constant, [Ext4::from_base(cols[0][0])]);
+        assert_eq!(sum, [Ext4::from_base(cols[0].iter().copied().sum())]);
     }
     let first = F::new(11);
     let step = F::new(31);
@@ -724,6 +745,55 @@ fn compact_lde_and_radix_tails_match_cpu() {
             .unwrap();
         assert_eq!(got.columns, expected, "log_n = {log_n}");
     }
+}
+
+#[test]
+#[ignore = "requires a CUDA device"]
+fn masked_main_commitment_and_openings_match_cpu() {
+    let gpu = CudaBackend::open(0, 1 << 30).unwrap();
+    let chip = ChipKind::EqTable;
+    let shift = F::new(GENERATOR);
+    // Cover the padded path, a single mask tile and multiple mask tiles.
+    for log_n in [11, 12, 13] {
+        let n = 1 << log_n;
+        let inverse = NttPlan::new(log_n);
+        let forward = NttPlan::new(log_n + 2);
+        let cols = matrix(chip.num_cols(), n);
+        let input: Vec<_> = cols.iter().map(Vec::as_slice).collect();
+        let mask = matrix(chip.num_cols(), n / 4).concat();
+        let powers: Vec<_> = std::iter::successors(Some(F::ONE), |&x| Some(x * shift))
+            .take(n + n / 4)
+            .collect();
+        let slot = gpu.plan_main(&[(chip, n)], true).pop().unwrap().unwrap();
+        let main = gpu
+            .try_commit_main(slot, &input, &inverse, &forward, &powers, Some(&mask))
+            .unwrap();
+        let mut coeffs = cols;
+        for (col, tail) in coeffs.iter_mut().zip(mask.chunks_exact(n / 4)) {
+            inverse.inverse(col);
+            for (c, &r) in col.iter_mut().zip(tail) {
+                *c -= r;
+            }
+            col.extend_from_slice(tail);
+        }
+        let points = [challenge(4), challenge(5)];
+        let (a, b) = gpu.try_evaluate_main(&main, points).unwrap();
+        for (point, values) in points.into_iter().zip([a, b]) {
+            assert_eq!(
+                values,
+                zkhol_field::ntt::evaluate_columns(&coeffs, point, false)
+            );
+        }
+        for col in &mut coeffs {
+            for (c, &p) in col.iter_mut().zip(&powers) {
+                *c *= p;
+            }
+            col.resize(4 * n, F::ZERO);
+            forward.forward(col);
+        }
+        assert_eq!(main.root, CpuSimdBackend.commit_matrix(&coeffs)[1]);
+    }
+    assert_eq!(gpu.gpu_stats().failures, 0);
 }
 
 #[test]

@@ -54,9 +54,20 @@ The [build script](../../crates/zkhol-backend/build.rs) generates AIR and LogUp 
 
 The [CUDA kernels](../../crates/zkhol-cuda/src/zkhol_cuda.cu) keep the Poseidon2 state in Montgomery form. Each S-box uses signed intermediates for the seventh power and restores the canonical range before the linear layer. Extension field multiplication uses $X^4 = 11$. Each output coordinate sums four products before reduction. The sum fits in 64 bits because $4(p-1)^2 < 2^{64}$ for the [BabyBear prime](../design/architecture.md#proving-and-verification).
 
-For transforms with at least 256 elements, the GPU uses a shared memory tile for the first eight to eleven stages. It groups the remaining stages so adjacent threads can read consecutive words. For a fourfold extension with at least 1,024 coefficients per column and enough scratch space, the GPU applies the coset shift during bit reversal. The first two padded stages map `[x, 0, 0, 0]` to `[x, x, x, x]`. The kernel starts the tile at the third stage.
+For transforms with at least 256 elements, the GPU uses a shared memory tile for the first eight to eleven stages. It groups the remaining stages so adjacent threads can read consecutive words. For commitments with at least 1,024 input rows, the GPU normalizes the inverse transform during bit reversal. It reads resident main tables directly from the original trace.
 
-The [AIR generator](../../crates/zkhol-backend/generate_air.rs) groups constraint terms that share the factor $1/(x^n-1)$. It applies this factor once to the weighted sum and preserves the challenge power for each numerator.
+For a fourfold extension with at least 1,024 coefficients per column and enough scratch space, the GPU applies the coset shift during bit reversal. The first two padded stages map `[x, 0, 0, 0]` to `[x, x, x, x]`. The kernel starts the tile at the third stage.
+
+For out-of-domain evaluation, a warp processes 128 coefficients at a time. When a batch has at least 128 such groups, the GPU computes the first 128 powers of each evaluation point once. Each lane uses four coefficients and the corresponding powers to compute a partial sum. The warp adds these sums before the next reduction.
+
+The [AIR generator](../../crates/zkhol-backend/generate_air.rs) groups constraint terms that share the factor $1/(x^n-1)$. It applies this factor once to the weighted sum. The kernel adds each LogUp slot to the row sum when it loads the slot. This lets the compiler release the slot registers after it checks the two constraints.
+
+For a slot $q$ with denominator $d$, multiplicity $m$ and gate $g$, the generator combines the two terms only when their challenge powers are consecutive. This saves one extension field multiplication per pair.
+
+$$
+\lambda^k(qd-m) + \lambda^{k+1}(1-g)q
+= \lambda^k\big(q(d+\lambda(1-g))-m\big).
+$$
 
 ## Memory and scheduling
 
@@ -68,7 +79,9 @@ The scheduler considers LogUp and out-of-domain evaluation from 256 rows, transf
 
 The scheduler plans space for up to 64 main tables in commitment order. Each selected table has at least 8,192 extended rows and a fourfold domain extension. It needs `(width + 16) × extended_rows + width × (input_rows + coefficient_count)` field elements. Each column has `input_rows` coefficients by default and `5 × input_rows / 4` with the [ZK profile](../design/zero-knowledge.md).
 
-For masked resident commitments, the host generates the random coefficients. The GPU applies the mask after the inverse transform and retains the masked coefficients for both openings. The forward transform uses the full padded array. The original rows remain available for LogUp.
+For masked resident commitments, the host generates the random coefficients. The GPU applies the mask after the inverse transform and retains the masked coefficients for both openings. The original rows remain available for LogUp.
+
+For a table with `n` input rows, the GPU can apply bit reversal separately to the first `n` coefficients and the `n/4` mask coefficients. This requires at least 4,096 input rows and enough temporary space in the tree buffer. The first two stages map `[a, 0, b, 0]` to `[a+b, a+wb, a-b, a-wb]`, where `w` is the fourth root of unity from the transform plan. Other masked batches use the full padded array.
 
 The GPU retains the trace for LogUp, extended columns for AIR and DEEP, coefficients for openings and the Merkle tree for query extraction. A generation ID identifies each cached region. An overlapping write invalidates that generation. A new pool invalidates all generations.
 

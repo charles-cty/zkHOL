@@ -25,8 +25,15 @@ __device__ __forceinline__ uint32_t bb_monty_mul(uint32_t a, uint32_t b) {
     // m*P and a*b have equal low words. The exact quotient by 2^32
     // is the difference of the high words, with no borrow. It lies in
     // (-P, P) for canonical inputs, so a single correction suffices.
+#if __CUDA_ARCH__ >= 700
+    // Volta and later can produce both words with one IMAD.WIDE.
+    uint64_t product = static_cast<uint64_t>(a) * b;
+    uint32_t m = static_cast<uint32_t>(product) * BB_MONTY_INV;
+    return bb_sub(static_cast<uint32_t>(product >> 32), __umulhi(m, BB_P));
+#else
     uint32_t m = (a * b) * BB_MONTY_INV;
     return bb_sub(__umulhi(a, b), __umulhi(m, BB_P));
+#endif
 }
 
 __host__ __device__ __forceinline__ uint32_t bb_mul(uint32_t a, uint32_t b) {
@@ -54,9 +61,19 @@ __device__ __forceinline__ uint32_t bb_to_monty(uint32_t x) {
 // For |a|, |b| <= P and signed m, |(ab - mP) / 2^32| is at most
 // P^2 / 2^32 + P/2 < P. Equal low words make the high-word difference exact.
 __device__ __forceinline__ int32_t bb_signed_monty(int32_t a, int32_t b) {
+#if __CUDA_ARCH__ >= 700
+    // Request a signed 32-by-32 product directly. Widening both inputs
+    // in C++ can generate separate sign extensions and cross products.
+    int64_t product;
+    asm("mul.wide.s32 %0, %1, %2;" : "=l"(product) : "r"(a), "r"(b));
+    uint32_t lo = static_cast<uint32_t>(product);
+    int32_t hi = static_cast<int32_t>(product >> 32);
+#else
     uint32_t lo = static_cast<uint32_t>(a) * static_cast<uint32_t>(b);
+    int32_t hi = __mulhi(a, b);
+#endif
     int32_t m = static_cast<int32_t>(lo * BB_MONTY_INV);
-    return __mulhi(a, b) - __mulhi(m, static_cast<int32_t>(BB_P));
+    return hi - __mulhi(m, static_cast<int32_t>(BB_P));
 }
 
 // Center the sum of two canonical residues once. Only the final product
