@@ -152,7 +152,45 @@ fn key(bus: B, values: &[F]) -> Key {
 }
 
 #[cfg(feature = "lowering")]
-pub(crate) type Reads = HashMap<Key, u32>;
+pub(crate) struct Reads {
+    tuples: HashMap<Key, u32>,
+    bytes: [u32; 256],
+    term_rows: Vec<u32>,
+}
+
+#[cfg(feature = "lowering")]
+impl Reads {
+    pub fn new() -> Self {
+        Self {
+            tuples: HashMap::new(),
+            bytes: [0; 256],
+            term_rows: Vec::new(),
+        }
+    }
+
+    fn add(&mut self, bus: B, fields: &[F]) {
+        if let (B::Range8, [value]) = (bus, fields)
+            && let Some(n) = self.bytes.get_mut(value.as_u32() as usize)
+        {
+            *n += 1;
+            return;
+        }
+        let n = self.tuples.entry(key(bus, fields)).or_default();
+        if *n == 0 && matches!(bus, B::Variable | B::TermSymbol) {
+            self.term_rows.push(fields[0].as_u32());
+        }
+        *n += 1;
+    }
+
+    fn take(&mut self, bus: B, fields: &[F]) -> Option<u32> {
+        if let (B::Range8, [value]) = (bus, fields)
+            && let Some(n) = self.bytes.get_mut(value.as_u32() as usize)
+        {
+            return Some(std::mem::take(n));
+        }
+        self.tuples.remove(&key(bus, fields))
+    }
+}
 
 #[cfg(feature = "lowering")]
 pub(crate) fn count(segment: &IrSegment, reads: &mut Reads) {
@@ -198,7 +236,7 @@ pub(crate) fn count(segment: &IrSegment, reads: &mut Reads) {
                             | B::Range8
                     )
                 {
-                    *reads.entry(key(bus, v)).or_default() += 1;
+                    reads.add(bus, v);
                 }
             });
         }
@@ -224,8 +262,28 @@ pub(crate) fn plan(first: &mut IrSegment, mut reads: Reads) {
             continue;
         }
         let mut r = vec![F::ZERO; t.num_cols()];
-        for i in 0..t.num_rows() {
+        // Term IDs are one-based and dense. Use the ID only to locate
+        // a candidate. The gate and full tuple must still match below.
+        let terms = *k == K::TermTable;
+        let rows = if terms {
+            reads.term_rows.len()
+        } else {
+            t.num_rows()
+        };
+        for index in 0..rows {
+            let i = if terms {
+                let id = reads.term_rows[index] as usize;
+                if id == 0 || id > t.num_rows() {
+                    continue;
+                }
+                id - 1
+            } else {
+                index
+            };
             if t.col_slice(0).unwrap()[i].is_zero() {
+                if terms {
+                    continue;
+                }
                 break;
             }
             for (j, value) in r.iter_mut().enumerate() {
@@ -234,7 +292,7 @@ pub(crate) fn plan(first: &mut IrSegment, mut reads: Reads) {
             let mut put = |bus, g: F, v: &[F], flow| {
                 if let Flow::Write(col) = flow
                     && !g.is_zero()
-                    && let Some(m) = reads.remove(&key(bus, v))
+                    && let Some(m) = reads.take(bus, v)
                 {
                     t.col_slice_mut(col).unwrap()[i] += F::new(m);
                 }
@@ -300,4 +358,21 @@ fn base_field_lookup_planning_matches_extension_expressions() {
     }
     assert_eq!(key(B::Rom, &[F::ONE]), key(B::Rom, &[F::ONE, F::ZERO]));
     assert_ne!(key(B::Rom, &[F::ONE]), key(B::Rom, &[F::ZERO, F::ONE]));
+}
+
+#[cfg(all(test, feature = "lowering"))]
+#[test]
+fn lookup_indexes_preserve_full_keys_and_counts() {
+    let mut reads = Reads::new();
+    for _ in 0..3 {
+        reads.add(B::Range8, &[F::new(255)]);
+        reads.add(B::Variable, &[F::ONE, F::ONE, F::TWO]);
+    }
+    reads.add(B::Range8, &[F::new(511)]);
+    assert_eq!(reads.term_rows, [1]);
+    assert_eq!(reads.take(B::Range8, &[F::new(255)]), Some(3));
+    assert_eq!(reads.take(B::Range8, &[F::new(511)]), Some(1));
+    assert_eq!(reads.take(B::Variable, &[F::ONE, F::ONE, F::ONE]), None);
+    assert_eq!(reads.take(B::Variable, &[F::ONE, F::ONE, F::TWO]), Some(3));
+    assert_eq!(reads.take(B::Variable, &[F::ONE, F::ONE, F::TWO]), None);
 }

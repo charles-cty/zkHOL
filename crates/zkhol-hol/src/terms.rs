@@ -120,13 +120,27 @@ pub struct InstMap {
 
 type MapKey = (SubstKind, Arc<[(NodeId, NodeId)]>);
 
-/// Each variant fixes all parameters of one pure operation. The map ID
-/// includes the kind and the complete ordered list of typed bindings.
+/// Opening and closing depend on binder depth. INST uses a separate index
+/// because its map ID fixes the kind and all ordered, typed bindings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Operation {
     Close(u32, TypeId),
     Open(TermId),
-    Map(u32),
+}
+
+// Private postorder edges. Keep proof rows and serialized witnesses unchanged.
+const NO_CHILD: u32 = u32::MAX;
+
+#[derive(Clone, Copy, Debug)]
+struct Children([u32; 2]);
+
+impl Children {
+    const NONE: Self = Self([NO_CHILD; 2]);
+
+    fn record(&mut self, slot: usize, (term, index): (TermId, u32)) -> TermId {
+        self.0[slot] = index;
+        term
+    }
 }
 
 /// Disjoint pairs of term maps that can use one binding table in a proof.
@@ -160,6 +174,8 @@ pub struct TermDag {
     var_names: Vec<String>,
     var_by_name: HashMap<String, u32>,
     subst_witnesses: Vec<SubstWitness>,
+    children: Vec<Children>,
+    inst_index: HashMap<(u32, TermId), u32>,
     parsed_bodies: HashMap<(TermId, u32), TermId>,
     subst_index: HashMap<(Operation, TermId, u32), u32>,
     map_ids: HashMap<MapKey, u32>,
@@ -176,6 +192,8 @@ impl TermDag {
             var_names: Vec::new(),
             var_by_name: HashMap::new(),
             subst_witnesses: Vec::new(),
+            children: Vec::new(),
+            inst_index: HashMap::new(),
             parsed_bodies: HashMap::new(),
             subst_index: HashMap::new(),
             map_ids: HashMap::new(),
@@ -489,7 +507,7 @@ impl TermDag {
     /// Close free variable `(name_id, var_ty)` into `BVar(0)` (shifting nested indices),
     /// recording every structural induction step for `SubstTable`.
     pub fn close_fvar(&mut self, term: TermId, name_id: u32, var_ty: TypeId) -> TermId {
-        self.close_fvar_rec(term, name_id, var_ty, 0, true)
+        self.close_fvar_rec(term, name_id, var_ty, 0, true).0
     }
 
     /// Source syntax constructs a lambda without making an ABS inference.
@@ -503,7 +521,7 @@ impl TermDag {
     ) -> TermId {
         // This scratch index belongs to just one typed binder.
         self.parsed_bodies.clear();
-        let body = self.close_fvar_rec(body, name, ty, 0, false);
+        let body = self.close_fvar_rec(body, name, ty, 0, false).0;
         self.mk_abs_raw(ty, body, types)
     }
 
@@ -514,26 +532,27 @@ impl TermDag {
         var_ty: TypeId,
         depth: u32,
         record: bool,
-    ) -> TermId {
+    ) -> (TermId, u32) {
         if !record {
             if !self.has_free_var(term, name_id, var_ty) {
-                return term;
+                return (term, NO_CHILD);
             }
             if let Some(&dst) = self.parsed_bodies.get(&(term, depth)) {
-                return dst;
+                return (dst, NO_CHILD);
             }
         }
         let key = (Operation::Close(name_id, var_ty), term, depth);
         if let Some(&idx) = self.subst_index.get(&key) {
-            return self.subst_witnesses[idx as usize].dst_term;
+            return (self.subst_witnesses[idx as usize].dst_term, idx);
         }
+        let mut edges = Children::NONE;
         let res = match *self.dag.get(term) {
             TermKey::FVar { name_id: n, ty: t } if n == name_id && t == var_ty => {
                 self.mk_bvar(depth, var_ty)
             }
             TermKey::Comb { func, arg, ty } => {
-                let nf = self.close_fvar_rec(func, name_id, var_ty, depth, record);
-                let na = self.close_fvar_rec(arg, name_id, var_ty, depth, record);
+                let nf = edges.record(0, self.close_fvar_rec(func, name_id, var_ty, depth, record));
+                let na = edges.record(1, self.close_fvar_rec(arg, name_id, var_ty, depth, record));
                 if nf == func && na == arg {
                     term
                 } else {
@@ -549,7 +568,10 @@ impl TermDag {
                 body,
                 ty,
             } => {
-                let nb = self.close_fvar_rec(body, name_id, var_ty, depth + 1, record);
+                let nb = edges.record(
+                    0,
+                    self.close_fvar_rec(body, name_id, var_ty, depth + 1, record),
+                );
                 if nb == body {
                     term
                 } else {
@@ -563,8 +585,8 @@ impl TermDag {
             _ => term,
         };
         if record {
-            self.record(
-                key,
+            let index = self.record(
+                edges,
                 SubstWitness {
                     subst_id: var_ty.raw(),
                     kind: SubstKind::CloseFVar,
@@ -575,23 +597,26 @@ impl TermDag {
                     depth,
                 },
             );
+            self.subst_index.insert(key, index);
+            (res, index)
         } else {
             self.parsed_bodies.insert((term, depth), res);
+            (res, NO_CHILD)
         }
-        res
     }
 
     /// Open `BVar(0)` in `body` with locally-closed term `replacement` (used by `BETA`),
     /// recording every structural induction step for `SubstTable`.
     pub fn open_bvar(&mut self, body: TermId, replacement: TermId) -> TermId {
-        self.open_bvar_rec(body, replacement, 0)
+        self.open_bvar_rec(body, replacement, 0).0
     }
 
-    fn open_bvar_rec(&mut self, term: TermId, replacement: TermId, depth: u32) -> TermId {
+    fn open_bvar_rec(&mut self, term: TermId, replacement: TermId, depth: u32) -> (TermId, u32) {
         let key = (Operation::Open(replacement), term, depth);
         if let Some(&idx) = self.subst_index.get(&key) {
-            return self.subst_witnesses[idx as usize].dst_term;
+            return (self.subst_witnesses[idx as usize].dst_term, idx);
         }
+        let mut edges = Children::NONE;
         let res = match *self.dag.get(term) {
             TermKey::BVar { index, ty } => {
                 if index == depth {
@@ -604,8 +629,8 @@ impl TermDag {
             }
             TermKey::FVar { .. } | TermKey::Const { .. } => term,
             TermKey::Comb { func, arg, ty } => {
-                let nf = self.open_bvar_rec(func, replacement, depth);
-                let na = self.open_bvar_rec(arg, replacement, depth);
+                let nf = edges.record(0, self.open_bvar_rec(func, replacement, depth));
+                let na = edges.record(1, self.open_bvar_rec(arg, replacement, depth));
                 if nf == func && na == arg {
                     term
                 } else {
@@ -621,7 +646,7 @@ impl TermDag {
                 body,
                 ty,
             } => {
-                let nb = self.open_bvar_rec(body, replacement, depth + 1);
+                let nb = edges.record(0, self.open_bvar_rec(body, replacement, depth + 1));
                 if nb == body {
                     term
                 } else {
@@ -633,8 +658,8 @@ impl TermDag {
                 }
             }
         };
-        self.record(
-            key,
+        let index = self.record(
+            edges,
             SubstWitness {
                 subst_id: replacement.raw(),
                 kind: SubstKind::OpenBVar,
@@ -645,7 +670,8 @@ impl TermDag {
                 depth,
             },
         );
-        res
+        self.subst_index.insert(key, index);
+        (res, index)
     }
 
     /// Simultaneous capture-avoiding substitution of free variables `{(name_id, ty) -> term}`.
@@ -675,10 +701,20 @@ impl TermDag {
         subst: &HashMap<(u32, TypeId), TermId>,
         subst_id: u32,
     ) -> TermId {
-        let key = (Operation::Map(subst_id), term, 0);
-        if let Some(&idx) = self.subst_index.get(&key) {
-            return self.subst_witnesses[idx as usize].dst_term;
+        self.subst_term_node(term, subst, subst_id).0
+    }
+
+    fn subst_term_node(
+        &mut self,
+        term: TermId,
+        subst: &HashMap<(u32, TypeId), TermId>,
+        subst_id: u32,
+    ) -> (TermId, u32) {
+        let key = (subst_id, term);
+        if let Some(&idx) = self.inst_index.get(&key) {
+            return (self.subst_witnesses[idx as usize].dst_term, idx);
         }
+        let mut edges = Children::NONE;
         let res = match *self.dag.get(term) {
             TermKey::FVar { name_id, ty } => {
                 if let Some(&rep) = subst.get(&(name_id, ty)) {
@@ -689,8 +725,8 @@ impl TermDag {
             }
             TermKey::BVar { .. } | TermKey::Const { .. } => term,
             TermKey::Comb { func, arg, ty } => {
-                let nf = self.subst_term_rec(func, subst, subst_id);
-                let na = self.subst_term_rec(arg, subst, subst_id);
+                let nf = edges.record(0, self.subst_term_node(func, subst, subst_id));
+                let na = edges.record(1, self.subst_term_node(arg, subst, subst_id));
                 if nf == func && na == arg {
                     term
                 } else {
@@ -706,7 +742,7 @@ impl TermDag {
                 body,
                 ty,
             } => {
-                let nb = self.subst_term_rec(body, subst, subst_id);
+                let nb = edges.record(0, self.subst_term_node(body, subst, subst_id));
                 if nb == body {
                     term
                 } else {
@@ -718,8 +754,8 @@ impl TermDag {
                 }
             }
         };
-        self.record(
-            key,
+        let index = self.record(
+            edges,
             SubstWitness {
                 subst_id,
                 kind: SubstKind::TermSubst,
@@ -730,7 +766,8 @@ impl TermDag {
                 depth: 0,
             },
         );
-        res
+        self.inst_index.insert(key, index);
+        (res, index)
     }
 
     /// Type instantiation throughout a term (after sort constraints have been validated).
@@ -788,10 +825,21 @@ impl TermDag {
         types: &mut TypeDag,
         subst_id: u32,
     ) -> TermId {
-        let key = (Operation::Map(subst_id), term, 0);
-        if let Some(&idx) = self.subst_index.get(&key) {
-            return self.subst_witnesses[idx as usize].dst_term;
+        self.inst_type_node(term, subst, types, subst_id).0
+    }
+
+    fn inst_type_node(
+        &mut self,
+        term: TermId,
+        subst: &HashMap<(u32, SortId), TypeId>,
+        types: &mut TypeDag,
+        subst_id: u32,
+    ) -> (TermId, u32) {
+        let key = (subst_id, term);
+        if let Some(&idx) = self.inst_index.get(&key) {
+            return (self.subst_witnesses[idx as usize].dst_term, idx);
         }
+        let mut edges = Children::NONE;
         let res = match *self.dag.get(term) {
             TermKey::BVar { index, ty } => {
                 let nty = self.type_image(types, subst, subst_id, ty);
@@ -806,8 +854,8 @@ impl TermDag {
                 self.mk_const(const_id, nty)
             }
             TermKey::Comb { func, arg, ty } => {
-                let nf = self.inst_type_rec(func, subst, types, subst_id);
-                let na = self.inst_type_rec(arg, subst, types, subst_id);
+                let nf = edges.record(0, self.inst_type_node(func, subst, types, subst_id));
+                let na = edges.record(1, self.inst_type_node(arg, subst, types, subst_id));
                 let nty = self.type_image(types, subst, subst_id, ty);
                 self.intern(TermKey::Comb {
                     func: nf,
@@ -821,7 +869,7 @@ impl TermDag {
                 ty,
             } => {
                 let nbt = self.type_image(types, subst, subst_id, binder_ty);
-                let nb = self.inst_type_rec(body, subst, types, subst_id);
+                let nb = edges.record(0, self.inst_type_node(body, subst, types, subst_id));
                 let nty = self.type_image(types, subst, subst_id, ty);
                 self.intern(TermKey::Abs {
                     binder_ty: nbt,
@@ -830,8 +878,8 @@ impl TermDag {
                 })
             }
         };
-        self.record(
-            key,
+        let index = self.record(
+            edges,
             SubstWitness {
                 subst_id,
                 kind: SubstKind::TypeInst,
@@ -842,7 +890,8 @@ impl TermDag {
                 depth: 0,
             },
         );
-        res
+        self.inst_index.insert(key, index);
+        (res, index)
     }
 
     /// Collect all constant instances `(const_id, ty)` occurring in `term`.
@@ -906,15 +955,17 @@ impl TermDag {
             })
     }
 
-    fn record(&mut self, key: (Operation, TermId, u32), w: SubstWitness) {
+    fn record(&mut self, edges: Children, w: SubstWitness) -> u32 {
         let index =
             u32::try_from(self.subst_witnesses.len()).expect("too many substitution witnesses");
-        self.subst_index.insert(key, index);
+        assert_ne!(index, NO_CHILD);
+        self.children.push(edges);
         self.subst_witnesses.push(w);
+        index
     }
 
     pub fn inst_root(&self, map: u32, src: TermId) -> usize {
-        self.subst_index[&(Operation::Map(map), src, 0)] as usize
+        self.inst_index[&(map, src)] as usize
     }
 
     pub fn open_root(&self, replacement: TermId, body: TermId) -> usize {
@@ -956,10 +1007,10 @@ impl TermDag {
                 let Some(&id) = singles.get(entry) else {
                     continue;
                 };
-                if [id, map.id].iter().all(|&m| {
-                    self.subst_index
-                        .contains_key(&(Operation::Map(m), entry.0, 0))
-                }) {
+                if [id, map.id]
+                    .iter()
+                    .all(|&m| self.inst_index.contains_key(&(m, entry.0)))
+                {
                     partner[id as usize] = map.id;
                     partner[map.id as usize] = id;
                     singles.remove(entry);
@@ -991,9 +1042,7 @@ impl TermDag {
             if w.kind == SubstKind::TermSubst && !partner.is_empty() {
                 let other = partner[w.subst_id as usize];
                 if other != 0
-                    && let Some(&j) = self
-                        .subst_index
-                        .get(&(Operation::Map(other), w.src_term, 0))
+                    && let Some(&j) = self.inst_index.get(&(other, w.src_term))
                     && (j as usize) < i
                 {
                     let j = j as usize;
@@ -1003,25 +1052,11 @@ impl TermDag {
                     continue;
                 }
             }
-            let op = match w.kind {
-                SubstKind::CloseFVar => Operation::Close(w.aux_param, w.close_ty),
-                SubstKind::OpenBVar => Operation::Open(TermId::new(w.aux_param)),
-                _ => Operation::Map(w.subst_id),
-            };
-            let mut child = |src, depth| {
-                let j = self.subst_index[&(op, src, depth)] as usize;
-                debug_assert!(j < i);
-                reads[j] += 1;
-            };
-            match *self.get(w.src_term) {
-                TermKey::Comb { func, arg, .. } => {
-                    child(func, w.depth);
-                    child(arg, w.depth);
+            for child in self.children[i].0 {
+                if child != NO_CHILD {
+                    debug_assert!((child as usize) < i);
+                    reads[child as usize] += 1;
                 }
-                TermKey::Abs { body, .. } => {
-                    child(body, w.depth + u32::from(!matches!(op, Operation::Map(_))))
-                }
-                _ => {}
             }
         }
     }
@@ -1095,6 +1130,15 @@ mod substitution_tests {
             term = k.terms.mk_eq(term, term, &mut k.types, &k.sorts).unwrap();
         }
         k.terms.close_fvar(term, name, ty);
-        assert_eq!(k.terms.subst_witnesses().len(), 2 + 24 * 2);
+        let n = k.terms.subst_witnesses().len();
+        assert_eq!(n, 2 + 24 * 2);
+        let mut reads = vec![0; n];
+        reads[n - 1] = 7;
+        k.terms.propagate_subst_reads(&mut reads);
+        // Each live application contributes two edges, even when the
+        // parent is read more than once. The same equality constant
+        // supplies all 24 partial applications.
+        assert_eq!(reads.iter().sum::<u32>(), 7 + 24 * 4);
+        assert_eq!(reads.iter().copied().max(), Some(24));
     }
 }

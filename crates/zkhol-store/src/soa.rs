@@ -78,6 +78,7 @@ impl AlignedColumn {
 
     pub fn resize(&mut self, new_len: usize, fill: BabyBear) {
         let old_len = self.len;
+        let initialized = self.blocks.len() * 16;
         let new_blocks = new_len.div_ceil(16);
         if new_blocks > self.blocks.len() {
             self.blocks.resize(new_blocks, AlignedBlock([fill; 16]));
@@ -85,10 +86,9 @@ impl AlignedColumn {
             self.blocks.truncate(new_blocks);
         }
         self.len = new_len;
+        // resize already filled new blocks. Only the previous tail can be stale.
         if new_len > old_len {
-            for x in &mut self.as_mut_slice()[old_len..new_len] {
-                *x = fill;
-            }
+            self.as_mut_slice()[old_len..new_len.min(initialized)].fill(fill);
         }
     }
 
@@ -187,6 +187,41 @@ impl SoaTable {
         self.ensure_capacity(self.num_rows + 1)?;
         self.push_row(row);
         Ok(())
+    }
+
+    /// Fill a new resident table in cache-line blocks. Check the row count
+    /// before publishing the table. The last block can be partially active.
+    pub fn try_from_rows<const N: usize>(
+        name: impl Into<String>,
+        col_names: Vec<String>,
+        count: usize,
+        budget: Arc<MemoryBudget>,
+        mut rows: impl Iterator<Item = [BabyBear; N]>,
+    ) -> Result<Self, SsdError> {
+        if col_names.len() != N {
+            return Err(SsdError::InvalidColumn);
+        }
+        let mut table = Self::try_new(name, col_names, count, budget)?;
+        let mut tile = [[BabyBear::ZERO; N]; 16];
+        while table.num_rows < count {
+            let len = (count - table.num_rows).min(16);
+            for row in &mut tile[..len] {
+                *row = rows.next().ok_or(SsdError::InvalidColumn)?;
+            }
+            for (j, column) in table.columns.iter_mut().enumerate() {
+                let ColumnResidency::InRam(c) = column else {
+                    unreachable!()
+                };
+                c.blocks
+                    .push(AlignedBlock(std::array::from_fn(|i| tile[i][j])));
+                c.len += len;
+            }
+            table.num_rows += len;
+        }
+        if rows.next().is_some() {
+            return Err(SsdError::InvalidColumn);
+        }
+        Ok(table)
     }
 
     pub fn try_pad(&mut self, min_rows: usize) -> Result<(), SsdError> {
@@ -464,6 +499,43 @@ impl Drop for SoaTable {
         if self.tracked_ram_bytes > 0 {
             self.budget.record_ram_free(self.tracked_ram_bytes);
             self.tracked_ram_bytes = 0;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tiled_rows_preserve_order_padding_and_budget() {
+        let budget = MemoryBudget::new(8192, 0);
+        let names = || vec!["x".into(), "y".into()];
+        let row = |i: usize| [BabyBear::from(i + 1), BabyBear::from(i + 7)];
+        for len in [0, 1, 15, 16, 17, 31, 32, 33, 63] {
+            let mut t =
+                SoaTable::try_from_rows("t", names(), len, budget.clone(), (0..len).map(row))
+                    .unwrap();
+            assert_eq!(t.num_rows(), len);
+            t.try_pad(8).unwrap();
+            for i in 0..t.num_rows() {
+                let expected = if i < len { row(i) } else { [BabyBear::ZERO; 2] };
+                assert_eq!(t.get_row(i), expected);
+            }
+            assert_eq!(t.resident_bytes(), budget.live_ram_bytes());
+        }
+        for (expected, actual) in [(17, 16), (16, 17), (2048, 2048)] {
+            assert!(
+                SoaTable::try_from_rows(
+                    "t",
+                    names(),
+                    expected,
+                    budget.clone(),
+                    (0..actual).map(row)
+                )
+                .is_err()
+            );
+            assert_eq!(budget.live_ram_bytes(), 0);
         }
     }
 }

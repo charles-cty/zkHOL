@@ -575,13 +575,7 @@ impl RelationalIrProgram {
                 tables.push((ChipKind::TypeTable, type_tbl));
 
                 // 2. TermTable
-                let mut term_tbl = SoaTable::try_new(
-                    format!("seg{seg_idx}_TermTable"),
-                    ChipKind::TermTable.col_names(),
-                    kernel.terms.dag.len(),
-                    budget.clone(),
-                )?;
-                for (id, key, meta) in kernel.terms.dag.iter() {
+                let rows = kernel.terms.dag.iter().map(|(id, key, meta)| {
                     let bmult = term_dig_consumers[id.raw() as usize];
                     let smult = term_struct_consumers[id.raw() as usize];
                     let mut row = [BabyBear::ZERO; 20];
@@ -638,19 +632,20 @@ impl RelationalIrProgram {
                         }
                     }
                     dag.push_term(&row);
-                    term_tbl.try_push_row(&row)?;
-                }
+                    row
+                });
+                let mut term_tbl = SoaTable::try_from_rows(
+                    format!("seg{seg_idx}_TermTable"),
+                    ChipKind::TermTable.col_names(),
+                    kernel.terms.dag.len(),
+                    budget.clone(),
+                    rows,
+                )?;
                 term_tbl.try_pad(8)?;
                 tables.push((ChipKind::TermTable, term_tbl));
 
                 // 3. EqTable (7 cols)
-                let mut eq_tbl = SoaTable::try_new(
-                    format!("seg{seg_idx}_EqTable"),
-                    ChipKind::EqTable.col_names(),
-                    eq_rows.len(),
-                    budget.clone(),
-                )?;
-                for r in &eq_rows {
+                let rows = eq_rows.iter().map(|r| {
                     let mult = eq_consumers[r.eq_term_id as usize];
                     let mut row = [BabyBear::ZERO; 7];
                     row[eq_cols::ACTIVE] = BabyBear::ONE;
@@ -660,8 +655,15 @@ impl RelationalIrProgram {
                     row[eq_cols::LHS_ID] = BabyBear::from_u64(r.lhs_id as u64);
                     row[eq_cols::RHS_ID] = BabyBear::from_u64(r.rhs_id as u64);
                     row[eq_cols::EQ_MULT] = BabyBear::from_u64(mult as u64);
-                    eq_tbl.try_push_row(&row)?;
-                }
+                    row
+                });
+                let mut eq_tbl = SoaTable::try_from_rows(
+                    format!("seg{seg_idx}_EqTable"),
+                    ChipKind::EqTable.col_names(),
+                    eq_rows.len(),
+                    budget.clone(),
+                    rows,
+                )?;
                 eq_tbl.try_pad(8)?;
                 tables.push((ChipKind::EqTable, eq_tbl));
 
@@ -736,35 +738,33 @@ impl RelationalIrProgram {
                 tables.push((ChipKind::SortClassTable, sort_tbl));
 
                 // 6. SubstTable
-                let mut subst_tbl = SoaTable::try_new(
+                let rows = witnesses
+                    .iter()
+                    .zip(&extra.subst_reads)
+                    .filter_map(|(w, &count)| {
+                        if count == 0 {
+                            return None;
+                        }
+                        let mut row = consumers.subst_row(kernel, w, count);
+                        if matches!(w.kind, SubstKind::TermSubst | SubstKind::TypeInst) {
+                            (row[subst_cols::SUBST_ID], row[subst_cols::AUX_PARAM]) =
+                                extra.binding(w.subst_id);
+                        }
+                        Some(row)
+                    });
+                let mut subst_tbl = SoaTable::try_from_rows(
                     format!("seg{seg_idx}_SubstTable"),
                     ChipKind::SubstTable.col_names(),
                     subst_rows,
                     budget.clone(),
+                    rows,
                 )?;
-                for (w, &count) in witnesses.iter().zip(&extra.subst_reads) {
-                    if count == 0 {
-                        continue;
-                    }
-                    let mut row = consumers.subst_row(kernel, w, count);
-                    if matches!(w.kind, SubstKind::TermSubst | SubstKind::TypeInst) {
-                        (row[subst_cols::SUBST_ID], row[subst_cols::AUX_PARAM]) =
-                            extra.binding(w.subst_id);
-                    }
-                    subst_tbl.try_push_row(&row)?;
-                }
                 subst_tbl.try_pad(8)?;
                 tables.push((ChipKind::SubstTable, subst_tbl));
 
                 // 7. ProofRuleTable
             }
-            let mut proof_tbl = SoaTable::try_new(
-                format!("seg{seg_idx}_ProofRuleTable"),
-                ChipKind::ProofRuleTable.col_names(),
-                (step_end - step_start).max(16),
-                budget.clone(),
-            )?;
-            for step in &kernel.steps()[step_start..step_end] {
+            let rows = kernel.steps()[step_start..step_end].iter().map(|step| {
                 let mut row = [BabyBear::ZERO; proof_cols::WIDTH];
                 for (prem, start) in [
                     (step.prem1, proof_cols::GAP1),
@@ -980,8 +980,15 @@ impl RelationalIrProgram {
                         row[proof_cols::AUX2] = BabyBear::from_u64(step.aux2 as u64); // fn_id
                     }
                 }
-                proof_tbl.try_push_row(&row)?;
-            }
+                row
+            });
+            let mut proof_tbl = SoaTable::try_from_rows(
+                format!("seg{seg_idx}_ProofRuleTable"),
+                ChipKind::ProofRuleTable.col_names(),
+                step_end - step_start,
+                budget.clone(),
+                rows,
+            )?;
             proof_tbl.try_pad(8)?;
             tables.push((ChipKind::ProofRuleTable, proof_tbl));
 
