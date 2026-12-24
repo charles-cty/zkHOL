@@ -53,6 +53,56 @@ pub struct NttPlan {
     pub inv_n: BabyBear,
 }
 
+/// Generate first * ratio^i in index order. Independent lanes break the
+/// multiply dependency chain. Each large block has its own starting power.
+pub fn geometric(first: BabyBear, ratio: BabyBear, len: usize) -> Vec<BabyBear> {
+    geometric_map(first, ratio, len, |x| x)
+}
+
+fn geometric_map<T: Copy + Send>(
+    first: BabyBear,
+    ratio: BabyBear,
+    len: usize,
+    map: impl Fn(BabyBear) -> T + Sync,
+) -> Vec<T> {
+    const BLOCK: usize = 8192;
+    const LANES: usize = 8;
+    if len < 64 {
+        return std::iter::successors(Some(first), |x| Some(*x * ratio))
+            .take(len)
+            .map(map)
+            .collect();
+    }
+    let mut out = vec![map(first); len];
+    let step = ratio.pow(LANES as u64);
+    let fill = |start: usize, buf: &mut [T]| {
+        let mut x = first * ratio.pow(start as u64);
+        let mut lanes: [BabyBear; LANES] = std::array::from_fn(|_| {
+            let v = x;
+            x *= ratio;
+            v
+        });
+        let (chunks, tail) = buf.as_chunks_mut::<LANES>();
+        for chunk in chunks {
+            *chunk = lanes.map(&map);
+            for v in &mut lanes {
+                *v *= step;
+            }
+        }
+        for (dst, v) in tail.iter_mut().zip(lanes) {
+            *dst = map(v);
+        }
+    };
+    if len >= 4 * BLOCK {
+        out.par_chunks_mut(BLOCK)
+            .enumerate()
+            .for_each(|(i, b)| fill(i * BLOCK, b));
+    } else {
+        fill(0, &mut out);
+    }
+    out
+}
+
 impl NttPlan {
     pub fn new(log_n: usize) -> Self {
         let n = 1usize << log_n;
@@ -69,18 +119,9 @@ impl NttPlan {
             let w_step = omega.pow(step_exp);
             let wi_step = omega_inv.pow(step_exp);
 
-            let mut fw = Vec::with_capacity(half);
-            let mut iw = Vec::with_capacity(half);
-            let mut cur_f = BabyBear::ONE;
-            let mut cur_i = BabyBear::ONE;
-            for _ in 0..half {
-                fw.push((cur_f * monty_r).0);
-                iw.push((cur_i * monty_r).0);
-                cur_f *= w_step;
-                cur_i *= wi_step;
-            }
-            fwd_twiddles.push(fw);
-            inv_twiddles.push(iw);
+            // Seed with R so that each stored power is already in Montgomery form.
+            fwd_twiddles.push(geometric_map(monty_r, w_step, half, |x| x.0));
+            inv_twiddles.push(geometric_map(monty_r, wi_step, half, |x| x.0));
         }
 
         let inv_n = BabyBear::from_u64(n as u64).inv();
@@ -258,4 +299,20 @@ pub fn eval_on_domain_at_ext4(evals: &[BabyBear], z: Ext4) -> Ext4 {
     let z_n_minus_1 = z.pow(n as u64) - Ext4::ONE;
     let inv_n = BabyBear::from_u64(n as u64).inv();
     sum * z_n_minus_1.mul_base(inv_n)
+}
+
+#[test]
+fn block_powers_match_serial_recurrence() {
+    for len in [0, 1, 63, 64, 65, 8192, 32768, 131077] {
+        for ratio in [BabyBear::ZERO, BabyBear::ONE, BabyBear::new(31).inv()] {
+            let first = BabyBear::new(17);
+            let values = geometric(first, ratio, len);
+            assert_eq!(values.len(), len);
+            let mut expected = first;
+            for v in values {
+                assert_eq!(v, expected);
+                expected *= ratio;
+            }
+        }
+    }
 }

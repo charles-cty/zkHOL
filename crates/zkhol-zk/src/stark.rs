@@ -368,9 +368,7 @@ fn prove_attempt(
     };
     // Reuse the same coset points for AIR and DEEP on the resident path.
     let device_points: Vec<_> = if matches!(aux_data, Aux::Device(_)) {
-        std::iter::successors(Some(shift), |&x| Some(x * omega_lde))
-            .take(lde_size)
-            .collect()
+        zkhol_field::ntt::geometric(shift, omega_lde, lde_size)
     } else {
         Vec::new()
     };
@@ -438,9 +436,7 @@ fn prove_attempt(
                 domain_size,
                 blowup,
                 g_last,
-                points: std::iter::successors(Some(first), |&x| Some(x * omega_lde))
-                    .take(stride)
-                    .collect(),
+                points: zkhol_field::ntt::geometric(first, omega_lde, stride),
             };
             let tile = if let (Some(d), Some(lde)) = (&deep, host_quotient) {
                 let quotient = lde.window(start, stride, 0)?;
@@ -479,9 +475,7 @@ fn prove_attempt(
     // 4. Interpolate quotient Q(X) on coset D -> verify degree < 3*N -> split into 3 degree-<N chunks
     let inv_shift = shift.inv();
     let inv_shift_powers: Vec<BabyBear> =
-        std::iter::successors(Some(BabyBear::ONE), |&p| Some(p * inv_shift))
-            .take(lde_size)
-            .collect();
+        zkhol_field::ntt::geometric(BabyBear::ONE, inv_shift, lde_size);
     let mut quot_chunk_coeffs: Vec<Vec<BabyBear>> =
         (0..NUM_QUOTIENT_CHUNKS * 4).map(|_| Vec::new()).collect();
     let interp_coord = |coord: usize| {

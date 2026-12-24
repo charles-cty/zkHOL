@@ -18,9 +18,7 @@ impl Plans {
         Self {
             n: NttPlan::new(n.trailing_zeros() as usize),
             lde: NttPlan::new((n * blowup).trailing_zeros() as usize),
-            powers: std::iter::successors(Some(F::ONE), |&p| Some(p * shift))
-                .take(n)
-                .collect(),
+            powers: zkhol_field::ntt::geometric(F::ONE, shift, n),
         }
     }
 
