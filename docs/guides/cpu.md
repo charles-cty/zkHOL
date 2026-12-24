@@ -14,6 +14,7 @@ ZKHOL_PROFILE=1 target/release/zkhol bench --steps 16383 --fib-n 20 --ram-budget
 | Control | Effect |
 | --- | --- |
 | `--ram-budget-mb N` | Sets the CLI process target in MiB. The runtime uses the smaller of this value and its initial safe estimate. Zero permits zero bytes. |
+| `prove --recursive` | Gives each rule segment its own proof and combines the segments in a binary tree. |
 | `prove --max-segment-rows N` | Caps the number of HOL steps in each lowering segment. |
 | `bench --segment-rows N` | Applies the same cap to a synthetic workload. The computation adds one HOL step to `--steps`. |
 | `RAYON_NUM_THREADS` | Sets the worker count. |
@@ -26,7 +27,9 @@ On Linux the runtime checks available host RAM, process resident set size (RSS),
 
 The [planner](../../crates/zkhol-zk/src/schedule.rs) first tries the requested segment size. If the estimate exceeds 80% of the available budget, it tries smaller powers of two. It estimates lowering and proving separately. The larger estimate controls admission. Very small segments increase the number of table headers and the storage for alignment and padding.
 
-For example, 4,096 chain steps plus one computation produce 4,097 HOL steps. A cap of 1,024 gives four full segments and a last segment with one step. All five supply a single 8,192-row rule domain. The prover checks the padding in each input, reads the active rows directly into the transform buffers and adds zeros at the end of the domain. It keeps no separate merged rule table.
+For example, 4,096 chain steps plus one computation produce 4,097 HOL steps. A cap of 1,024 gives four full segments and a last segment with one step. In direct mode, all five supply a single 8,192-row rule domain. The prover checks the padding in each input, reads the active rows directly into the transform buffers and adds zeros at the end of the domain. It keeps no separate merged rule table.
+
+In [recursive mode](../design/aggregation.md), the same example gives five independent rule proofs. The planner checks a leaf workspace and the pending proofs before selecting the cap. After lowering, the prover builds the key for each distinct parent shape. It checks the parent workspace against the RAM target and can spill cold inputs. It reserves each leaf's input transfer, plan, workspace and output before parallel dispatch. Under pressure, the batch shrinks to one worker. A completed batch enters the reduction in step order.
 
 The first segment includes global type, term, computation and semantic tables. These tables can exceed the step cap. After counting lookup reads, the prover can write completed segments to disk. During lowering, it starts moving cold segments to disk below one third free memory and stops above one half. Before proving, it checks the actual global table heights. If more space is necessary, it writes rule inputs to disk in reverse segment order. It can read a range of a spilled column without loading the entire table.
 
@@ -44,9 +47,9 @@ Rayon groups small independent tables and distributes work on large tables by co
 
 The CLI reports the requested and effective targets, peak RSS, peak table capacity, peak planned allocations and total disk reads and writes. The peaks overlap. Do not add them. RSS includes memory retained by the allocator. Linux cgroups can also charge the file cache and other processes.
 
-If a job exceeds the available memory, check the reported phase and byte counts. The segment cap limits input storage and lookup work per task. The coefficient columns, transform plans, Merkle trees and FRI layers still scale with the [logical domain](../design/zero-knowledge.md#proof-domains). If the smallest workspace exceeds the available budget, reduce the input or increase available memory.
+If a job exceeds the available memory, check the reported phase and byte counts. The segment cap limits input storage and lookup work per task. In direct mode, coefficient columns, transform plans, Merkle trees and FRI layers scale with the [logical domain](../design/zero-knowledge.md#proof-domains). In recursive mode, the largest parent or global table can determine the memory requirement. If the smallest workspace exceeds the available budget, reduce the input or increase available memory.
 
-For Rust applications, share a runtime and budget across concurrent jobs. Use `schedule::segment_rows`, `RelationalIrProgram::try_lower`, `check_bus_conservation(Some(&rt.ssd))` and `prove_zkhol_program`. Keep the store alive for the lifetime of the IR. The `cpu_with_budget` constructor sets a workspace allowance. The `auto` constructor also accounts for process RSS.
+For Rust applications, share a runtime and budget across concurrent jobs. Use `schedule::segment_rows`, `RelationalIrProgram::try_lower`, `check_bus_conservation(Some(&rt.ssd))` and `prove_zkhol_program`. For independent proofs, use `schedule::recursive_segment_rows` and the [recursive API](../design/aggregation.md#rust-api). Keep the store alive for the lifetime of the IR. The `cpu_with_budget` constructor sets a workspace allowance. The `auto` constructor also accounts for process RSS.
 
 ## Check memory limits
 

@@ -1,62 +1,89 @@
-# Segment aggregation
+# Recursive segment proofs
 
-Evaluate a dedicated recursive STARK verifier first if each worker must finish a segment and release its trace. The main cost to check is the size of the parent proof job. A sumcheck over the segment index needs a new opening protocol and repeated access to witness data. Both designs can use the native prover. Both are proposals.
+Use `prove --recursive --require-zk` to prove independent rule segments and publish one zero-knowledge root. Use `zkhol-verify --require-recursive --require-zk` to require both properties. The proof body contains **three STARKs** for any supported number of segments. The file also contains the public statement, proof settings, segment cap and descriptor root.
 
-## Requirements
+The recursive path uses the native BabyBear field, Poseidon2, LogUp and FRI. It runs the HOL rules in the existing program tables. The parent proves a fixed circuit for the child verifier. This adds work at each merge. A recursive proof can exceed the size of a direct proof for a small program.
 
-- Keep the public statement independent of machine memory and the lowering cap.
-- Reserve the worker, transfer and reduction buffers before dispatch. Bound the number of live workers by the available RAM, VRAM and worker count.
-- Derive common lookup challenges after all main commitments. Keep the input order fixed when workers finish out of order.
-- Keep individual lookup totals, witness openings and reduction messages private. Require one root proof with a verifier cost independent of the number of leaves, apart from public inputs and tree depth.
-- Use the same field, AIR, LogUp, Poseidon2, FRI and hardware backends as the program prover.
+## Commands
+
+Use an [independently approved statement](trust-model.md#approve-a-statement). These commands use the same input and computation as the [quick start](../../README.md#quick-start).
+
+```sh
+target/release/zkhol prove examples/typeclass_monoid.holp --compute fib:15 \
+  --recursive --require-zk --max-segment-rows 16384 -o root.zkhol
+target/release/zkhol-verify root.zkhol --statement expected.json \
+  --require-recursive --require-zk --deny-axioms
+```
+
+The cap is a maximum. The prover selects a cap within its memory budget before lowering. The file records the selected cap. Changing it leaves the approved statement unchanged. The verifier derives the exact partition and circuit from the cap, profile and statement. Use `--key-memory-mb` on the verifier to limit the estimated workspace for key generation.
+
+## Rust API
+
+The prover consumes the IR. Use the same cap for lowering and key generation. Both applications can cache a key for repeated proofs with the same table dimensions, step count, cap and FRI settings.
+
+```rust
+use zkhol_zk::RecursiveKey;
+
+let proving_key = RecursiveKey::for_prover(&ir.statement, &cfg, cap, &runtime)?;
+let proof = proving_key.prove(ir, &runtime)?;
+
+let key = RecursiveKey::new(&expected, &cfg, cap)?;
+key.verify(&proof, &expected)?;
+```
+
+Generate the verifier key locally from the accepted parameters. The standalone build needs no prover, GPU or lowering code. The [file codec](../../crates/zkhol-verifier/src/lib.rs) has separate functions for the recursive format, `encode_recursive_into` and `decode_recursive`.
+
+## Commitments and coverage
+
+The [prover](../../crates/zkhol-zk/src/recursion/recursive/prover.rs) groups the global tables in one leaf. Each rule segment has its own leaf, transform plans, main and auxiliary commitments, quotient and FRI proof. All leaves use the same three program challenges.
+
+1. Commit to the main and hiding columns of every active table. Hash the start, length, table kinds, padded heights and roots of each leaf in order. Reduce the rule digests in a binary tree. Combine the global digest on the left with the rule digest on the right. With zero rules, use only the global digest.
+2. Bind the approved statement, FRI settings, cap, root instruction commitment and descriptor root in the program transcript. Sample the AST and lookup challenges. Compute the shared AST digests once.
+3. Rebuild the leaf commitments from the same inputs and seeds. Prove the leaves in bounded parallel batches. The ordered reduction must reproduce the descriptor root from the first pass.
+4. Prove each pair of children. The parent constrains the descriptor digest, sum of masked lookup totals and four shared mask evaluations. The root verifier independently derives the challenges, requires the negative public lookup sum and checks four zero edge sums.
+
+A segment starting at step offset $s$ with $l$ active rows must start with theorem ID $s+1$. Adjacent active IDs increase by one. Activity is a prefix. Row $l-1$ must be active. If $l<n$, row $l$ must be inactive. The [boundary quotients](../../crates/zkhol-zk/src/stark.rs) use synthetic division of the masked main polynomials. The parent adds the same terms at the child opening point. The remaining HOL lookups include cross-segment references.
+
+The key fixes subtree lengths and parent offsets. The right child starts after the left rule interval. Equal complete subtrees merge immediately. The prover joins the remaining subtrees from right to left. The final partial segment can split once to save padding, according to the [lowering rule](../../crates/zkhol-ir/src/tables.rs). The verifier derives the same split. There are no prover-supplied empty siblings.
 
 ## Dedicated recursive verifier
 
-Each leaf covers a contiguous step range. Commit to an ordered tree of leaf descriptors, main roots and hiding roots. Bind the tree root, statement digest, layout parameters and query policy before sampling the global challenges. A leaf proves the local AIR under these challenges. Cross-segment theorem references use the existing buses.
+The [key compiler](../../crates/zkhol-zk/src/recursion/recursive.rs) emits instructions for each distinct subtree shape. It reuses a shape across complete subtrees at the same depth. Each higher circuit contains the expected instruction commitment of each recursive child. The verifier pins the last instruction commitment before checking its three proofs.
 
-The parent AIR must verify both child proofs, including Fiat-Shamir replay, degree bounds, DEEP composition and Merkle multiproofs. It must check the same statement, parameters and challenges for both children. Constrain contiguous ranges and the child indices. Recompute the descriptor subtree root. Add the masked lookup totals and the four shared edge evaluations. Bind the verifier circuit and the tree level. The root checks coverage, the original descriptor root, global challenge derivation, edge cancellation and the public lookup balance. Only the root proof is published. The recursive prover must hide its child inputs.
+| Table | Main columns | Purpose |
+| --- | ---: | --- |
+| `VerifierCode` | 8 | Public instructions, operands, result IDs and read counts |
+| `VerifierGate` | 34 | Quartic arithmetic, equality, inverses, coordinate extraction, public inputs and permutation ports |
+| `VerifierHash` | 300 | One complete Poseidon2 permutation per active row |
 
-The leaf must bind the global step identifiers and the number of active rows to its descriptor. Check the first and last active identifiers and the consecutive order inside the range. Check the same ordered partition in the parent. The global tables occur once. Give each of them a unique position in the descriptor tree. The parent must also constrain any missing child at the last level of an incomplete subtree.
+The [circuit AIR](../../crates/zkhol-ir/src/semantics/circuit.rs) uses four typed buses. Each arithmetic row consumes its instruction. Operand reads must balance result uses by ID and value. Each permutation has four input ports and four output ports. The public bus binds eleven quartic inputs per node. These are three program challenges, the starting offset, two packed digest halves, the masked sum and four edge evaluations. Child inputs remain inside the parent witness.
 
-A worker can release the trace after producing the leaf. A streaming reduction in index order retains one pending sibling per level. Limit the number of outstanding leaves so out-of-order completion cannot accumulate unbounded proofs. First size the Poseidon2 verification trace for two children. Its workspace can exceed the leaf workspace. The verification circuit must also fit its own next level.
+The [child circuit](../../crates/zkhol-zk/src/recursion/recursive/child.rs) performs the following checks.
 
-## Sumcheck over segments
+- Replay the chip transcript with the exact absorb order, integer encoding, padding and squeeze positions. Derive the constraint challenge, opening point, DEEP weights, hiding challenges, FRI challenges and ordered query words.
+- Evaluate the [same AIR](../../crates/zkhol-ir/src/air.rs) as the scalar and SIMD implementations. Pack the auxiliary coordinates, apply the hiding correction and check the three quotient chunks at the opening point.
+- Constrain a canonical 31-bit representative of each query word. The low bits determine the coset point, the path directions and the side of each fold. The top four bits can all be one only when the low 27 bits are zero.
+- Hash the private openings, check the Merkle paths and compute the DEEP value from the same row words. Authenticate both FRI values at each layer, check the fold and evaluate the final polynomial. The public profile uses one coefficient. The ZK profile uses five.
+- For a recursive child, check its instruction commitment, derive its node challenges and balance all three table sums against its eleven public inputs. Check cancellation of its four mask evaluations.
 
-Let the segment height be $h$, the padded segment count $s$ and the padded row count $N=sh$. Use a common height within a group. Include the last partial segment and enforce the padding policy. At each Boolean segment index and local row, use the main columns, packed auxiliary columns, next active flag and next LogUp prefix. For the rule AIR these are the only two successor values. Other tables require their own transition sets.
+Each draw has a fixed number of instructions. The prover expands shared Merkle paths from the child multiproof. Equal draws use the same row values. The number of distinct positions cannot change the public circuit layout.
 
-Commit to the main data before the lookup challenges and to the auxiliary data before the constraint and equality weights. Form the residual from the actual row constraints with random constraint weights. Apply the first, last and transition selectors at the logical table boundaries. Weight each row by a random multilinear equality polynomial. A valid witness gives a zero sum. For a multilinear extension of the columns, the cubic row constraints and quadratic boundary constraints with one selector give degree at most three per variable before the equality weight. The weighted residual has degree at most four.
+## Cost and limits
 
-Each round pairs the two halves along one segment bit. Evaluate the residual on the interpolated rows at five grid points and reduce each grid value over the pairs. Check the two Boolean endpoints against the preceding claim. Bind the round message before deriving the next challenge. Fold every column at that challenge. Continue over the local row variables, or prove the remaining row sum separately.
+Let $s$ be the number of rule segments, $q$ the query count and $H$ the largest of the three root table heights. The verifier builds at most $O(1+\log s)$ distinct keys for a nonempty rule tree. Preprocessing includes a fourfold low-degree extension and Merkle commitment of each fixed instruction table. The CLI regenerates the key for each invocation. The Rust API can reuse it.
 
-The final claim requires succinct authenticated multilinear openings against the original commitments. This includes the shift across segment boundaries. The existing per-table FRI openings authenticate univariate values. Merkle roots alone cannot authenticate a linear combination of independent traces. A complete design needs a reduction to the commitment scheme, a binding argument for the shifted values and a hiding protocol for every sumcheck message. Trace masks that vanish on the trace domain give no privacy for these row sums. The current verifier must not accept these messages.
+With a prepared key, the verifier checks three STARKs and eleven public input tuples. The proof body has an $O(q\log^2 H)$ authentication bound for fixed widths. The verifier also reads and validates the approved statement, definition certificates and public CV paths. These costs depend on the public input. The root height depends on the child domains and profile. The proof has no list of segments.
 
-## Operation counts
+The scheduler holds a bounded batch of leaf outputs, one pending sibling per tree height and the global leaf. It releases child proofs after building their parent's witness. The segment cap bounds each rule transform. Global tables, the AST digest array and the parent workspaces have separate bounds. Each padded table must fit the field limit of $2^{25}$ rows. A smaller rule cap alone cannot ensure that a parent fits. See [CPU and memory](../guides/cpu.md#plan-segments-and-storage).
 
-Run the model with a step count, a query count and one or more power-of-two segment caps.
+The [ZK profile](zero-knowledge.md) masks private columns and lookup totals at every level. The fixed instruction columns are public. The segment cap, statement dimensions, root and profile remain public. The recursive protocol needs independent security review.
 
-```sh
-cargo run --locked -p zkhol-zk --example aggregation_cost -- 1000000 24 1024 4096 16384 65536
-```
+## Component APIs
 
-The two columns of AIR counts below refer to different arithmetic. The folding grid uses extension values for the interpolated main columns. The STARK leaf uses base field main columns on the coset. These counts give no wall-clock prediction.
+### Program aggregation
 
-| Cap | Leaves | Segment rounds | Folding AIR evaluations | Leaf AIR evaluations | Poseidon2 permutations for all leaf paths, upper bound |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| 1,024 | 977 | 10 | 5,237,760 | 4,001,792 | 3,333,524 |
-| 4,096 | 245 | 8 | 5,222,400 | 4,014,080 | 1,113,770 |
-| 16,384 | 62 | 6 | 5,160,960 | 4,063,232 | 364,064 |
-| 65,536 | 16 | 4 | 4,915,200 | 4,194,304 | 118,240 |
+The [FRI batch API](../../crates/zkhol-zk/src/recursion/fri_verifier/program.rs) can consume an existing direct program proof. It proves the opened rows, Merkle paths, DEEP accumulation and FRI checks in two tables. Its caller still checks the program AIR, out-of-domain evaluations, challenge words and query schedule. Use `RecursiveKey` to prove the full verifier and publish only the root.
 
-- Folding uses $5h(s-1)$ residual evaluations for the segment variables. The output volume counts one extension element per folded column per pair. With a cap of 16,384 it is 1,668,022,272 bytes across all rounds. Peak memory depends on tile size and the number of workers. The estimate excludes the local row reduction, authentication, input reads and masking.
-- The leaf count uses one proof per real segment, with padding to the common height. The model counts fourfold coset evaluations. It bounds the parent work to authenticate leaf openings from the current ZK profile. At tree depth $d$, at most $\min(2^d,q)$ nodes need compression. FRI opens both halves with a shared root. Each Poseidon2 permutation uses 141 S-boxes. The model excludes transcript permutations, field checks, all higher levels and the cost to prove the parent AIR.
-- Both estimates exclude the global tables. Type, term, hypothesis and binding tables have order or boundary constraints. Splitting them requires verified boundary transitions. A local reset at each segment would change those constraints.
+### Hash component
 
-### Parent memory
-
-Assume a dedicated hash table with one Poseidon2 round per row. With a cap of 16,384, one child needs at most 5,872 permutations for its paths. Two children then need up to $2 \times 5{,}872 \times 21 = 246{,}624$ round rows. A fixed table for this bound has 262,144 rows after padding. Its 16 state columns alone occupy 16 MiB on the trace domain and 64 MiB on a fourfold extension. This excludes intermediate powers, routing, auxiliary columns, coefficients, trees and all checks outside path authentication. A different round layout trades width for height.
-
-Before selecting the recursive format, size the full two-child verifier AIR, then repeat the calculation using the resulting parent proof as a child. Each level must fit the same worker budget. The parent must also fit when only one worker can run. Reducing the leaf cap alone cannot guarantee this. If the parent dominates the budget, evaluate a wider hash row or a tiled opening reduction for the sumcheck design.
-
-## Implementation boundary
-
-The current prover uses [logical domains](zero-knowledge.md#proof-domains). It reads the original rule columns directly, schedules local LogUp scans under the [memory budget](../guides/cpu.md#plan-segments-and-storage) and combines the prefixes in order. The NTT, commitment trees and FRI still use the logical domain height. The verifier checks each logical table proof. Independent end-to-end segment proofs require a complete aggregation protocol.
+The [hash trace](../../crates/zkhol-zk/src/recursion/hash_trace.rs) records chip transcripts, row hashing and Merkle compressions. Its standalone component accepts direct permutation calls and tree openings. The [operation count example](../../crates/zkhol-zk/examples/aggregation_cost.rs) models the hash component in isolation. Use the complete reduction layout for memory admission.

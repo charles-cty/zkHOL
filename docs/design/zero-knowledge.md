@@ -4,17 +4,19 @@ Use `--require-zk` on both commands in the [quick start](../../README.md#quick-s
 
 ## Proof domains
 
-The [layout code](../../crates/zkhol-zk/src/recursion/layout.rs) maps active rule rows from each lowering segment into a logical domain. It checks that discarded padding is zero. The prover applies each trace mask once per logical column. Each LogUp tile starts with a local sum of zero. The prover adds the preceding totals before it commits to the auxiliary columns. Changing the segment cap preserves the statement, commitment count and challenge order.
+For a direct proof, the [layout code](../../crates/zkhol-zk/src/recursion/layout.rs) maps active rule rows from each lowering segment into a logical domain. It checks that discarded padding is zero. The prover applies each trace mask once per logical column. Each LogUp tile starts with a local sum of zero. The prover adds the preceding totals before it commits to the auxiliary columns. Changing the segment cap preserves the statement, commitment count and challenge order.
 
-The fourfold extension of a BabyBear trace permits at most $2^{25}$ rows per table. The public step count is less than $2^{26}$. The first domain contains the global tables and up to $2^{25}$ rule rows. Only the remaining rule rows can use a second domain. The verifier checks the exact ranges, table order, presence and heights. This permits at most 18 table proofs for the 17 table types.
+The fourfold extension of a BabyBear trace permits at most $2^{25}$ rows per table. The public step count is less than $2^{26}$. The first domain contains the global tables and up to $2^{25}$ rule rows. Only the remaining rule rows can use a second domain. The verifier checks the exact ranges, table order, presence and heights. This permits at most 18 table proofs for the 17 HOL program table types.
 
 Let $n$ be the largest padded table height and $q$ the query count. Widths are fixed by the AIR. Each table supplies a fixed number of roots and out-of-domain evaluations, plus at most $q$ distinct row openings. A Merkle multiproof uses at most $O(q \log n)$ hashes. FRI has $O(\log n)$ layers with decreasing path lengths. For fixed $q$, the proof body and its verification cost grow at most as $O(q \log^2 n)$ in the private trace size. Sorting query positions also costs $O(q \log q)$ per layer.
 
 The full file includes the public JSON statement. The verifier also reads that statement, checks definition certificates, builds public lookup tuples and compiles the selected CV paths. This work can grow with the computation. A large public statement can dominate both size and time. The prover still processes every private row.
 
+With [recursive proving](aggregation.md), each rule segment uses its own padded domain. The cap and approved dimensions fix the shape of the binary reduction. The file includes the cap and a single descriptor root. The verifier checks three root tables. Child roots, challenge words, query positions, openings, out-of-domain evaluations, lookup totals and all intermediate proofs stay in the parent witness. The public instruction table is deterministic. Its main columns have no trace masks. Its auxiliary columns, the arithmetic and permutation witnesses, and the other proofs use the selected profile.
+
 ## Trace commitments
 
-The prover gets an independent 32-byte seed from the operating system for each active table. Keyed BLAKE3 expands the seeds with separate labels for each use and column. Rejection sampling gives base field elements. A new proof gets new seeds. A cache rebuild within a proof uses the original seeds and must reproduce the original roots.
+Direct proofs and recursive parents use an independent 32-byte seed from the operating system for each active table. For recursive leaves, the prover gets one fresh secret seed per job and derives a distinct seed for each table with keyed BLAKE3 and the table ordinal. Keyed BLAKE3 expands the seeds with separate labels for each use and column. Rejection sampling gives base field elements. A new proof gets new seeds. A cache rebuild within a proof uses the original seeds and must reproduce the original roots.
 
 Each active height $n$ is a power of two with $n/4 \ge 2q+16$. With 24 queries the minimum height is 256. With 32 queries it is 512. For each main and auxiliary column $f$, the [prover](../../crates/zkhol-zk/src/stark/mask.rs) commits to
 
@@ -43,6 +45,8 @@ $$
 to the original quotient by synthetic division. Both sets of opening claims enter the table transcript before DEEP batching.
 
 ## Quotient and FRI
+
+Rule segments have additional [boundary constraints](aggregation.md#commitments-and-coverage) at subgroup points. Their divided differences use the masked main columns and the public range. The prover adds these terms before it masks the quotient chunks.
 
 The prover checks the original quotient degree bound of $3n$ and splits it into three chunks. For each coordinate it draws independent $A,C$ of degree below $n/4$ and commits to
 

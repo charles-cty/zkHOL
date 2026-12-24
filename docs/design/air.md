@@ -56,6 +56,42 @@ In the [ZK profile](zero-knowledge.md#lookup-totals), each transmitted total inc
 
 For a table with domain size $n$, the prover splits the constraint quotient of degree below $3n$ into $Q_0 + X^n Q_1 + X^{2n} Q_2$.
 
+## Recursive verifier
+
+The [recursive circuit](aggregation.md#dedicated-recursive-verifier) uses three tables outside the public HOL statement. The verifier computes the main commitment of `VerifierCode` from the accepted layout. It binds the operation, operands, output identifier and use count of each instruction. `VerifierGate` consumes that instruction and uses the `VerifierWire` bus for quartic values. Each multiply or inverse has four coordinate equations. An inverse must multiply its operand to one. The `VerifierPublic` bus binds each input by position and all four coordinates.
+
+`VerifierHash` uses the same Poseidon2 round constraints as the hash component. The `VerifierPort` bus connects each four-word group to its input or output in a particular permutation. The arithmetic rows use these ports for all transcript, compression and row hash operations. Each selector is Boolean. Products of two witness coordinates and one selector give degree at most three.
+
+The rule table enforces consecutive active theorem IDs. An independent rule leaf adds boundary terms with consecutive powers starting at $\lambda^{512}$. These constrain the first ID, the final active flag and the first padding flag when padding exists. Each term divides a column minus its required value by the linear factor at the specified subgroup point.
+
+## Standalone components
+
+### Verifier hashes
+
+The [hash component](aggregation.md#hash-component) uses the `Permutation` table. Its active rows start with direct requests and continue with Merkle compressions. Either group can be empty. Each direct row supplies its ID and both 16-word states on the `Permutation` bus.
+
+A compression row hashes the left and right digests together. It adds the left digest to the first eight output words. It supplies the result on the `MerkleNode` bus with the tree ID, depth $d$ and position $i$. It consumes the selected children at depth $d+1$ and positions $2i$ and $2i+1$. At least one child must be selected. An unselected child supplies a sibling digest as private input to the compression.
+
+The verifier expects one root at depth and position zero for each tree, less the selected leaves at their declared positions. Intermediate nodes cancel. Each edge increases depth by one. The table height is less than the field characteristic, so a disconnected cycle cannot balance its depth labels.
+
+### FRI verifier
+
+The [FRI table](../../crates/zkhol-ir/src/semantics/fri.rs) uses 147 main columns and 28 lookup slots. It has five row types.
+
+- An input row absorbs one block of the chip transcript or one block of a private opening. Transcript rows check the requested challenge words. Opening rows carry the hash state and a separate DEEP sum.
+- A sponge row checks one permutation. The schedule fixes each root absorption, challenge, coefficient block and query draw. The state carries across steps and resets only at the start of a child.
+- A sample row checks a transcript word $w$ against its position $i$ in a domain of size $m$. It enforces $w=i+mh$ and $h+s=\lfloor(p-1-i)/m\rfloor$. Both $h$ and $s$ have 26 bits. This fixes the canonical integer representative for every supported domain. The row also evaluates the final polynomial at the last folded point.
+- A leaf row hashes one distinct quartic value with the length tag 4. Its digest connects to a Merkle path. The lookup multiplicity counts all queries that use that leaf.
+- A fold row selects the queried side of a pair $(L,R)$ and checks $2xF=x(L+R)+\gamma(L-R)$ in the quartic extension. Here $x$ is the first point of the pair and $\gamma$ comes from the layer transcript. The next row for this query uses the reduced index, $x^2$ and the folded value $F$.
+
+The FRI schedule and ordered positions use `FriStep` and `FriSample`. A standalone batch has public initial states and DEEP values. The program aggregate binds the initial state on `FriSeed` and each private sample value on `DeepValue`. The other buses link the draw words, coefficients, challenges, authenticated values and fold results. The ZK profile uses five coefficients on 16 points. The public profile uses one coefficient on four points.
+
+#### Private openings
+
+The [input constraints](../../crates/zkhol-ir/src/semantics/fri/input.rs) use `VerifierInput` for the operation ID, reset flags, tree position, lengths, padding and query multiplicity. Each continuation must follow the preceding ID. The `TranscriptBlock` bus binds public words and selected squeeze outputs. The `DeepWeights` bus binds the eight quartic coefficients of each opening block.
+
+For a query point $x$, set $a=1/(x-z)$ and $b=1/(x-gz)$. The public offset subtracts the weighted out-of-domain evaluations. The weights on the private main and auxiliary words are $(a+b)\eta^i$. The quotient words use $a\eta^i$. The exponent continues across all three matrices. In the ZK profile the first four hiding words contribute at the local and shared points. The next four form the randomizer value. The last eight enter only the hash. Unused lanes in a partial block must be zero.
+
 ## Implementation
 
 The prover and verifier share the [field formulas](../../crates/zkhol-ir/src/air.rs), [rule relations](../../crates/zkhol-ir/src/air/relations.rs) and [semantic constraints](../../crates/zkhol-ir/src/semantics/). The [slot definitions](../../crates/zkhol-ir/src/slot_specs.rs) specify lookup inputs for the constraints and witness construction.

@@ -13,7 +13,7 @@ Accept a proof only after you approve its public statement independently. The st
 target/release/zkhol-verify proof.zkhol --statement expected.json --require-zk
 ```
 
-The verifier compares the entire decoded statement and checks the STARK. Any change to the expected statement causes a mismatch. In Rust, use `verify_zkhol_proof_against` for this check. The CLI adds the policy checks below.
+The verifier compares the entire decoded statement and checks the STARK. Any change to the expected statement causes a mismatch. In Rust, use `verify_zkhol_proof_against` for a direct proof or [`RecursiveKey::verify`](aggregation.md#rust-api) for a recursive proof. The CLI adds the policy checks below.
 
 For diagnostics, `--embedded` and the Rust function `verify_zkhol_proof` check internal consistency only. The embedded theory and theorem remain unapproved.
 
@@ -29,6 +29,8 @@ By default, verification with `--statement` requires the exact approved axiom li
 | `--hol-light-axioms` | Use `--statement`. Each axiom must match a [standard HOL Light axiom](../guides/hol-light.md#symbols-and-axioms) by label and typed proposition. |
 | `--deny-compute` | The statement must contain no CV calls. |
 | `--min-queries N` | Require at least `N` FRI queries. The permitted range for this option is 1 to 256. |
+| `--require-recursive` | Require one recursive root and check its fixed instruction commitment. |
+| `--key-memory-mb N` | Limit estimated recursive key generation workspace to `N` MiB. |
 | `--require-zk` | Select the ZK profile when proving. Require its commitments, openings and checks when verifying. |
 
 ## Disclosure and assumptions
@@ -37,11 +39,11 @@ The default public profile opens unmasked table rows on the extended domain. It 
 
 Both profiles disclose the type and constant signatures, constant instances, definition equations, type definition premises, classes, sorts, effective arities, exports and axioms. The statement also discloses HOL and CV step counts, CV programs, inputs, outputs and branch choices. This includes computations outside the exported results.
 
-The `table_domains` array gives power-of-two heights before profile padding in [table order](../../crates/zkhol-ir/src/tables.rs). Zero means that a table is absent. The rule entry gives the first domain height. The verifier derives any second rule domain from the step count. These dimensions can reveal information about the derivation. The statement and the proof settings determine all proof table heights.
+The `table_domains` array gives power-of-two heights before profile padding in [table order](../../crates/zkhol-ir/src/tables.rs). Zero means that a table is absent. The rule entry gives the first logical domain height. For a direct proof, the verifier derives any second rule domain from the step count. For a recursive proof, the file discloses the segment cap. The verifier derives every range and child circuit from that cap and the approved parameters. These dimensions can reveal information about the derivation. The statement and the proof settings determine all proof table heights.
 
 Verification relies on the HOL type and definition checker, the theory tables, the CV compiler, field and hash implementations, and the verification code. The verifier checks definition dependencies in native code. It accepts the approved class closure and effective arities as assumptions. A computation establishes a result relative to the approved function body. Equivalence to a separate library definition requires its own proof.
 
-The project makes no formal soundness claim or quantitative security guarantee.
+The project makes no formal soundness claim or quantitative security guarantee. The recursive path also depends on the verifier compiler, the fixed instruction commitment, the cross-table connections and the composition of the proof checks across all levels.
 
 ## Standalone verifier and file format
 
@@ -55,9 +57,10 @@ The [file decoder](../../crates/zkhol-verifier/src/lib.rs) reads the following f
 
 | Field | Encoding |
 | --- | --- |
-| Header | `zkHOL\x07STARK\x00` |
+| Header | `zkHOL\x07STARK\x00` for a direct proof or `zkHOL\x00RECURSIVE\x00` for a recursive proof |
 | Statement length | Little-endian `u32` in bytes |
 | Public statement | JSON with the specified length |
-| Proof body | Fixed-width bincode for FRI settings, root digest and one or two logical domain proofs |
+| Direct body | Fixed-width bincode for FRI settings, root digest and one or two logical domain proofs |
+| Recursive body | Fixed-width bincode for FRI settings, segment cap, descriptor root and three verifier STARKs |
 
-The decoder accepts only this header. It rejects trailing bytes and reconstructs the [segment tree](architecture.md#proving-and-verification). Use the file decoder for untrusted files. The proof file limit is 256 MiB. The statement limit is 16 MiB. JSON decoding also enforces the nesting limit in `serde_json`. Verification can require more memory than the file size.
+The decoder rejects unknown headers and trailing bytes. The direct verifier reconstructs the logical domain tree. The recursive verifier derives its own key and checks the [root proof](aggregation.md). Use the file decoder for untrusted files. The proof file limit is 256 MiB. The statement limit is 16 MiB. JSON decoding also enforces the nesting limit in `serde_json`. Verification can require more memory than the file size.
