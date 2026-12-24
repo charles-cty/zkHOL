@@ -1,5 +1,5 @@
 use ahash::RandomState;
-use hashbrown::HashMap;
+use hashbrown::{HashMap, hash_map::Entry};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::hash::Hash;
@@ -110,17 +110,32 @@ impl<K: Eq + Hash + Clone, M> HashConsDag<K, M> {
     where
         F: FnOnce(NodeId, &K) -> M,
     {
+        self.intern_with_meta(key, |id, k, _| make_meta(id, k))
+    }
+
+    /// Use one table entry for lookup and insertion. Only a new node
+    /// needs access to the metadata of its already interned children.
+    #[inline]
+    pub fn intern_with_meta(
+        &mut self,
+        key: K,
+        make_meta: impl FnOnce(NodeId, &K, &[M]) -> M,
+    ) -> NodeId {
         self.total_interns += 1;
-        if let Some(&id) = self.table.get(&key) {
-            self.cache_hits += 1;
-            return id;
+        match self.table.entry(key) {
+            Entry::Occupied(entry) => {
+                self.cache_hits += 1;
+                *entry.get()
+            }
+            Entry::Vacant(entry) => {
+                let id = NodeId(u32::try_from(self.nodes.len() + 1).expect("DAG ID overflow"));
+                let meta = make_meta(id, entry.key(), &self.meta);
+                self.nodes.push(entry.key().clone());
+                self.meta.push(meta);
+                entry.insert(id);
+                id
+            }
         }
-        let id = NodeId((self.nodes.len() + 1) as u32);
-        let m = make_meta(id, &key);
-        self.table.insert(key.clone(), id);
-        self.nodes.push(key);
-        self.meta.push(m);
-        id
     }
 
     #[inline]
@@ -170,5 +185,22 @@ impl<K: Eq + Hash + Clone> HashConsDag<K, ()> {
     #[inline]
     pub fn intern(&mut self, key: K) -> NodeId {
         self.intern_with(key, |_, _| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_new_nodes_compute_metadata() {
+        let mut dag = HashConsDag::new();
+        let left = dag.intern_with(7, |_, _| 10u32);
+        let right = dag.intern_with(8, |_, _| 20);
+        let id = dag.intern_with_meta(9, |_, _, m| m[left.index()] + m[right.index()]);
+        assert_eq!(dag.intern_with_meta(9, |_, _, _| panic!()), id);
+        assert_eq!(*dag.get_meta(id), 30);
+        assert_eq!(dag.stats().total_interns, 4);
+        assert_eq!(dag.stats().cache_hits, 1);
     }
 }

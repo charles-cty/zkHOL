@@ -175,7 +175,9 @@ pub struct TermDag {
     var_by_name: HashMap<String, u32>,
     subst_witnesses: Vec<SubstWitness>,
     children: Vec<Children>,
-    inst_index: HashMap<(u32, TermId), u32>,
+    // All nodes visited by a substitution share one typed map ID. Keep
+    // the hot hash table local to that map and store only source IDs.
+    inst_index: Vec<HashMap<TermId, u32>>,
     parsed_bodies: HashMap<(TermId, u32), TermId>,
     subst_index: HashMap<(Operation, TermId, u32), u32>,
     map_ids: HashMap<MapKey, u32>,
@@ -193,7 +195,7 @@ impl TermDag {
             var_by_name: HashMap::new(),
             subst_witnesses: Vec::new(),
             children: Vec::new(),
-            inst_index: HashMap::new(),
+            inst_index: Vec::new(),
             parsed_bodies: HashMap::new(),
             subst_index: HashMap::new(),
             map_ids: HashMap::new(),
@@ -304,17 +306,20 @@ impl TermDag {
         &self.var_names[id as usize]
     }
 
-    fn compute_meta(&self, key: &TermKey) -> TermMeta {
+    fn compute_meta(key: &TermKey, meta: &[TermMeta]) -> TermMeta {
         let fvs: Vec<(u32, TypeId)> = match *key {
             TermKey::BVar { .. } | TermKey::Const { .. } => Vec::new(),
             TermKey::FVar { name_id, ty } => vec![(name_id, ty)],
             TermKey::Comb { func, arg, .. } => {
-                let f = self.dag.get_meta(func);
-                let x = self.dag.get_meta(arg);
+                let f = &meta[func.index()];
+                let x = &meta[arg.index()];
                 if f.free_vars.is_empty() {
                     return x.clone();
                 }
-                if x.free_vars.is_empty() || f.free_vars == x.free_vars {
+                if x.free_vars.is_empty()
+                    || Arc::ptr_eq(&f.free_vars, &x.free_vars)
+                    || f.free_vars == x.free_vars
+                {
                     return f.clone();
                 }
                 // Merge the sorted sets. If one contains the other, its
@@ -340,12 +345,12 @@ impl TermDag {
                 }
                 v
             }
-            TermKey::Abs { body, .. } => return self.dag.get_meta(body).clone(),
+            TermKey::Abs { body, .. } => return meta[body.index()].clone(),
         };
         let fv_fingerprint = if fvs.is_empty() {
             BabyBear::ZERO
         } else {
-            let mut elems = Vec::with_capacity(fvs.len() * 2);
+            let mut elems = smallvec::SmallVec::<[BabyBear; 8]>::with_capacity(fvs.len() * 2);
             for &(nid, tid) in &fvs {
                 elems.push(BabyBear::from_u64(nid as u64 + 1));
                 elems.push(BabyBear::from_u64(tid.raw() as u64));
@@ -359,11 +364,8 @@ impl TermDag {
     }
 
     fn intern(&mut self, key: TermKey) -> TermId {
-        if let Some(id) = self.dag.lookup(&key) {
-            return id;
-        }
-        let meta = self.compute_meta(&key);
-        self.dag.intern_with(key, |_, _| meta)
+        self.dag
+            .intern_with_meta(key, |_, key, meta| Self::compute_meta(key, meta))
     }
 
     pub fn mk_bvar(&mut self, index: u32, ty: TypeId) -> TermId {
@@ -682,7 +684,7 @@ impl TermDag {
     }
 
     pub(crate) fn term_map(&mut self, subst: &HashMap<(u32, TypeId), TermId>) -> u32 {
-        let mut entries: Vec<_> = subst
+        let mut entries: smallvec::SmallVec<[_; 4]> = subst
             .iter()
             .map(|(&(name, ty), &dst)| ((name, ty), dst))
             .collect();
@@ -710,8 +712,8 @@ impl TermDag {
         subst: &HashMap<(u32, TypeId), TermId>,
         subst_id: u32,
     ) -> (TermId, u32) {
-        let key = (subst_id, term);
-        if let Some(&idx) = self.inst_index.get(&key) {
+        let slot = subst_id as usize - 1;
+        if let Some(&idx) = self.inst_index[slot].get(&term) {
             return (self.subst_witnesses[idx as usize].dst_term, idx);
         }
         let mut edges = Children::NONE;
@@ -766,7 +768,7 @@ impl TermDag {
                 depth: 0,
             },
         );
-        self.inst_index.insert(key, index);
+        self.inst_index[slot].insert(term, index);
         (res, index)
     }
 
@@ -789,7 +791,7 @@ impl TermDag {
         types: &mut TypeDag,
         sorts: &mut SortAlgebra,
     ) -> Result<u32, HolError> {
-        let mut entries: Vec<_> = subst
+        let mut entries: smallvec::SmallVec<[_; 4]> = subst
             .iter()
             .map(|(&(name, sort), &dst)| ((name, sort), dst))
             .collect();
@@ -835,8 +837,8 @@ impl TermDag {
         types: &mut TypeDag,
         subst_id: u32,
     ) -> (TermId, u32) {
-        let key = (subst_id, term);
-        if let Some(&idx) = self.inst_index.get(&key) {
+        let slot = subst_id as usize - 1;
+        if let Some(&idx) = self.inst_index[slot].get(&term) {
             return (self.subst_witnesses[idx as usize].dst_term, idx);
         }
         let mut edges = Children::NONE;
@@ -890,7 +892,7 @@ impl TermDag {
                 depth: 0,
             },
         );
-        self.inst_index.insert(key, index);
+        self.inst_index[slot].insert(term, index);
         (res, index)
     }
 
@@ -950,6 +952,7 @@ impl TermDag {
             .or_insert_with(|| {
                 let id =
                     u32::try_from(self.inst_maps.len() + 1).expect("too many substitution maps");
+                self.inst_index.push(HashMap::with_capacity(8));
                 self.inst_maps.push(InstMap { id, kind, entries });
                 id
             })
@@ -965,7 +968,7 @@ impl TermDag {
     }
 
     pub fn inst_root(&self, map: u32, src: TermId) -> usize {
-        self.inst_index[&(map, src)] as usize
+        self.inst_index[map as usize - 1][&src] as usize
     }
 
     pub fn open_root(&self, replacement: TermId, body: TermId) -> usize {
@@ -1009,7 +1012,7 @@ impl TermDag {
                 };
                 if [id, map.id]
                     .iter()
-                    .all(|&m| self.inst_index.contains_key(&(m, entry.0)))
+                    .all(|&m| self.inst_index[m as usize - 1].contains_key(&entry.0))
                 {
                     partner[id as usize] = map.id;
                     partner[map.id as usize] = id;
@@ -1042,7 +1045,7 @@ impl TermDag {
             if w.kind == SubstKind::TermSubst && !partner.is_empty() {
                 let other = partner[w.subst_id as usize];
                 if other != 0
-                    && let Some(&j) = self.inst_index.get(&(other, w.src_term))
+                    && let Some(&j) = self.inst_index[other as usize - 1].get(&w.src_term)
                     && (j as usize) < i
                 {
                     let j = j as usize;
@@ -1095,6 +1098,28 @@ impl TermDag {
 mod substitution_tests {
     use super::*;
     use crate::HolKernel;
+
+    #[test]
+    fn instantiation_cache_separates_maps_and_variable_types() {
+        let mut k = HolKernel::new();
+        let (boolean, num) = (k.types.ty_bool, k.types.ty_num);
+        let name = k.terms.intern_var_name("x");
+        let x = k.terms.mk_fvar_id(name, boolean);
+        let xn = k.terms.mk_fvar_id(name, num);
+        let p = k.terms.mk_fvar("p", boolean);
+        let q = k.terms.mk_fvar("q", boolean);
+        let n = k.terms.mk_fvar("n", num);
+        let first = HashMap::from([((name, boolean), p), ((name, num), n)]);
+        let second = HashMap::from([((name, boolean), q)]);
+        assert_eq!(k.terms.subst_term(x, &first), p);
+        assert_eq!(k.terms.subst_term(xn, &first), n);
+        assert_eq!(k.terms.subst_term(x, &second), q);
+        assert_eq!(k.terms.subst_term(xn, &second), xn);
+        let reversed = HashMap::from([((name, num), n), ((name, boolean), p)]);
+        assert_eq!(k.terms.subst_term(x, &reversed), p);
+        assert_eq!(k.terms.inst_maps().len(), 2);
+        assert_eq!(k.terms.subst_witnesses().len(), 4);
+    }
 
     #[test]
     fn shared_nodes_keep_their_binder_depth_and_type() {
