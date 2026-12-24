@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::ops::{Add, Mul};
 use std::sync::OnceLock;
 
+pub mod air;
 mod batch;
 pub use batch::{
     RowHashState, compress_pairs, hash_ext4_into, hash_ext4_rows, hash_matrix_into,
@@ -214,13 +215,50 @@ fn permute_packed<V: PackedSbox>(state: &mut [V; WIDTH], witness: V) {
     }
 }
 
+/// The role of a permutation in a table proof.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HashUse {
+    Transcript,
+    Leaf,
+    Compress,
+}
+
+/// Receives immutable copies of the state on each side of the permutation.
+/// The native implementation always computes the output.
+pub trait Observer {
+    fn observe(&mut self, role: HashUse, input: &[BabyBear; WIDTH], output: &[BabyBear; WIDTH]);
+}
+
+impl Observer for () {
+    #[inline]
+    fn observe(&mut self, _: HashUse, _: &[BabyBear; WIDTH], _: &[BabyBear; WIDTH]) {}
+}
+
+impl<O: Observer> Observer for &mut O {
+    #[inline]
+    fn observe(&mut self, role: HashUse, input: &[BabyBear; WIDTH], output: &[BabyBear; WIDTH]) {
+        (**self).observe(role, input, output);
+    }
+}
+
+#[inline]
+fn permute_observed(state: &mut [BabyBear; WIDTH], role: HashUse, observer: &mut impl Observer) {
+    let input = *state;
+    poseidon2_permute(state);
+    observer.observe(role, &input, state);
+}
+
 /// 2-to-1 Poseidon2 compression for Merkle trees: compresses 16 elements into 8.
 #[inline]
 pub fn poseidon2_compress(left: &Digest, right: &Digest) -> Digest {
+    compress_observed(left, right, &mut ())
+}
+
+pub fn compress_observed(left: &Digest, right: &Digest, observer: &mut impl Observer) -> Digest {
     let mut state = [BabyBear::ZERO; WIDTH];
     state[..8].copy_from_slice(left);
     state[8..16].copy_from_slice(right);
-    poseidon2_permute(&mut state);
+    permute_observed(&mut state, HashUse::Compress, observer);
     // Feed-forward prevents invertibility of compression
     let mut out = [BabyBear::ZERO; 8];
     for i in 0..8 {
@@ -231,6 +269,10 @@ pub fn poseidon2_compress(left: &Digest, right: &Digest) -> Digest {
 
 /// Sponge hash of arbitrary-length BabyBear slice into a 248-bit Digest.
 pub fn poseidon2_hash(input: &[BabyBear]) -> Digest {
+    hash_observed(input, &mut ())
+}
+
+pub fn hash_observed(input: &[BabyBear], observer: &mut impl Observer) -> Digest {
     let mut state = [BabyBear::ZERO; WIDTH];
     // Domain separation with input length in capacity lane 15
     state[15] = BabyBear::from_u64(input.len() as u64);
@@ -239,10 +281,10 @@ pub fn poseidon2_hash(input: &[BabyBear]) -> Digest {
         for (i, &x) in chunk.iter().enumerate() {
             state[i] += x;
         }
-        poseidon2_permute(&mut state);
+        permute_observed(&mut state, HashUse::Leaf, observer);
     }
     if input.is_empty() {
-        poseidon2_permute(&mut state);
+        permute_observed(&mut state, HashUse::Leaf, observer);
     }
     let mut out = [BabyBear::ZERO; 8];
     out.copy_from_slice(&state[..8]);
@@ -275,7 +317,9 @@ pub fn poseidon2_hash_bytes(bytes: &[u8]) -> Digest {
 
 /// Fiat-Shamir Duplex Sponge Transcript powered by Poseidon2 over BabyBear.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Transcript {
+pub struct Transcript<O = ()> {
+    #[serde(skip)]
+    observer: O,
     state: [BabyBear; WIDTH],
     absorb_pos: usize,
     squeeze_pos: usize,
@@ -283,7 +327,14 @@ pub struct Transcript {
 
 impl Transcript {
     pub fn new(domain_sep: &[u8]) -> Self {
+        Self::with_observer(domain_sep, ())
+    }
+}
+
+impl<O: Observer> Transcript<O> {
+    pub fn with_observer(domain_sep: &[u8], observer: O) -> Self {
         let mut t = Self {
+            observer,
             state: [BabyBear::ZERO; WIDTH],
             absorb_pos: 0,
             squeeze_pos: RATE,
@@ -293,13 +344,23 @@ impl Transcript {
         t
     }
 
+    /// State before a fresh full-rate absorb. The next absorb resets
+    /// the squeeze cursor. Partial absorb blocks must be completed first.
+    pub fn aligned_state(&self) -> Option<[BabyBear; WIDTH]> {
+        (self.absorb_pos == 0).then_some(self.state)
+    }
+
+    pub fn observer(&mut self) -> &mut O {
+        &mut self.observer
+    }
+
     #[inline]
     pub fn absorb_base(&mut self, x: BabyBear) {
         self.squeeze_pos = RATE; // invalidate squeeze buffer
         self.state[self.absorb_pos] += x;
         self.absorb_pos += 1;
         if self.absorb_pos == RATE {
-            poseidon2_permute(&mut self.state);
+            permute_observed(&mut self.state, HashUse::Transcript, &mut self.observer);
             self.absorb_pos = 0;
         }
     }
@@ -326,7 +387,7 @@ impl Transcript {
 
     pub fn challenge_base(&mut self) -> BabyBear {
         if self.absorb_pos > 0 || self.squeeze_pos >= RATE {
-            poseidon2_permute(&mut self.state);
+            permute_observed(&mut self.state, HashUse::Transcript, &mut self.observer);
             self.absorb_pos = 0;
             self.squeeze_pos = 0;
         }
