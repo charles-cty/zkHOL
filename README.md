@@ -1,6 +1,6 @@
 # zkHOL
 
-**zkHOL** is an experimental transparent STARK prover and verifier for Higher-Order Logic proofs. **The current protocol is not zero-knowledge.** Do not supply secrets. See the [trust model](docs/TRUST_MODEL.md), [HOL profile](docs/HOL_SEMANTICS.md) and [AIR contracts](docs/AIR_SPECIFICATION.md). For CPU performance, see the [tuning guide](docs/CPU.md) and [measurements](docs/BASELINE.md). See the [CUDA guide](docs/GPU.md) for GPU setup and validation. See [HOLTrace performance](docs/HOLTRACE_PERFORMANCE.md) for paired CPU and CUDA measurements.
+**zkHOL** is an experimental transparent STARK prover and verifier for Higher-Order Logic proofs. **The current protocol is not zero-knowledge.** Do not supply secrets. See the [trust model](docs/TRUST_MODEL.md), [HOL profile](docs/HOL_SEMANTICS.md) and [AIR contracts](docs/AIR_SPECIFICATION.md). For CPU performance, see the [tuning guide](docs/CPU.md) and [measurements](docs/BASELINE.md). See the [CUDA guide](docs/GPU.md) for GPU setup and validation. See the [Blackwell](docs/BLACKWELL.md) and [GT 1030](docs/HOLTRACE_PERFORMANCE.md) reports for paired CPU and CUDA measurements on HOLTrace.
 
 Instead of mimicking a von Neumann stack or register CPU, zkHOL compiles **HOL+** proofs directly into a **Typed Relational SSA Proof IR**—a content-addressed, DAG-structured, embarrassingly parallel multi-table relational machine verified via **BabyBear STARKs + Haböck LogUp + FRI + binary-tree commitments**.
 

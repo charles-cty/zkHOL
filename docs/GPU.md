@@ -65,17 +65,21 @@ A single block builds the last Merkle levels once the parent count reaches 128. 
 
 The scheduler tries LogUp and OOD jobs from 256 rows, transforms and coset jobs from 1024 extended rows, and FRI folds from 1024 input values. Standalone vector operations start at 262144 elements. Each runtime owns one nonblocking stream and one reusable allocation. The pool grows up to 75% of free VRAM at initialization. The counter excludes driver memory. The backend can reserve up to 1/128 of the host RAM target, capped at 4 MiB, for pinned transfers. It packs short columns into batches. If the reservation or allocation fails, it copies columns separately. All jobs drain pending transfers before returning.
 
-Before the first commitment, the scheduler plans storage for large main tables in canonical order. Each selected table has at least 16,384 extended rows and a 4× extension. The plan leaves room for the initial transforms, the active chip and its query buffers. It also reserves space for all later cached main tables. After query extraction, a later chip can overwrite earlier slots with scratch data. The first upload allocates the planned region in the existing pool. The runtime tracks up to 64 main slots. Remaining tables use the host cache or streaming path.
+The CLI reserves RAM for the input before it reads the file. When the host has at least 256 MiB of additional headroom and GPU selection is enabled, a scoped thread initializes the device during import. The input and pinned buffers share the same RAM budget. CPU mode and tight budgets use serial initialization.
+
+The prover validates the statement before committing tables. With an active GPU, multiple workers and normal memory pressure, it can absorb the statement while it computes main roots. The planner reserves 64 MiB for serialization and field elements if the plans, host retry workspace, reloads, digests and proof outputs still fit. The prover waits for both tasks. It then absorbs active roots in segment and table order before it samples the global challenges.
+
+Before the first commitment, the scheduler plans storage for large main tables in canonical order. Each selected table has at least 8,192 extended rows and a 4× extension. The plan leaves room for the initial transforms, the active chip and its query buffers. It also reserves space for all later cached main tables. After query extraction, a later chip can overwrite earlier slots with scratch data. The first upload allocates the planned region in the existing pool. The runtime tracks up to 64 main slots. Remaining tables use the host cache or streaming path.
 
 Each selected main table needs `(width + 16) × extended_rows + 2 × width × input_rows` field elements. A single upload supplies the original evaluations. The inverse NTT runs on a device copy. Only the root returns to the host before global challenge sampling. LogUp reads the original evaluations. AIR and DEEP read the extended columns at their original address. OOD reads the coefficients. The GPU gathers the requested rows and sibling paths in query order.
 
 Each cached region has a generation ID. Writes invalidate overlapping generations. A pool replacement invalidates all of them. Host inputs and the RAM allowance for a full retry remain available. If a chip needs an SSD mode, it uses that mode's normal memory limit and rebuilds the main commitment. The prover checks the main root against the root used in the global transcript.
 
-At 8192 or more input values, FRI tries to keep its large layers and trees in VRAM. The pool must fit 160 bytes per input value plus the query indices and packed openings. The GPU sends one root per round, then a small layer to the CPU. Its length is 16 times the SM count, rounded up to a power of two and limited to 512 through 4096. The CPU finishes the remaining folds and samples indices over the original domain. The GPU sends only the requested pairs and paths. The prover commits the trial transcript after a successful transfer. If the pool is too small, the prover can still use individual GPU commitments and folds.
+At 8192 or more input values, FRI tries to keep its large layers and trees in VRAM. The pool must fit 160 bytes per input value plus the query indices and packed openings. The GPU sends one root per round, then a small layer to the CPU. Its length is 128 values on devices with at least 32 SMs and 512 values on smaller devices. The CPU finishes the remaining folds and samples indices over the original domain. The GPU sends only the requested pairs and paths. The prover commits the trial transcript after a successful transfer. If the pool is too small, the prover can still use individual GPU commitments and folds.
 
 In SSD mode the host writes bounded batches of extended columns and updates the incremental row hashes. The GPU can transform each batch, build the tree and process AIR and DEEP windows. AIR windows include the next transition rows. The final window wraps to the first rows.
 
-For at least 16,384 extended rows, an in-memory chip can fuse LogUp with the auxiliary commitment. The scan writes slots and prefix columns directly into the buffer for the inverse NTT. This avoids downloading them and uploading the same data again. The `logup_commit` interval includes both stages. On the separate path, add the `logup` and `aux_commit` intervals for comparison.
+For at least 8,192 extended rows, an in-memory chip can fuse LogUp with the auxiliary commitment. The scan writes slots and prefix columns directly into the buffer for the inverse NTT. This avoids downloading them and uploading the same data again. The `logup_commit` interval includes both stages. On the separate path, add the `logup` and `aux_commit` intervals for comparison.
 
 For a resident auxiliary commitment, AIR writes four packed coordinates per row into the upper half of an eight-column buffer. Interpolation unpacks into the lower half, then uses the upper half for scratch.
 
@@ -84,6 +88,10 @@ When a 4× extension and its quotient fit, a CUDA kernel scales all four coordin
 The same kernel writes the first three chunks as 12 columns of length `N` at the high end of the future FRI scratch area. The GPU uses them for the forward transform, commitment and evaluation at `z`. Only the degree check result and root return before sampling `z`. The columns expire when FRI reuses their storage. The quotient LDE and tree remain available for DEEP and openings. This saves a download of `16N` words and two uploads of `12N` words. It requires no larger allocation.
 
 The `air_interpolate_commit` interval covers AIR through commitment. The `Resident quotients` counter records the number of such jobs. For comparison, add `air_interpolate` and `quotient` on the path with a host degree check. On the separate path, add `air` and `quotient`.
+
+When the auxiliary and quotient commitments are resident, the prover can keep DEEP and FRI under one device lock. DEEP writes its output to the first four words per row in shared scratch. The point and weight buffers follow that output. The first FRI tree reuses these buffers on the same stream. This saves one download and one upload of 16 bytes per extended row. The GPU checks the generations and the space below the quotient before writing. A failed trial leaves the transcript unchanged.
+
+The CLI counts these jobs as `Resident DEEP`. The `deep_fri` interval covers both stages. Compare it with the sum of `deep` and `fri` on the separate path.
 
 For OOD evaluation, each warp reads 128 coefficients in four contiguous groups of 32. Each lane combines four values with powers of the evaluation point. Five shuffle steps combine the partial sums. The reduction repeats on the group outputs until one value remains per column and point.
 
@@ -121,7 +129,7 @@ The benchmark alternates CPU and CUDA runs of the same binary. To compare two CU
 
 ## Local results
 
-See [HOLTrace performance](HOLTRACE_PERFORMANCE.md) for real proofs, paired timings, device profiles and current size limits. The results below use the separate Fibonacci benchmark.
+See the [RTX PRO 4000 Blackwell report](BLACKWELL.md) and the [GT 1030 report](HOLTRACE_PERFORMANCE.md) for real proofs, paired timings and device profiles. The results below use the separate Fibonacci benchmark.
 
 The test system used WSL, CUDA 12.9, a GT 1030 (sm_61, 4 GiB) and a Ryzen 5 5600 with 12 CPU threads. Automatic selection skips this GPU. The tests used `ZKHOL_CUDA_ARCH=61` and `ZKHOL_CUDA_DEVICE=0`.
 

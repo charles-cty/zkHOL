@@ -43,7 +43,7 @@ Set `ZKHOL_PROFILE=1` to print elapsed times to standard error on either backend
 ZKHOL_PROFILE=1 target/release/zkhol prove hol_lib.50 --theorem PAIR_EQ -o pair.zkhol
 ```
 
-The HOLTrace report breaks down the import time into full C verification, selection and recheck, and HOL+ replay. The selection interval includes validation of the original names. The CLI report includes import, optional compute witness generation, lowering, proving and finalization. Lowering includes segment planning and release of the kernel. Finalization includes release of the tables and writing the certificate. Input file reading and runtime setup precede these intervals.
+The HOLTrace report breaks down the import time into full C verification, selection and recheck, and HOL+ replay. The selection interval includes validation of the original names. The CLI report includes import, optional compute witness generation, lowering, proving and finalization. Lowering includes segment planning and release of the kernel. Finalization includes release of the tables and writing the certificate. The file read precedes import. Device initialization can overlap import. `Setup and import` includes both tasks. `Runtime wait` measures the time from import completion to the start of compute witness generation. These intervals overlap other timings.
 
 For repeated runs with the same selection, you can keep a checked, pruned `.50` file. Pin the statement against the original library and use the same theorem names to select exports. The importer checks every supplied file on each run.
 

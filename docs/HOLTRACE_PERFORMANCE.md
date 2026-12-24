@@ -2,7 +2,7 @@
 
 The GT 1030 proved the six theorems in 2.174 s and the 100,000-step prefix in 6.817 s. At 100,000 steps it reached 14,669 proving steps/s and 12,567 steps/s through independent verification. These rates exceeded the Ryzen 5 5600 by 30.3% and 23.9%. Both workloads remain below the targets of 50,000 proving and 30,000 verified steps/s.
 
-These measurements cover HOL Light library proofs. There is no FLT certificate, Blackwell measurement or sustained throughput result for a 24 GiB system in this report.
+These measurements cover HOL Light library proofs. See the [RTX PRO 4000 Blackwell report](BLACKWELL.md) for the later remote tests.
 
 ## Reproduce the comparison
 
