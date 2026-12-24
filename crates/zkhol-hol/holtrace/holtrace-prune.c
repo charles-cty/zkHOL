@@ -751,28 +751,49 @@ static void output_line(num start)
   }
 }
 
-static void minusone(vector_num *v)
+// Merge the four sorted position indexes from input(). Each old ID
+// must advance in source order because a relative reference uses the
+// number of preceding records of its own kind. Replace consumed offsets
+// with translated IDs or -1 so an omitted record cannot be referenced.
+static num position(const vector_num *index,num id)
 {
-  num len = vector_num_len(v);
-  for (num i = 0;i < len;++i)
-    vector_num_write(v,i,-1);
+  return id < vector_num_len(index) ? vector_num_read(index,id) : in_bytes;
 }
 
 static void output(void)
 {
-  minusone(&type2data);
-  minusone(&term2data);
-  minusone(&thm2data);
-  minusone(&inf2data);
-  minusone(&typedef2data);
-
   out_string("HOLTrace 1\n");
-  num start = 0;
-  for (num i = 0;i < in_bytes;++i)
-    if (in_buf[i] == '\n') {
-      if (start) output_line(start);
-      start = i+1;
+  num ty = position(&type2data,0);
+  num tm = position(&term2data,0);
+  num th = position(&thm2data,0);
+  num inf = position(&inf2data,0);
+  for (;;) {
+    num start = ty < tm ? ty : tm;
+    if (th < start) start = th;
+    if (inf < start) start = inf;
+    if (start == in_bytes) break;
+
+    if (start == tm) {
+      if (vector_bit_read(&wantterm,oldtermid)) output_line(start);
+      else vector_num_write(&term2data,oldtermid++,-1);
+      tm = position(&term2data,oldtermid);
+    } else if (start == inf) {
+      if (vector_bit_read(&wantinf,oldinfid)) output_line(start);
+      else {
+        vector_num_write(&inf2data,oldinfid++,-1);
+        if (in_buf[start] == 'A') vector_num_write(&typedef2data,oldtypedefid++,-1);
+      }
+      inf = position(&inf2data,oldinfid);
+    } else if (start == th) {
+      if (vector_bit_read(&wantthm,oldthmid)) output_line(start);
+      else vector_num_write(&thm2data,oldthmid++,-1);
+      th = position(&thm2data,oldthmid);
+    } else {
+      if (vector_bit_read(&wanttype,oldtypeid)) output_line(start);
+      else vector_num_write(&type2data,oldtypeid++,-1);
+      ty = position(&type2data,oldtypeid);
     }
+  }
 }
 
 // ===== top-level driver

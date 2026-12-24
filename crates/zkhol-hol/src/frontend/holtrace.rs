@@ -20,16 +20,36 @@ impl Args<'_> {
         let invalid = || error("invalid HOLTrace number");
         let first = *self.0.as_bytes().first().ok_or_else(invalid)?;
         let relative = |n| base.and_then(|b| b.checked_sub(n)).ok_or_else(invalid);
-        if let Some(i) = b"!@#$%^&*()".iter().position(|&c| c == first) {
+        const OFFSETS: [u8; 256] = {
+            let mut table = [0; 256];
+            let marks = b"!@#$%^&*()";
+            let mut i = 0;
+            while i < marks.len() {
+                table[marks[i] as usize] = i as u8 + 1;
+                i += 1;
+            }
+            table
+        };
+        let offset = OFFSETS[first as usize];
+        if offset != 0 {
             self.0 = &self.0[1..];
-            return relative(i + 1);
+            return relative(offset as usize);
         }
         let digits = self.0.strip_prefix('-').unwrap_or(self.0);
-        let len = digits
-            .bytes()
-            .take_while(|c| matches!(c, b'0'..=b'9' | b'A'..=b'V'))
-            .count();
-        let value = usize::from_str_radix(&digits[..len], 32).map_err(|_| invalid())?;
+        let mut value = 0usize;
+        let mut len = 0;
+        for c in digits.bytes() {
+            let digit = match c {
+                b'0'..=b'9' => c - b'0',
+                b'A'..=b'V' => c - b'A' + 10,
+                _ => break,
+            };
+            value = value.checked_mul(32).ok_or_else(invalid)? | digit as usize;
+            len += 1;
+        }
+        if len == 0 {
+            return Err(invalid());
+        }
         let rest = &digits[len..];
         self.0 = rest.strip_prefix(' ').unwrap_or(rest);
         if first == b'-' {
@@ -52,6 +72,20 @@ impl Args<'_> {
     }
 }
 
+// The checker has verified printable ASCII, nonempty records and a final LF.
+// Keep the original zero-based line numbers for axiom labels and diagnostics.
+fn records(src: &str) -> impl Iterator<Item = (usize, &str)> {
+    let mut start = 0;
+    memchr::memchr_iter(b'\n', src.as_bytes())
+        .map(move |end| {
+            let line = &src[start..end];
+            start = end + 1;
+            line
+        })
+        .enumerate()
+        .skip(1)
+}
+
 // Names can follow their theorem by many lines. Index them before creating
 // the public axiom records. Prefer standard labels when aliases exist.
 struct Names<'a> {
@@ -68,7 +102,7 @@ impl<'a> Names<'a> {
         let mut seen = HashSet::new();
         let mut count = 0;
         // The C checker has already enforced LF and printable ASCII.
-        for (i, line) in src.split_terminator('\n').enumerate().skip(1) {
+        for (i, line) in records(src) {
             let tag = line.as_bytes()[0];
             if tag.is_ascii_uppercase() {
                 last_axiom = (tag == b'X').then_some(i);
@@ -351,7 +385,7 @@ pub fn import_holtrace(
     let indexed = std::time::Instant::now();
     let mut replay = Replay::default();
     let mut counts = [0usize; 128];
-    for (i, line) in src.split_terminator('\n').enumerate().skip(1) {
+    for (i, line) in records(src) {
         if profile {
             counts[line.as_bytes()[0] as usize] += 1;
         }
@@ -402,4 +436,25 @@ pub fn import_holtrace(
         named_theorems,
         exported_theorems,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Args;
+
+    #[test]
+    fn checked_base32_and_relative_references() {
+        let mut args = Args("!@#$%^&*()000V -10 1A!x");
+        for n in 1..=10 {
+            assert_eq!(args.id(64).unwrap(), 64 - n);
+        }
+        for id in [31, 32, 42, 63] {
+            assert_eq!(args.id(64).unwrap(), id);
+        }
+        assert_eq!(args.0, "x");
+        for invalid in ["", "-", " ", "W", "-21", "20", "1VVVVVVVVVVVVVVVVV"] {
+            assert!(Args(invalid).id(64).is_err());
+        }
+        assert!(Args("!").number(None).is_err());
+    }
 }

@@ -19,6 +19,9 @@ Local changes for integration include the following.
 - Both tools use `dict.h` to index names and compare complete keys on hash
   collisions. The verifier stores offsets into its string buffer. The pruner
   indexes definitions and requested theorem names in the input and arguments.
+- The verifier matches equality operands, applications and binders directly
+  against the typed term DAG for B, E, F, R, V and Z. The pruner merges the
+  source offsets of types, terms, theorems and inferences in input order.
 - The verifier rejects missing numeric digits and extra arguments on `;`
   before any pruning. Whitespace at the ends of source lines was removed.
 

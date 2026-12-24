@@ -1708,9 +1708,27 @@ static void tag_B(const char *s)
   tag_B_y = toterm;
 }
 
-static term_ptr finish_B(UNUSED vector_term_ptr *hypotheses)
+// tag_c checks the equality scheme. tag_e and tag_f check all application
+// and binder types before a theorem can reference them. Match the exact
+// constructors and operands in the checked DAG instead of building a second
+// equality and computing its type, hash and free-variable set.
+static void check_eq(term_ptr conclusion,term_ptr left,term_ptr right)
 {
-  return term_new_eq(tag_B_xyx,tag_B_y);
+  term_ptr l,r;
+  if (!term_is_equality(conclusion,&l,&r) ||
+      !term_is(l,left) || !term_is(r,right)) reject("conclusion mismatch");
+}
+
+static void check_pair(term_ptr conclusion,char tag,term_ptr f,term_ptr x,term_ptr g,term_ptr y)
+{
+  term_ptr l,r;
+  if (!term_is_equality(conclusion,&l,&r)) reject("conclusion mismatch");
+  term_data a = term2data(l);
+  term_data b = term2data(r);
+  if (a.tag != tag || b.tag != tag ||
+      !term_is(a.split.terms.v,f) || !term_is(a.split.terms.x,x) ||
+      !term_is(b.split.terms.v,g) || !term_is(b.split.terms.x,y))
+    reject("conclusion mismatch");
 }
 
 // ===== C: DEFINITION
@@ -1779,7 +1797,6 @@ static term_ptr tag_E_thright;
 static num tag_E_TH;
 static term_ptr tag_E_THleft;
 static term_ptr tag_E_THright;
-static type_ptr tag_E_to;
 
 static void tag_E(const char *s)
 {
@@ -1805,15 +1822,12 @@ static void tag_E(const char *s)
   tag_E_TH = TH;
   tag_E_THleft = THleft;
   tag_E_THright = THright;
-  tag_E_to = to;
 }
 
-static term_ptr finish_E(vector_term_ptr *hypotheses)
+static void finish_E(vector_term_ptr *hypotheses,term_ptr conclusion)
 {
   hypotheses_merge_th(hypotheses,tag_E_th,tag_E_TH,pos2term(-1),pos2term(-1));
-  term_ptr left = term_new_eval(tag_E_to,tag_E_thleft,tag_E_THleft);
-  term_ptr right = term_new_eval(tag_E_to,tag_E_thright,tag_E_THright);
-  return term_new_eq(left,right);
+  check_pair(conclusion,'e',tag_E_thleft,tag_E_THleft,tag_E_thright,tag_E_THright);
 }
 
 // ===== F: ABS
@@ -1856,13 +1870,10 @@ static void tag_F(const char *s)
   tag_F_right = right;
 }
 
-static term_ptr finish_F(vector_term_ptr *hypotheses)
+static void finish_F(vector_term_ptr *hypotheses,term_ptr conclusion)
 {
   hypotheses_extract_th(hypotheses,tag_F_th,pos2term(-1));
-  type_ptr type = type_new_fun(term2type(tag_F_var),term2type(tag_F_left));
-  term_ptr left = term_new_mapsto(type,tag_F_var,tag_F_left);
-  term_ptr right = term_new_mapsto(type,tag_F_var,tag_F_right);
-  return term_new_eq(left,right);
+  check_pair(conclusion,'f',tag_F_var,tag_F_left,tag_F_var,tag_F_right);
 }
 
 // ===== P: EQ_MP
@@ -1907,11 +1918,6 @@ static void tag_R(const char *s)
 {
   tag_R_term = pos2term(subid(&s,numterms));
   eol(s);
-}
-
-static term_ptr finish_R(UNUSED vector_term_ptr *hypotheses)
-{
-  return term_new_eq(tag_R_term,tag_R_term);
 }
 
 // ===== S: INST
@@ -2053,10 +2059,10 @@ static void tag_V(const char *s)
   tag_V_right = THright;
 }
 
-static term_ptr finish_V(vector_term_ptr *hypotheses)
+static void finish_V(vector_term_ptr *hypotheses,term_ptr conclusion)
 {
   hypotheses_merge_th(hypotheses,tag_V_th,tag_V_TH,pos2term(-1),pos2term(-1));
-  return term_new_eq(tag_V_left,tag_V_right);
+  check_eq(conclusion,tag_V_left,tag_V_right);
 }
 
 // ===== X: AXIOM
@@ -2091,19 +2097,24 @@ static void tag_Z(const char *s)
   eol(s);
 }
 
-static term_ptr finish_Z(vector_term_ptr *hypotheses)
+static void finish_Z(vector_term_ptr *hypotheses,term_ptr conclusion)
 {
   num th = tag_Z_th;
   num TH = tag_Z_TH;
   term_ptr left = vector_term_ptr_read(&thm2conclusion,th);
   term_ptr right = vector_term_ptr_read(&thm2conclusion,TH);
   hypotheses_merge_th(hypotheses,th,TH,right,left);
-  return term_new_eq(left,right);
+  check_eq(conclusion,left,right);
 }
 
 // ===== theorems
 
 static char lastinftag;
+
+static void check_conclusion(term_ptr conclusion,term_ptr expected)
+{
+  if (!term_is(conclusion,expected)) reject("conclusion mismatch");
+}
 
 static void tag_t(const char *s)
 {
@@ -2132,27 +2143,6 @@ static void tag_t(const char *s)
   static vector_term_ptr infhyp;
   know(vector_term_ptr_len(&infhyp) == 0);
 
-  term_ptr (*finish)(vector_term_ptr *);
-
-  switch(lastinftag) {
-    case 'A': finish = finish_A; break;
-    case 'B': finish = finish_B; break;
-    case 'C': finish = finish_C; break;
-    case 'D': finish = finish_D; break;
-    case 'E': finish = finish_E; break;
-    case 'F': finish = finish_F; break;
-    case 'P': finish = finish_P; break;
-    case 'R': finish = finish_R; break;
-    case 'S': finish = finish_S; break;
-    case 'T': finish = finish_T; break;
-    case 'U': finish = finish_U; break;
-    case 'V': finish = finish_V; break;
-    case 'X': finish = finish_X; break;
-    case 'Z': finish = finish_Z; break;
-    default:
-      reject("theorem without preceding inference");
-  }
-
   // finish_* is allowed to temporarily allocate strings, types, terms
   // which we will (and must) clean up in bulk at the end of this function
   num str_collection_len = vector_uint8_len(&str_collection);
@@ -2161,8 +2151,24 @@ static void tag_t(const char *s)
   num term_data_state_len = vector_term_data_len(&term_data_state);
   num termfrees_state_len = vector_term_ptr_len(&termfrees_state);
 
-  term_ptr infconclusion = finish(&infhyp);
-  if (!term_is(conclusion,infconclusion)) reject("conclusion mismatch");
+  switch(lastinftag) {
+    case 'A': check_conclusion(conclusion,finish_A(&infhyp)); break;
+    case 'B': check_eq(conclusion,tag_B_xyx,tag_B_y); break;
+    case 'C': check_conclusion(conclusion,finish_C(&infhyp)); break;
+    case 'D': check_conclusion(conclusion,finish_D(&infhyp)); break;
+    case 'E': finish_E(&infhyp,conclusion); break;
+    case 'F': finish_F(&infhyp,conclusion); break;
+    case 'P': check_conclusion(conclusion,finish_P(&infhyp)); break;
+    case 'R': check_eq(conclusion,tag_R_term,tag_R_term); break;
+    case 'S': check_conclusion(conclusion,finish_S(&infhyp)); break;
+    case 'T': check_conclusion(conclusion,finish_T(&infhyp)); break;
+    case 'U': check_conclusion(conclusion,finish_U(&infhyp)); break;
+    case 'V': finish_V(&infhyp,conclusion); break;
+    case 'X': check_conclusion(conclusion,finish_X(&infhyp)); break;
+    case 'Z': finish_Z(&infhyp,conclusion); break;
+    default:
+      reject("theorem without preceding inference");
+  }
 
   num infhyplen = vector_term_ptr_len(&infhyp);
   if (infhyplen != hypstop-hypstart) reject("wrong number of hypotheses");

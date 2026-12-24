@@ -754,6 +754,7 @@ dependencies = [
  "ahash",
  "cc",
  "hashbrown",
+ "memchr",
  "serde",
  "smallvec",
  "tempfile",

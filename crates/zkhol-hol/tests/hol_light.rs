@@ -171,3 +171,17 @@ fn fresh_definitions_do_not_expand_transitive_paths() {
     assert!(err.to_string().contains("colliding const name"), "{err}");
     assert!(k.steps().is_empty());
 }
+
+#[test]
+fn checker_matches_both_operands_and_the_exact_binder_before_selection() {
+    // Terms 0 and 1 are x and y. Terms 5 and 6 are x = x and x = y.
+    let src = "HOLTrace 1\nb0bool\nb2!!fun\nb2@!fun\nb2@#fun\nb2#!fun\n\
+               d0x\nd0y\nc2=\nc4=\ne1 2 0\ne0 4 0\ne0 4 1\n\
+               R0\nt5\n/!keep\nf1 0 0\nf1 1 0\ne3 3 7\ne0 9 7\n";
+    let src = format!("{src}e3 3 8\ne0 B 8\nF0 0\ntA\n");
+    import_holtrace(&mut HolKernel::new(), &src, &[]).unwrap();
+    for bad in [src.replace("t5", "t6"), src.replace("tA", "tC")] {
+        let err = import_holtrace(&mut HolKernel::new(), &bad, &["keep".into()]).unwrap_err();
+        assert!(err.to_string().contains("conclusion mismatch"), "{err}");
+    }
+}
