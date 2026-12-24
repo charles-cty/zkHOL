@@ -2,26 +2,33 @@
 //! The public openings use the same coset indices as the table commitments.
 use crate::merkle::MerkleProof;
 use serde::{Deserialize, Serialize};
-use zkhol_field::{BabyBear as F, Digest, Ext4, Transcript, poseidon2_hash};
+use zkhol_field::{BabyBear as F, Digest, Ext4, Transcript, poseidon2::Observer};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct HidingProof {
+pub struct HidingProof<P = MerkleProof> {
     pub root: Digest,
     pub local: [Ext4; 4],
     pub shared: [Ext4; 4],
     pub rows: Vec<[F; 16]>,
-    pub path: MerkleProof,
+    pub path: P,
 }
 
 impl HidingProof {
-    pub(super) fn authenticate(&self, n: usize, indices: &[usize]) -> bool {
+    pub(super) fn authenticate(
+        &self,
+        n: usize,
+        indices: &[usize],
+        observer: &mut impl Observer,
+    ) -> bool {
         self.rows.len() == indices.len()
             && self
                 .path
-                .verify(&self.root, n, indices, |i| poseidon2_hash(&self.rows[i]))
+                .verify(&self.root, n, indices, observer, |i| &self.rows[i])
     }
-
-    pub(super) fn absorb(&self, transcript: &mut Transcript) {
+}
+impl<P> HidingProof<P> {
+    #[cfg(feature = "prover")]
+    pub(super) fn absorb(&self, transcript: &mut Transcript<impl Observer>) {
         for &value in self.local.iter().chain(&self.shared) {
             transcript.absorb_ext4(value);
         }
@@ -43,7 +50,11 @@ pub(super) struct Mixing {
     randomizer: Ext4,
 }
 impl Mixing {
-    pub(super) fn draw(t: &mut Transcript) -> Result<Self, super::StarkError> {
+    pub(super) fn challenges(&self) -> [Ext4; 2] {
+        [self.weights[0], self.randomizer]
+    }
+
+    pub(super) fn draw(t: &mut Transcript<impl Observer>) -> Result<Self, super::StarkError> {
         let r = super::nonzero(t)?;
         let mut power = Ext4::ONE;
         let weights = std::array::from_fn(|_| {
@@ -56,9 +67,9 @@ impl Mixing {
         })
     }
 
-    pub(super) fn apply(
+    pub(super) fn apply<P>(
         &self,
-        proof: &HidingProof,
+        proof: &HidingProof<P>,
         row: &[F; 16],
         inv_z: Ext4,
         inv_shared: Ext4,

@@ -27,6 +27,7 @@ use crate::fri::{FriConfig, FriProof, fri_verify};
 use crate::merkle::MerkleProof;
 #[cfg(feature = "prover")]
 use crate::merkle::MerkleTree;
+use crate::recursion::fri_verifier::Claim;
 #[cfg(feature = "prover")]
 use crate::{logup::ChipAuxTrace, recursion::layout::MainTrace};
 #[cfg(feature = "prover")]
@@ -39,14 +40,14 @@ use thiserror::Error;
 use zkhol_backend::ComputeBackend;
 #[cfg(feature = "prover")]
 use zkhol_field::ntt::evaluate_columns;
-use zkhol_field::{BabyBear, Digest, Ext4, GENERATOR, Transcript, poseidon2_hash};
+use zkhol_field::{BabyBear, Digest, Ext4, GENERATOR, Transcript, poseidon2::Observer};
 #[cfg(feature = "prover")]
 use zkhol_ir::AstDigestLookup;
 use zkhol_ir::ChipKind;
 
-const CHIP_DOMAIN: &[u8] = b"zkHOL::Chip::FRI";
+pub(crate) const CHIP_DOMAIN: &[u8] = b"zkHOL::Chip::FRI";
 
-fn nonzero(transcript: &mut Transcript) -> Result<Ext4, StarkError> {
+fn nonzero(transcript: &mut Transcript<impl Observer>) -> Result<Ext4, StarkError> {
     let v = transcript.challenge_ext4();
     if v.is_zero() {
         return Err(StarkError::VerificationFailed(
@@ -109,7 +110,7 @@ pub struct StarkQueryOpening {
 
 /// Complete cryptographic STARK proof for one relational SSA chip (table).
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ChipStarkProof {
+pub struct ChipStarkProof<T = FriProof, P = MerkleProof> {
     pub chip: ChipKind,
     pub domain_size: usize,
     pub num_main_cols: usize,
@@ -118,14 +119,14 @@ pub struct ChipStarkProof {
     pub aux_root: Digest,
     pub quotient_root: Digest,
     pub claimed_logup_sum: Ext4,
-    pub hiding: Option<HidingProof>,
+    pub hiding: Option<HidingProof<P>>,
     pub ood: OodEvaluations,
     /// Rows in ascending order of distinct transcript query indices.
     pub openings: Vec<StarkQueryOpening>,
-    pub main_proof: MerkleProof,
-    pub aux_proof: MerkleProof,
-    pub quot_proof: MerkleProof,
-    pub fri: FriProof,
+    pub main_proof: P,
+    pub aux_proof: P,
+    pub quot_proof: P,
+    pub fri: T,
 }
 
 #[cfg(feature = "prover")]
@@ -910,155 +911,227 @@ pub fn verify_chip_stark(
     beta: Ext4,
     fri_cfg: &FriConfig,
 ) -> Result<(), StarkError> {
+    verify_chip_observed(proof, [zeta, alpha, beta], fri_cfg, &mut ()).map(drop)
+}
+
+/// Public challenges that the recursive transcript must reproduce.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct ChipDraws {
+    pub lambda: Ext4,
+    pub z: Ext4,
+    pub eta: Ext4,
+    pub hiding: Option<[Ext4; 2]>,
+}
+
+impl<T, P> ChipStarkProof<T, P> {
+    pub(crate) fn check_shape(&self, fri_cfg: &FriConfig) -> Result<(), StarkError> {
+        let n = self.domain_size;
+        if !fri_cfg.supported()
+            || self.hiding.is_some() != fri_cfg.zero_knowledge
+            || !n.is_power_of_two()
+            || !(fri_cfg.trace_rows(0)..=(1 << 25)).contains(&n)
+            || (self.chip == ChipKind::ByteTable && n != fri_cfg.trace_rows(256))
+        {
+            return Err(StarkError::VerificationFailed("invalid domain size".into()));
+        }
+        if self.num_main_cols != self.chip.num_cols() {
+            return Err(StarkError::VerificationFailed(
+                "unexpected main column count".into(),
+            ));
+        }
+        if self.num_aux_cols != self.chip.num_aux_cols() {
+            return Err(StarkError::VerificationFailed(
+                "unexpected aux column count".into(),
+            ));
+        }
+        if self.ood.main_at_z.len() != self.num_main_cols
+            || self.ood.main_at_gz.len() != self.num_main_cols
+            || self.ood.aux_at_z.len() != self.num_aux_cols
+            || self.ood.aux_at_gz.len() != self.num_aux_cols
+            || self.ood.quot_at_z.len() != NUM_QUOTIENT_CHUNKS * 4
+        {
+            return Err(StarkError::VerificationFailed(
+                "OOD evaluation vector length mismatch".into(),
+            ));
+        }
+
+        Ok(())
+    }
+
+    // Each integer here is below 2^30 after shape validation. The two
+    // upper words of the transcript's three-word encoding are zero.
+    pub(crate) fn header(
+        &self,
+        cfg: &FriConfig,
+        global: [Ext4; 3],
+    ) -> impl Iterator<Item = BabyBear> {
+        [
+            cfg.blowup,
+            cfg.num_queries,
+            cfg.zero_knowledge as usize,
+            self.chip as usize,
+            self.domain_size,
+        ]
+        .into_iter()
+        .flat_map(|n| [BabyBear::from(n), BabyBear::ZERO, BabyBear::ZERO])
+        .chain(global.into_iter().flat_map(|x| x.0))
+        .chain(self.main_root)
+        .chain(self.hiding.iter().flat_map(|h| h.root))
+        .chain(self.aux_root)
+        .chain(self.claimed_logup_sum.0)
+    }
+
+    pub(crate) fn evaluations(&self) -> impl Iterator<Item = Ext4> {
+        self.ood
+            .main_at_z
+            .iter()
+            .chain(&self.ood.main_at_gz)
+            .chain(&self.ood.aux_at_z)
+            .chain(&self.ood.aux_at_gz)
+            .chain(&self.ood.quot_at_z)
+            .chain(
+                self.hiding
+                    .iter()
+                    .flat_map(|h| h.local.iter().chain(&h.shared)),
+            )
+            .copied()
+    }
+
+    pub(crate) fn check_ood(
+        &self,
+        [zeta, alpha, beta]: [Ext4; 3],
+        cfg: &FriConfig,
+        draws: ChipDraws,
+    ) -> Result<(), StarkError> {
+        let ChipDraws {
+            lambda,
+            z,
+            eta,
+            hiding,
+        } = draws;
+        if lambda.is_zero()
+            || eta.is_zero()
+            || hiding.is_some() != cfg.zero_knowledge
+            || hiding.is_some_and(|pair| pair.into_iter().any(Ext4::is_zero))
+        {
+            return Err(StarkError::VerificationFailed(
+                "invalid chip challenges".into(),
+            ));
+        }
+        check_points(z, zeta, cfg)?;
+        let n = self.domain_size;
+        let g_last = BabyBear::two_adic_generator(n.ilog2() as usize).inv();
+        // 2. Verify DEEP-ALI constraint identity at OOD point `z`!
+        let mut folder = ConstraintFolder::new(z, n, g_last, lambda);
+        eval_chip_full_air(
+            self.chip,
+            &self.ood.main_at_z,
+            &self.ood.main_at_gz,
+            &self.ood.aux_at_z,
+            &self.ood.aux_at_gz,
+            self.claimed_logup_sum
+                - self
+                    .hiding
+                    .as_ref()
+                    .map_or(Ext4::ZERO, HidingProof::boundary),
+            zeta,
+            alpha,
+            beta,
+            &mut folder,
+        );
+
+        // Reconstruct Q(z) = Q_0(z) + z^n Q_1(z) + z^{2n} Q_2(z)
+        let x1 = Ext4::new(
+            BabyBear::ZERO,
+            BabyBear::ONE,
+            BabyBear::ZERO,
+            BabyBear::ZERO,
+        );
+        let x2 = Ext4::new(
+            BabyBear::ZERO,
+            BabyBear::ZERO,
+            BabyBear::ONE,
+            BabyBear::ZERO,
+        );
+        let x3 = Ext4::new(
+            BabyBear::ZERO,
+            BabyBear::ZERO,
+            BabyBear::ZERO,
+            BabyBear::ONE,
+        );
+        let z_n = z.pow(n as u64);
+        let mut q_reconstructed = Ext4::ZERO;
+        let mut z_pow = Ext4::ONE;
+        for chunk in 0..NUM_QUOTIENT_CHUNKS {
+            let base = chunk * 4;
+            let q_chunk = self.ood.quot_at_z[base]
+                + self.ood.quot_at_z[base + 1] * x1
+                + self.ood.quot_at_z[base + 2] * x2
+                + self.ood.quot_at_z[base + 3] * x3;
+            q_reconstructed += q_chunk * z_pow;
+            z_pow *= z_n;
+        }
+
+        if folder.acc != q_reconstructed {
+            return Err(StarkError::VerificationFailed(format!(
+                "DEEP-ALI OOD constraint check failed for chip {:?}",
+                self.chip
+            )));
+        }
+
+        Ok(())
+    }
+}
+
+pub(crate) fn verify_chip_observed(
+    proof: &ChipStarkProof,
+    challenges: [Ext4; 3],
+    fri_cfg: &FriConfig,
+    observer: &mut impl Observer,
+) -> Result<(Claim, ChipDraws), StarkError> {
+    proof.check_shape(fri_cfg)?;
     let n = proof.domain_size;
-    if !fri_cfg.supported()
-        || proof.hiding.is_some() != fri_cfg.zero_knowledge
-        || !n.is_power_of_two()
-        || !(fri_cfg.trace_rows(0)..=(1 << 25)).contains(&n)
-        || (proof.chip == ChipKind::ByteTable && n != fri_cfg.trace_rows(256))
-    {
-        return Err(StarkError::VerificationFailed("invalid domain size".into()));
-    }
-    if proof.num_main_cols != proof.chip.num_cols() {
-        return Err(StarkError::VerificationFailed(
-            "unexpected main column count".into(),
-        ));
-    }
-    if proof.num_aux_cols != proof.chip.num_aux_cols() {
-        return Err(StarkError::VerificationFailed(
-            "unexpected aux column count".into(),
-        ));
-    }
-    if proof.ood.main_at_z.len() != proof.num_main_cols
-        || proof.ood.main_at_gz.len() != proof.num_main_cols
-        || proof.ood.aux_at_z.len() != proof.num_aux_cols
-        || proof.ood.aux_at_gz.len() != proof.num_aux_cols
-        || proof.ood.quot_at_z.len() != NUM_QUOTIENT_CHUNKS * 4
-    {
-        return Err(StarkError::VerificationFailed(
-            "OOD evaluation vector length mismatch".into(),
-        ));
-    }
-
-    let log_n = n.trailing_zeros() as usize;
     let lde_size = n * fri_cfg.blowup;
-    let log_lde = lde_size.trailing_zeros() as usize;
     let shift = BabyBear::new(GENERATOR);
-    let g = BabyBear::two_adic_generator(log_n);
-    let g_last = g.pow((n - 1) as u64);
-    let omega_lde = BabyBear::two_adic_generator(log_lde);
-
-    // 1. Replay Fiat-Shamir transcript identically
-    let mut transcript = Transcript::new(CHIP_DOMAIN);
-    fri_cfg.absorb(&mut transcript);
-    transcript.absorb_u64(proof.chip as u64);
-    transcript.absorb_u64(n as u64);
-    transcript.absorb_ext4(zeta);
-    transcript.absorb_ext4(alpha);
-    transcript.absorb_ext4(beta);
-    transcript.absorb_digest(&proof.main_root);
-    if let Some(h) = &proof.hiding {
-        transcript.absorb_digest(&h.root);
+    let g = BabyBear::two_adic_generator(n.ilog2() as usize);
+    let omega_lde = BabyBear::two_adic_generator(lde_size.ilog2() as usize);
+    let mut transcript = Transcript::with_observer(CHIP_DOMAIN, &mut *observer);
+    for word in proof.header(fri_cfg, challenges) {
+        transcript.absorb_base(word);
     }
-    transcript.absorb_digest(&proof.aux_root);
-    transcript.absorb_ext4(proof.claimed_logup_sum);
-
     let lambda = nonzero(&mut transcript)?;
     transcript.absorb_digest(&proof.quotient_root);
-
     let z = transcript.challenge_ext4();
-    check_points(z, zeta, fri_cfg)?;
     let gz = z.mul_base(g);
-
-    for &v in proof
-        .ood
-        .main_at_z
-        .iter()
-        .chain(&proof.ood.main_at_gz)
-        .chain(&proof.ood.aux_at_z)
-        .chain(&proof.ood.aux_at_gz)
-        .chain(&proof.ood.quot_at_z)
-    {
+    for v in proof.evaluations() {
         transcript.absorb_ext4(v);
     }
-
-    let shared = zeta.mul_base(g_last);
-    if let Some(h) = &proof.hiding {
-        h.absorb(&mut transcript);
-    }
-    // 2. Verify DEEP-ALI constraint identity at OOD point `z`!
-    let mut folder = ConstraintFolder::new(z, n, g_last, lambda);
-    eval_chip_full_air(
-        proof.chip,
-        &proof.ood.main_at_z,
-        &proof.ood.main_at_gz,
-        &proof.ood.aux_at_z,
-        &proof.ood.aux_at_gz,
-        proof.claimed_logup_sum
-            - proof
-                .hiding
-                .as_ref()
-                .map_or(Ext4::ZERO, HidingProof::boundary),
-        zeta,
-        alpha,
-        beta,
-        &mut folder,
-    );
-
-    // Reconstruct Q(z) = Q_0(z) + z^n Q_1(z) + z^{2n} Q_2(z)
-    let x1 = Ext4::new(
-        BabyBear::ZERO,
-        BabyBear::ONE,
-        BabyBear::ZERO,
-        BabyBear::ZERO,
-    );
-    let x2 = Ext4::new(
-        BabyBear::ZERO,
-        BabyBear::ZERO,
-        BabyBear::ONE,
-        BabyBear::ZERO,
-    );
-    let x3 = Ext4::new(
-        BabyBear::ZERO,
-        BabyBear::ZERO,
-        BabyBear::ZERO,
-        BabyBear::ONE,
-    );
-    let z_n = z.pow(n as u64);
-    let mut q_reconstructed = Ext4::ZERO;
-    let mut z_pow = Ext4::ONE;
-    for chunk in 0..NUM_QUOTIENT_CHUNKS {
-        let base = chunk * 4;
-        let q_chunk = proof.ood.quot_at_z[base]
-            + proof.ood.quot_at_z[base + 1] * x1
-            + proof.ood.quot_at_z[base + 2] * x2
-            + proof.ood.quot_at_z[base + 3] * x3;
-        q_reconstructed += q_chunk * z_pow;
-        z_pow *= z_n;
-    }
-
-    if folder.acc != q_reconstructed {
-        return Err(StarkError::VerificationFailed(format!(
-            "DEEP-ALI OOD constraint check failed for chip {:?}",
-            proof.chip
-        )));
-    }
-
-    // 3. Verify FRI low-degree proof on DEEP composition polynomial
+    let shared = challenges[0].mul_base(g.inv());
     let eta = nonzero(&mut transcript)?;
     let mixing = proof
         .hiding
         .as_ref()
         .map(|_| Mixing::draw(&mut transcript))
         .transpose()?;
-    let mut verified_fri_l0 = fri_verify(&proof.fri, lde_size, shift, fri_cfg, &mut transcript)
-        .ok_or_else(|| {
+    let draws = ChipDraws {
+        lambda,
+        z,
+        eta,
+        hiding: mixing.as_ref().map(Mixing::challenges),
+    };
+    proof.check_ood(challenges, fri_cfg, draws)?;
+    let fri_state = transcript.aligned_state().ok_or_else(|| {
+        StarkError::VerificationFailed("incomplete transcript block before FRI".into())
+    })?;
+    let expected =
+        fri_verify(&proof.fri, lde_size, shift, fri_cfg, &mut transcript).ok_or_else(|| {
             StarkError::VerificationFailed(format!("FRI verification failed for {:?}", proof.chip))
         })?;
-
-    verified_fri_l0.sort_unstable_by_key(|&(idx, _)| idx);
-    verified_fri_l0.dedup_by_key(|v| v.0);
-    if proof.openings.len() != verified_fri_l0.len() {
+    let ordered: Vec<_> = expected.iter().map(|&(i, _)| i).collect();
+    let mut indices = ordered.clone();
+    indices.sort_unstable();
+    indices.dedup();
+    if proof.openings.len() != indices.len() {
         return Err(StarkError::VerificationFailed(
             "opening count mismatch with FRI queries".into(),
         ));
@@ -1074,21 +1147,29 @@ pub fn verify_chip_stark(
             "opened row width mismatch".into(),
         ));
     }
-    let indices: Vec<_> = verified_fri_l0.iter().map(|&(idx, _)| idx).collect();
+    if proof
+        .hiding
+        .as_ref()
+        .is_some_and(|h| h.rows.len() != indices.len())
+    {
+        return Err(StarkError::VerificationFailed(
+            "hiding opening count mismatch".into(),
+        ));
+    }
     if !proof
         .main_proof
-        .verify(&proof.main_root, lde_size, &indices, |i| {
-            poseidon2_hash(&proof.openings[i].main_row)
+        .verify(&proof.main_root, lde_size, &indices, observer, |i| {
+            &proof.openings[i].main_row
         })
         || !proof
             .aux_proof
-            .verify(&proof.aux_root, lde_size, &indices, |i| {
-                poseidon2_hash(&proof.openings[i].aux_row)
+            .verify(&proof.aux_root, lde_size, &indices, observer, |i| {
+                &proof.openings[i].aux_row
             })
         || !proof
             .quot_proof
-            .verify(&proof.quotient_root, lde_size, &indices, |i| {
-                poseidon2_hash(&proof.openings[i].quot_row)
+            .verify(&proof.quotient_root, lde_size, &indices, observer, |i| {
+                &proof.openings[i].quot_row
             })
     {
         return Err(StarkError::VerificationFailed(
@@ -1098,15 +1179,15 @@ pub fn verify_chip_stark(
     if proof
         .hiding
         .as_ref()
-        .is_some_and(|h| !h.authenticate(lde_size, &indices))
+        .is_some_and(|h| !h.authenticate(lde_size, &indices, observer))
     {
         return Err(StarkError::VerificationFailed(
             "invalid hiding oracle multiproof".into(),
         ));
     }
-    for (slot, (opening, (expected_idx, fri_l0_val))) in
-        proof.openings.iter().zip(verified_fri_l0).enumerate()
-    {
+
+    let mut values = Vec::with_capacity(indices.len());
+    for (slot, (opening, &expected_idx)) in proof.openings.iter().zip(&indices).enumerate() {
         let x = Ext4::from_base(shift * omega_lde.pow(expected_idx as u64));
         let inv_xz = (x - z).inv();
         let inv_xgz = (x - gz).inv();
@@ -1140,15 +1221,31 @@ pub fn verify_chip_stark(
             })?;
             recomputed_deep += mix.apply(h, &h.rows[slot], inv_xz, inv_shared);
         }
-        if recomputed_deep != fri_l0_val {
-            return Err(StarkError::VerificationFailed(format!(
-                "DEEP composition mismatch at query idx {expected_idx} for {:?}",
-                proof.chip
-            )));
-        }
+        values.push(recomputed_deep);
     }
-
-    Ok(())
+    // Authentication uses a sorted set. The FRI transcript binds all
+    // draws, including repetitions, in the original order.
+    let queries = ordered
+        .into_iter()
+        .map(|i| {
+            let slot = indices.binary_search(&i).expect("index from the same set");
+            (i, values[slot])
+        })
+        .collect();
+    if queries != expected {
+        return Err(StarkError::VerificationFailed(format!(
+            "DEEP composition mismatch for {:?}",
+            proof.chip
+        )));
+    }
+    Ok((
+        Claim {
+            state: fri_state,
+            domain_size: lde_size,
+            queries,
+        },
+        draws,
+    ))
 }
 
 #[cfg(all(test, feature = "cuda"))]

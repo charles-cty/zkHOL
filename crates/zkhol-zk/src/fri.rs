@@ -6,9 +6,9 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "prover")]
 use zkhol_backend::{ComputeBackend, engine::FriInput};
-use zkhol_field::{BabyBear, Digest, Ext4, Transcript, poseidon2_hash};
+use zkhol_field::{BabyBear, Digest, Ext4, Transcript, poseidon2::Observer};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FriConfig {
     pub blowup: usize,
     pub num_queries: usize,
@@ -36,7 +36,7 @@ impl FriConfig {
         2 * self.num_queries + 16
     }
 
-    pub(crate) fn absorb(&self, transcript: &mut Transcript) {
+    pub(crate) fn absorb(&self, transcript: &mut Transcript<impl Observer>) {
         transcript.absorb_u64(self.blowup as u64);
         transcript.absorb_u64(self.num_queries as u64);
         transcript.absorb_u64(self.zero_knowledge as u64);
@@ -78,7 +78,7 @@ pub struct FriProof {
     pub layers: Vec<FriLayer>,
 }
 
-fn layer_indices(queries: &[usize], half: usize) -> Vec<usize> {
+pub(crate) fn layer_indices(queries: &[usize], half: usize) -> Vec<usize> {
     let mut positions = Vec::with_capacity(2 * queries.len());
     positions.extend(queries.iter().map(|i| i % half));
     positions.sort_unstable();
@@ -89,11 +89,6 @@ fn layer_indices(queries: &[usize], half: usize) -> Vec<usize> {
         *i += half;
     }
     positions
-}
-
-#[inline]
-fn hash_ext4(v: Ext4) -> Digest {
-    poseidon2_hash(&v.0)
 }
 
 /// Prove the configured degree bound over the shifted evaluation domain.
@@ -332,7 +327,7 @@ pub fn fri_verify(
     domain_size: usize,
     shift: BabyBear,
     cfg: &FriConfig,
-    transcript: &mut Transcript,
+    transcript: &mut Transcript<impl Observer>,
 ) -> Option<Vec<(usize, Ext4)>> {
     let (tail, width) = cfg.tail();
     if !cfg.supported()
@@ -371,11 +366,13 @@ pub fn fri_verify(
         let count = positions.len() / 2;
         let value = |i: usize| layer.pairs[i % count][i / count];
         if layer.pairs.len() != count
-            || !layer
-                .proof
-                .verify(&proof.layer_roots[r], m, &positions, |i| {
-                    hash_ext4(value(i))
-                })
+            || !layer.proof.verify(
+                &proof.layer_roots[r],
+                m,
+                &positions,
+                transcript.observer(),
+                |i| &layer.pairs[i % count][i / count].0,
+            )
         {
             return None;
         }
@@ -503,7 +500,10 @@ fn packed_device_paths_match_host_multiproofs() {
     let mut packed = vec![Vec::new(); queries.len()];
     for n in [64, 32, 16] {
         let values: Vec<_> = (0..n).map(|i| Ext4::from_u32((n + i) as u32)).collect();
-        let leaves: Vec<_> = values.iter().copied().map(hash_ext4).collect();
+        let leaves: Vec<_> = values
+            .iter()
+            .map(|v| zkhol_field::poseidon2_hash(&v.0))
+            .collect();
         let tree = MerkleTree::build(&leaves, &CpuSimdBackend);
         prefix.roots.push(tree.root());
         let indices = layer_indices(&queries, n / 2);

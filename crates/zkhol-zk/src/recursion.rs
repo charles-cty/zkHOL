@@ -1,12 +1,19 @@
-use crate::fri::FriConfig;
+mod component;
 #[cfg(feature = "prover")]
 mod cpu;
+pub mod fri_verifier;
+#[cfg(feature = "prover")]
+pub mod hash_trace;
 #[cfg(feature = "prover")]
 pub(crate) mod layout;
-use crate::stark::{ChipStarkProof, StarkError, verify_chip_stark};
+mod paths;
+
+use crate::stark::{ChipStarkProof, StarkError, verify_chip_observed};
+use crate::{FriConfig, FriProof, MerkleProof};
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "prover")]
 use zkhol_backend::HeterogeneousRuntime;
+use zkhol_field::poseidon2::Observer;
 use zkhol_field::{
     BabyBear, Digest, Ext4, Transcript, poseidon2_compress, poseidon2_hash, poseidon2_hash_bytes,
 };
@@ -24,10 +31,10 @@ const PROGRAM_DOMAIN: &[u8] = b"zkHOL::Program::FRI";
 
 /// One logical proof domain and its range of HOL steps.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SegmentProof {
+pub struct SegmentProof<T = FriProof, P = MerkleProof> {
     pub segment_id: usize,
     pub proof_step_range: (usize, usize),
-    pub chip_proofs: Vec<ChipStarkProof>,
+    pub chip_proofs: Vec<ChipStarkProof<T, P>>,
     /// Sum of `claimed_logup_sum` across all chips in this segment.
     pub segment_logup_sum: Ext4,
     /// Poseidon2 digest of the table commitments and the segment sum.
@@ -36,18 +43,18 @@ pub struct SegmentProof {
 
 /// Binary commitment tree. Verification visits every segment proof.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub enum AggregationTree {
-    Leaf(Box<SegmentProof>),
+pub enum AggregationTree<T = FriProof, P = MerkleProof> {
+    Leaf(Box<SegmentProof<T, P>>),
     Branch {
-        left: Box<AggregationTree>,
-        right: Box<AggregationTree>,
+        left: Box<AggregationTree<T, P>>,
+        right: Box<AggregationTree<T, P>>,
         combined_logup_sum: Ext4,
         combined_steps: usize,
         combined_digest: Digest,
     },
 }
 
-impl AggregationTree {
+impl<T, P> AggregationTree<T, P> {
     pub fn logup_sum(&self) -> Ext4 {
         match self {
             AggregationTree::Leaf(s) => s.segment_logup_sum,
@@ -103,10 +110,10 @@ impl AggregationTree {
 
 /// Transparent STARK artifact bound to the statement and the selected profile.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ZkHolProof {
+pub struct ZkHolProof<T = FriProof, P = MerkleProof> {
     pub statement: PublicStatement,
     pub fri_cfg: FriConfig,
-    pub tree: AggregationTree,
+    pub tree: AggregationTree<T, P>,
     pub root_digest: Digest,
 }
 
@@ -143,7 +150,11 @@ fn absorb_statement(transcript: &mut Transcript, stmt: &PublicStatement, cfg: &F
     }
 }
 
-fn compute_segment_digest(seg_id: usize, chips: &[ChipStarkProof], logup_sum: Ext4) -> Digest {
+fn compute_segment_digest<T, P>(
+    seg_id: usize,
+    chips: &[ChipStarkProof<T, P>],
+    logup_sum: Ext4,
+) -> Digest {
     let mut elems = Vec::with_capacity(chips.len() * 26 + 8);
     elems.push(BabyBear::from_u64(seg_id as u64));
     elems.extend_from_slice(&logup_sum.0);
@@ -231,12 +242,20 @@ pub fn verify_zkhol_proof_against(
     proof: &ZkHolProof,
     expected: &PublicStatement,
 ) -> Result<(), StarkError> {
+    verify_pinned(proof, expected, &mut ())
+}
+
+fn verify_pinned(
+    proof: &ZkHolProof,
+    expected: &PublicStatement,
+    observer: &mut impl Observer,
+) -> Result<(), StarkError> {
     if &proof.statement != expected {
         return Err(StarkError::VerificationFailed(
             "unexpected public statement".into(),
         ));
     }
-    verify_zkhol_proof(proof)
+    verify_program(proof, observer)
 }
 
 /// Verify relative to the theory and programs inside this artifact:
@@ -246,6 +265,19 @@ pub fn verify_zkhol_proof_against(
 /// 4. Computes `public_logup_sum(zeta, alpha, beta)` independently from visible ASTs and asserts
 ///    Global LogUp Conservation: `tree.logup_sum() + public_logup_sum == 0 ∈ F_{p^4}`.
 pub fn verify_zkhol_proof(proof: &ZkHolProof) -> Result<(), StarkError> {
+    verify_program(proof, &mut ())
+}
+
+fn verify_program(proof: &ZkHolProof, observer: &mut impl Observer) -> Result<(), StarkError> {
+    verify_tables(proof, &mut |cp, challenges, cfg| {
+        verify_chip_observed(cp, challenges, cfg, observer).map(drop)
+    })
+}
+
+fn verify_tables<T, P>(
+    proof: &ZkHolProof<T, P>,
+    check: &mut impl FnMut(&ChipStarkProof<T, P>, [Ext4; 3], &FriConfig) -> Result<(), StarkError>,
+) -> Result<(), StarkError> {
     if !proof.fri_cfg.supported() || !proof.statement.validate() {
         return Err(StarkError::VerificationFailed(
             "invalid public theory or CV program".into(),
@@ -292,11 +324,10 @@ pub fn verify_zkhol_proof(proof: &ZkHolProof) -> Result<(), StarkError> {
     // Recursively verify the entire aggregation tree
     verify_tree_node(
         &proof.tree,
-        zeta,
-        alpha,
-        beta,
+        [zeta, alpha, beta],
         &proof.fri_cfg,
         &proof.statement,
+        check,
     )?;
 
     if proof.fri_cfg.zero_knowledge {
@@ -331,8 +362,8 @@ pub fn verify_zkhol_proof(proof: &ZkHolProof) -> Result<(), StarkError> {
     Ok(())
 }
 
-fn check_layout(
-    tree: &AggregationTree,
+fn check_layout<T, P>(
+    tree: &AggregationTree<T, P>,
     next: &mut (usize, usize),
     total: usize,
 ) -> Result<(), StarkError> {
@@ -380,13 +411,12 @@ fn check_layout(
     Ok(())
 }
 
-fn verify_tree_node(
-    node: &AggregationTree,
-    zeta: Ext4,
-    alpha: Ext4,
-    beta: Ext4,
+fn verify_tree_node<T, P>(
+    node: &AggregationTree<T, P>,
+    challenges: [Ext4; 3],
     fri_cfg: &FriConfig,
     statement: &PublicStatement,
+    check: &mut impl FnMut(&ChipStarkProof<T, P>, [Ext4; 3], &FriConfig) -> Result<(), StarkError>,
 ) -> Result<(), StarkError> {
     match node {
         AggregationTree::Leaf(seg) => {
@@ -401,7 +431,7 @@ fn verify_tree_node(
                 if cp.domain_size != fri_cfg.trace_rows(bound) {
                     return Err(invalid_layout());
                 }
-                verify_chip_stark(cp, zeta, alpha, beta, fri_cfg)?;
+                check(cp, challenges, fri_cfg)?;
                 sum += cp.claimed_logup_sum;
             }
             if sum != seg.segment_logup_sum {
@@ -427,8 +457,8 @@ fn verify_tree_node(
             combined_steps,
             combined_digest,
         } => {
-            verify_tree_node(left, zeta, alpha, beta, fri_cfg, statement)?;
-            verify_tree_node(right, zeta, alpha, beta, fri_cfg, statement)?;
+            verify_tree_node(left, challenges, fri_cfg, statement, check)?;
+            verify_tree_node(right, challenges, fri_cfg, statement, check)?;
             if left.logup_sum() + right.logup_sum() != *combined_logup_sum {
                 return Err(StarkError::VerificationFailed(
                     "aggregation branch LogUp sum mismatch".into(),
@@ -449,7 +479,7 @@ fn verify_tree_node(
     }
 }
 
-fn sum_edges(tree: &AggregationTree, sum: &mut [Ext4; 4]) {
+fn sum_edges<T, P>(tree: &AggregationTree<T, P>, sum: &mut [Ext4; 4]) {
     match tree {
         AggregationTree::Leaf(seg) => {
             for cp in &seg.chip_proofs {

@@ -1,42 +1,14 @@
 //! Count operations from the current proof layout. No traces or timers.
-use zkhol_field::{
-    Ext4,
-    poseidon2::{RATE, ROUNDS_F, ROUNDS_P, WIDTH},
-};
+use zkhol_field::{Ext4, poseidon2::air::SBOXES};
 use zkhol_ir::{ChipKind, PublicStatement};
-use zkhol_zk::{FriConfig, air::NUM_QUOTIENT_CHUNKS};
+use zkhol_zk::{
+    FriConfig,
+    recursion::hash_trace::cost::{Counts, Parent},
+};
 
 const RULE: ChipKind = ChipKind::ProofRuleTable;
 
-// At depth d at most min(2^d, queries) parents need a compression.
-fn parents(depth: u32, queries: u64) -> u64 {
-    (0..depth).map(|d| queries.min(1 << d)).sum()
-}
-
-fn hashes_per_child(rows: usize, cfg: &FriConfig) -> u64 {
-    let depth = (rows * cfg.blowup).ilog2();
-    let q = cfg.num_queries as u64;
-    let widths = [
-        RULE.num_cols(),
-        RULE.num_aux_cols(),
-        4 * NUM_QUOTIENT_CHUNKS,
-        16,
-    ];
-    let mut hashes = widths
-        .into_iter()
-        .map(|w| q * w.div_ceil(RATE) as u64 + parents(depth, q))
-        .sum::<u64>();
-    // A query opens the same position in both halves. Share the top node.
-    let mut d = depth;
-    while (1 << d) > cfg.tail().0 {
-        let pairs = q.min(1 << (d - 1));
-        hashes += 2 * pairs + 1 + 2 * parents(d - 1, q);
-        d -= 1;
-    }
-    hashes
-}
-
-fn report(steps: usize, cap: usize, cfg: &FriConfig) {
+fn report(steps: usize, cap: usize, cfg: &FriConfig) -> Result<(), String> {
     let h = cfg.trace_rows(cap);
     let segments = steps.div_ceil(cap);
     let s = segments.next_power_of_two() as u64;
@@ -46,18 +18,34 @@ fn report(steps: usize, cap: usize, cfg: &FriConfig) {
     let pairs = n - h as u64;
     let columns = RULE.num_cols() + RULE.num_aux_cols() / 4 + 2;
     let folded_bytes = pairs * columns as u64 * size_of::<Ext4>() as u64;
-    let per_child = hashes_per_child(h, cfg);
-    let hashes = per_child * segments as u64;
-    // One round per row, two children, excluding dispatch and all non-hash checks.
-    let parent_rows = (2 * per_child * (ROUNDS_F + ROUNDS_P) as u64).next_power_of_two();
-    let sboxes = hashes * (WIDTH * ROUNDS_F + ROUNDS_P) as u64;
+    let leaf = Counts::for_chip(RULE, h, cfg).map_err(|e| e.to_string())?;
+    let paths = (leaf.leaves + leaf.parents) as u64 * segments as u64;
+    let mut child = leaf;
+    let mut heights = Vec::new();
+    let mut active_rows = Vec::new();
+    let mut peak_resident = 0;
+    let mut peak_streamed = 0;
+    for _ in 0..s.ilog2() {
+        let parent = Parent::binary(child, cfg).map_err(|e| e.to_string())?;
+        heights.push(parent.height.to_string());
+        active_rows.push(parent.calls.to_string());
+        peak_resident = peak_resident.max(parent.resident_bytes);
+        peak_streamed = peak_streamed.max(parent.streamed_bytes);
+        child = parent.child_verification;
+    }
     println!(
-        "{cap},{h},{segments},{},{},{},{per_child},{},{hashes},{sboxes},{parent_rows}",
+        "{cap},{h},{segments},{},{},{},{},{},{paths},{},{},{},{},{peak_resident},{peak_streamed}",
         s.ilog2(),
         5 * pairs,
         folded_bytes,
-        segments as u64 * h as u64 * cfg.blowup as u64
+        leaf.leaves + leaf.parents,
+        segments as u64 * h as u64 * cfg.blowup as u64,
+        paths * SBOXES as u64,
+        leaf.transcript,
+        active_rows.join("/"),
+        heights.join("/"),
     );
+    Ok(())
 }
 
 fn main() -> Result<(), String> {
@@ -85,42 +73,13 @@ fn main() -> Result<(), String> {
             .collect::<Result<_, _>>()?
     };
     println!(
-        "cap,height,segments,segment_rounds,fold_air_evals,fold_output_bytes,per_child_hash_bound,leaf_air_evals,leaf_verify_hash_bound,leaf_verify_sbox_bound,two_child_hash_height"
+        "cap,height,segments,segment_rounds,fold_air_evals,fold_output_bytes,per_child_hash_bound,leaf_air_evals,leaf_verify_hash_bound,leaf_verify_sbox_bound,per_leaf_transcript_permutations,parent_hash_row_bounds,parent_hash_heights,peak_hash_resident_bytes,peak_hash_min_bytes"
     );
     for cap in caps {
         if !cap.is_power_of_two() || cap > PublicStatement::MAX_TABLE_ROWS {
             return Err("each cap must be a power of two in 1..=2^25".into());
         }
-        report(steps, cap, &cfg);
+        report(steps, cap, &cfg)?;
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn path_counts_include_shared_parents_once() {
-        assert_eq!(parents(4, 1), 4);
-        assert_eq!(parents(4, 3), 1 + 2 + 3 + 3);
-        assert_eq!(parents(4, 16), 15);
-    }
-
-    #[test]
-    fn one_query_opens_two_paths_in_each_fri_layer() {
-        let cfg = FriConfig {
-            num_queries: 1,
-            zero_knowledge: true,
-            ..FriConfig::default()
-        };
-        let rows = 256;
-        let leaves = (RULE.num_cols().div_ceil(RATE)
-            + RULE.num_aux_cols().div_ceil(RATE)
-            + (4 * NUM_QUOTIENT_CHUNKS).div_ceil(RATE)
-            + 16_usize.div_ceil(RATE)) as u64;
-        // Four full-height trees. FRI goes from 1024 leaves down to 32.
-        let layers: u64 = (5..=10).map(|depth| 2 * depth + 1).sum();
-        assert_eq!(hashes_per_child(rows, &cfg), leaves + 4 * 10 + layers);
-    }
 }

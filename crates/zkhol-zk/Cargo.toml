@@ -25,3 +25,7 @@ zkhol-store = { workspace = true, optional = true }
 [dev-dependencies]
 zkhol-compute.workspace = true
 zkhol-hol.workspace = true
+
+[[example]]
+name = "aggregation_cost"
+required-features = ["prover"]

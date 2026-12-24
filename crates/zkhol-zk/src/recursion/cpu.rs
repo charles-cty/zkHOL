@@ -427,19 +427,16 @@ pub(super) fn prove(
     };
     let permit = overlap();
     let mut commit = || commit_tables(&mut segments, cfg, rt, digest_bytes);
-    let (mut transcript, commitments) = if permit.is_some() {
+    let (transcript, commitments) = if permit.is_some() {
         rayon::join(statement, commit)
     } else {
         (statement(), commit())
     };
     drop(permit);
-    let Commitments {
-        mut entries,
-        mut plans,
-        largest,
-    } = commitments?;
+    let commitments = commitments?;
+    let entries = &commitments.entries;
     let mut domains = [0; ChipKind::PROGRAM.len()];
-    for ((kind, table), entry) in segments[0].tables.iter().zip(&entries) {
+    for ((kind, table), entry) in segments[0].tables.iter().zip(entries) {
         if entry.is_some() {
             if domains[*kind as usize] != 0 {
                 return Err(invalid_layout());
@@ -452,6 +449,94 @@ pub(super) fn prove(
     {
         return Err(invalid_layout());
     }
+    let (results, [zeta, alpha, beta]) = finish_tables(
+        &mut segments,
+        cfg,
+        rt,
+        transcript,
+        commitments,
+        digest_bytes,
+        evaluate,
+    )?;
+    let leaves: Vec<_> = segments
+        .iter()
+        .zip(results)
+        .map(|(seg, chip_proofs)| {
+            let segment_logup_sum = chip_proofs.iter().map(|p| p.claimed_logup_sum).sum();
+            let segment_digest =
+                compute_segment_digest(seg.segment_id, &chip_proofs, segment_logup_sum);
+            AggregationTree::Leaf(Box::new(SegmentProof {
+                segment_id: seg.segment_id,
+                proof_step_range: seg.proof_step_range,
+                chip_proofs,
+                segment_logup_sum,
+                segment_digest,
+            }))
+        })
+        .collect();
+    // Close the global lookup balance with the original challenges.
+    let sum = public.public_logup_sum(zeta, alpha, beta);
+    if !(leaves.iter().map(AggregationTree::logup_sum).sum::<Ext4>() + sum).is_zero() {
+        return Err(StarkError::VerificationFailed(
+            "unbalanced program lookups".into(),
+        ));
+    }
+    Ok(leaves)
+}
+
+/// Verifier components use the program scheduler with an independent transcript.
+/// The caller checks the lookup claim for its own public inputs.
+pub(super) fn prove_component<const N: usize>(
+    tables: &mut [(ChipKind, zkhol_store::SoaTable); N],
+    cfg: &FriConfig,
+    rt: &HeterogeneousRuntime,
+    transcript: Transcript,
+) -> Result<([ChipStarkProof; N], [Ext4; 3]), StarkError> {
+    if tables.iter().any(|(k, _)| ChipKind::PROGRAM.contains(k)) {
+        return Err(invalid_layout());
+    }
+    let mut segments = [Domain {
+        segment_id: 0,
+        proof_step_range: (0, 0),
+        tables: tables
+            .iter_mut()
+            .map(|(k, t)| (*k, Table::Single(t)))
+            .collect(),
+    }];
+    let commitments = commit_tables(&mut segments, cfg, rt, 0)?;
+    let (mut results, challenges) =
+        finish_tables(&mut segments, cfg, rt, transcript, commitments, 0, |_| {
+            zkhol_ir::AstDigestLookup {
+                type_digests: Vec::new(),
+                term_digests: Vec::new(),
+                hyp_digests: Vec::new(),
+            }
+        })?;
+    let proofs = results
+        .pop()
+        .unwrap()
+        .try_into()
+        .map_err(|_| invalid_layout())?;
+    Ok((proofs, challenges))
+}
+
+type TableResults = (Vec<Vec<ChipStarkProof>>, [Ext4; 3]);
+
+fn finish_tables(
+    segments: &mut [Domain<'_>],
+    cfg: &FriConfig,
+    rt: &HeterogeneousRuntime,
+    mut transcript: Transcript,
+    commitments: Commitments,
+    digest_bytes: u64,
+    evaluate: impl FnOnce(Ext4) -> zkhol_ir::AstDigestLookup,
+) -> Result<TableResults, StarkError> {
+    let profile = std::env::var_os("ZKHOL_PROFILE").is_some();
+    let Commitments {
+        mut entries,
+        mut plans,
+        largest,
+    } = commitments;
     // Adjacent tables share an edge seed. The edge contributions cancel
     // around the cycle, including across unequal domains.
     if cfg.zero_knowledge {
@@ -710,28 +795,5 @@ pub(super) fn prove(
             }
         }
     }
-    let leaves: Vec<_> = segments
-        .iter()
-        .zip(results)
-        .map(|(seg, chip_proofs)| {
-            let segment_logup_sum = chip_proofs.iter().map(|p| p.claimed_logup_sum).sum();
-            let segment_digest =
-                compute_segment_digest(seg.segment_id, &chip_proofs, segment_logup_sum);
-            AggregationTree::Leaf(Box::new(SegmentProof {
-                segment_id: seg.segment_id,
-                proof_step_range: seg.proof_step_range,
-                chip_proofs,
-                segment_logup_sum,
-                segment_digest,
-            }))
-        })
-        .collect();
-    // Close the global lookup balance with the original challenges.
-    let sum = public.public_logup_sum(zeta, alpha, beta);
-    if !(leaves.iter().map(AggregationTree::logup_sum).sum::<Ext4>() + sum).is_zero() {
-        return Err(StarkError::VerificationFailed(
-            "unbalanced program lookups".into(),
-        ));
-    }
-    Ok(leaves)
+    Ok((results, [zeta, alpha, beta]))
 }

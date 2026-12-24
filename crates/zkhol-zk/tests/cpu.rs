@@ -202,3 +202,159 @@ fn discarded_padding_is_checked_in_memory_and_on_disk() {
         assert_eq!(rt.budget.stats().reserved_bytes, 0);
     }
 }
+
+#[test]
+fn verifier_hash_trace_matches_the_approved_proof() {
+    use zkhol_store::MemoryBudget;
+    use zkhol_zk::{
+        AggregationTree,
+        recursion::hash_trace::{HashRow, HashTrace, cost::Counts},
+    };
+    let rt = HeterogeneousRuntime::cpu_with_budget(64 << 20).unwrap();
+    let mut ir = segmented_chain(&rt, 33, 11);
+    let expected = ir.statement.clone();
+    for zero_knowledge in [false, true] {
+        let cfg = FriConfig {
+            zero_knowledge,
+            num_queries: 9,
+            ..FriConfig::default()
+        };
+        let mut proof = prove_zkhol_program(&mut ir, cfg.clone(), &rt).unwrap();
+        let AggregationTree::Leaf(leaf) = &proof.tree else {
+            panic!()
+        };
+        let mut bound = Counts::default();
+        for chip in &leaf.chip_proofs {
+            let counts = Counts::for_chip(chip.chip, chip.domain_size, &cfg).unwrap();
+            bound.leaves += counts.leaves;
+            bound.parents += counts.parents;
+            bound.transcript += counts.transcript;
+        }
+        let trace = HashTrace::collect(&proof, &expected, rt.budget.clone()).unwrap();
+        let counts = trace.counts();
+        assert_eq!(counts.transcript, bound.transcript);
+        assert!(counts.parents > 0 && counts.parents <= bound.parents);
+        assert!(counts.leaves > 0 && counts.leaves <= bound.leaves);
+        let mut checked = 0;
+        let guard = rt
+            .budget
+            .try_reserve(
+                rt.budget.available() - 37 * size_of::<HashRow>() as u64,
+                "other task",
+            )
+            .unwrap();
+        trace
+            .visit(|rows| {
+                assert!(rows.len() <= 37);
+                for row in rows {
+                    assert!(row.check(), "permutation {checked} differs");
+                    checked += 1;
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(checked, counts.total());
+        drop((guard, trace));
+        assert_eq!(rt.budget.stats().reserved_bytes, 0);
+
+        let tiny = MemoryBudget::new(1, 0);
+        assert!(matches!(
+            HashTrace::collect(&proof, &expected, tiny.clone()),
+            Err(StarkError::Budget(_))
+        ));
+        assert_eq!(tiny.stats().reserved_bytes, 0);
+        let mut other = expected.clone();
+        other.total_proof_steps += 1;
+        assert!(HashTrace::collect(&proof, &other, rt.budget.clone()).is_err());
+        let AggregationTree::Leaf(leaf) = &mut proof.tree else {
+            panic!()
+        };
+        leaf.chip_proofs.last_mut().unwrap().fri.layers[0].pairs[0][0] += zkhol_field::Ext4::ONE;
+        assert!(HashTrace::collect(&proof, &expected, rt.budget.clone()).is_err());
+        assert_eq!(rt.budget.stats().reserved_bytes, 0);
+    }
+}
+
+#[test]
+fn permutation_batches_bind_the_selected_verifier_calls() {
+    use zkhol_field::{BabyBear, Ext4};
+    use zkhol_zk::{
+        AggregationTree,
+        recursion::hash_trace::{Batch, HashTrace, cost::Counts},
+    };
+    let rt = HeterogeneousRuntime::cpu_with_budget(64 << 20).unwrap();
+    let mut ir = segmented_chain(&rt, 33, 11);
+    let mut program = prove_zkhol_program(&mut ir, FriConfig::default(), &rt).unwrap();
+    let trace = HashTrace::collect(&program, &ir.statement, rt.budget.clone()).unwrap();
+    let available = rt.budget.available();
+    for zero_knowledge in [false, true] {
+        let cfg = FriConfig {
+            zero_knowledge,
+            num_queries: 4,
+            ..FriConfig::default()
+        };
+        assert!(Batch::new(&cfg, Some((&trace, 0..0)), &[]).is_err());
+        assert!(Batch::new(&cfg, Some((&trace, 0..usize::MAX)), &[]).is_err());
+        // Cross a block boundary and pad the last rows.
+        let batch = Batch::new(&cfg, Some((&trace, 247..268)), &[]).unwrap();
+        let guard = rt
+            .budget
+            .try_reserve(available - 1024, "competing task")
+            .unwrap();
+        assert!(matches!(batch.prove(&[], &rt), Err(StarkError::Budget(_))));
+        drop(guard);
+        let proof = batch.prove(&[], &rt).unwrap();
+        assert_eq!(proof.chip, ChipKind::Permutation);
+        assert_eq!(proof.domain_size, cfg.trace_rows(32));
+        assert_eq!(proof.hiding.is_some(), zero_knowledge);
+        let next = batch.verify_and_collect(&proof, rt.budget.clone()).unwrap();
+        let bound = Counts::for_chip(proof.chip, proof.domain_size, &cfg).unwrap();
+        let counts = next.counts();
+        assert_eq!(counts.transcript, bound.transcript);
+        assert!(counts.leaves > 0 && counts.leaves <= bound.leaves);
+        assert!(counts.parents > 0 && counts.parents <= bound.parents);
+        if !zero_knowledge {
+            let second = Batch::new(&cfg, Some((&next, 0..8)), &[]).unwrap();
+            let second_proof = second.prove(&[], &rt).unwrap();
+            second.verify(&second_proof).unwrap();
+        }
+        drop(next);
+        assert_eq!(rt.budget.available(), available);
+        assert!(
+            Batch::new(&cfg, Some((&trace, 248..269)), &[])
+                .unwrap()
+                .verify(&proof)
+                .is_err()
+        );
+        assert!(
+            Batch::new(&cfg, Some((&trace, 247..267)), &[])
+                .unwrap()
+                .verify(&proof)
+                .is_err()
+        );
+        let reject = |edit: fn(&mut zkhol_zk::ChipStarkProof)| {
+            let mut changed = proof.clone();
+            edit(&mut changed);
+            assert!(batch.verify(&changed).is_err());
+        };
+        reject(|p| p.chip = ChipKind::ByteTable);
+        reject(|p| p.openings[0].main_row[2] += BabyBear::ONE);
+        reject(|p| p.ood.main_at_z[1] += Ext4::ONE);
+        reject(|p| p.claimed_logup_sum += Ext4::ONE);
+        if zero_knowledge {
+            reject(|p| p.hiding.as_mut().unwrap().shared[0] += Ext4::ONE);
+        }
+        let AggregationTree::Leaf(leaf) = &mut program.tree else {
+            panic!()
+        };
+        leaf.chip_proofs[0] = proof;
+        assert!(verify_zkhol_proof(&program).is_err());
+    }
+    ir.segments[0].tables.last_mut().unwrap().0 = ChipKind::Permutation;
+    assert!(matches!(
+        prove_zkhol_program(&mut ir, FriConfig::default(), &rt),
+        Err(StarkError::VerificationFailed(msg)) if msg == "invalid logical table layout"
+    ));
+    drop(trace);
+    assert_eq!(rt.budget.stats().reserved_bytes, 0);
+}
