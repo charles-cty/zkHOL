@@ -2,7 +2,8 @@
 //! the input used by the CPU retry.
 mod ffi;
 use crate::engine::{
-    AuxOpening, LogupBatch, MainSlot, ResidentAux, ResidentMain, ResidentQuotient, generation,
+    AuxOpening, FriInput, LogupBatch, MainSlot, ResidentAux, ResidentMain, ResidentQuotient,
+    generation,
 };
 use crate::{
     AirBatch, ComputeBackend, ComputeTier, CpuSimdBackend, DeepBatch, EncodedMatrix, FriPrefix,
@@ -50,6 +51,7 @@ enum Job {
     Deep,
     Fold,
     Fri(u64),
+    DeepFri(u64),
 }
 
 struct Device {
@@ -306,7 +308,13 @@ impl CudaBackend {
                 dev.stats.trace_reused_bytes = unsafe { zkhol_cuda_trace_reused(dev.handle) };
             }
             Job::Fold => dev.stats.folds += 1,
-            Job::Fri(count) => {
+            Job::Fri(count) | Job::DeepFri(count) => {
+                if matches!(kind, Job::DeepFri(_)) {
+                    dev.stats.deep += 1;
+                    dev.stats.resident_deep += 1;
+                    // SAFETY: The context is locked for the complete job.
+                    dev.stats.trace_reused_bytes = unsafe { zkhol_cuda_trace_reused(dev.handle) };
+                }
                 dev.stats.folds += count;
                 dev.stats.resident_folds += count;
             }
@@ -725,12 +733,13 @@ impl CudaBackend {
             .then_some(out)
     }
 
-    fn deep(
+    fn prepare_deep(
         &self,
         resident: Option<&ResidentAux>,
         quotient: Option<&ResidentQuotient>,
         b: &DeepBatch<'_>,
-    ) -> Option<Vec<Ext4>> {
+        columns: &mut Vec<*const u32>,
+    ) -> Option<Deep> {
         let n = b.points.len();
         let width = if let Some(r) = resident {
             assert_eq!(n, r.rows);
@@ -758,10 +767,9 @@ impl CudaBackend {
         }
         // Only host columns have pointers on the resident path. C++
         // checks the generation before skipping the absent trace pointers.
-        let mut columns = vec![ptr::null(); width - b.columns.len()];
+        columns.resize(width - b.columns.len(), ptr::null());
         columns.extend(b.columns.iter().map(|c| c.as_ptr().cast::<u32>()));
-        let mut out = vec![Ext4::ZERO; n];
-        let batch = Deep {
+        Some(Deep {
             n,
             width,
             common: b.common,
@@ -774,9 +782,22 @@ impl CudaBackend {
             columns: columns.as_ptr(),
             points: b.points.as_ptr().cast(),
             weights: b.weights.as_ptr().cast(),
-            out: out.as_mut_ptr().cast(),
+            out: ptr::null_mut(),
             params: [b.z, b.gz, b.z_sum, b.gz_sum],
-        };
+        })
+    }
+
+    fn deep(
+        &self,
+        resident: Option<&ResidentAux>,
+        quotient: Option<&ResidentQuotient>,
+        b: &DeepBatch<'_>,
+    ) -> Option<Vec<Ext4>> {
+        let mut columns = Vec::new();
+        let mut batch = self.prepare_deep(resident, quotient, b, &mut columns)?;
+        let n = batch.n;
+        let mut out = vec![Ext4::ZERO; n];
+        batch.out = out.as_mut_ptr().cast();
         // SAFETY: There is one weight per column and n input and output rows.
         self.submit(n, Job::Deep, |ctx| unsafe { zkhol_cuda_deep(ctx, &batch) })
             .then_some(out)
@@ -1343,15 +1364,22 @@ impl ComputeBackend for CudaBackend {
         Some((first, second))
     }
 
-    fn try_fri_prefix(
+    fn try_fri_from(
         &self,
-        evals: &[Ext4],
+        input: FriInput<'_>,
         mut shift: F,
         transcript: &mut Transcript,
         queries: usize,
         finish: &mut FriTail<'_>,
     ) -> Option<FriPrefix> {
-        let n = evals.len();
+        let mut columns = Vec::new();
+        let (n, host, deep) = match input {
+            FriInput::Host(evals) => (evals.len(), evals.as_ptr().cast(), None),
+            FriInput::Resident(aux, q, b) => {
+                let batch = self.prepare_deep(Some(aux), Some(q), b, &mut columns)?;
+                (batch.n, ptr::null(), Some(batch))
+            }
+        };
         if !(8 * MIN_ROWS..=1 << 27).contains(&n)
             || !n.is_power_of_two()
             || !(1..=256).contains(&queries)
@@ -1372,7 +1400,12 @@ impl ComputeBackend for CudaBackend {
         let mut tail = vec![Ext4::ZERO; tail_len];
         let mut openings = vec![ZERO_DIGEST; queries * pitch];
         let mut trial = transcript.clone();
-        let ok = self.submit(n, Job::Fri(rounds as u64), |ctx| {
+        let job = if deep.is_some() {
+            Job::DeepFri
+        } else {
+            Job::Fri
+        };
+        let ok = self.submit(n, job(rounds as u64), |ctx| {
             // SAFETY: The device lock keeps the pool exclusively reserved
             // until gather finishes. Each call drains its host transfers.
             let mut status = unsafe {
@@ -1380,7 +1413,8 @@ impl ComputeBackend for CudaBackend {
                     ctx,
                     n,
                     extra,
-                    evals.as_ptr().cast(),
+                    host,
+                    deep.as_ref().map_or(ptr::null(), ptr::from_ref),
                     roots[0].as_mut_ptr().cast(),
                 )
             };

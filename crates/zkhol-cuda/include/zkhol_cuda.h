@@ -135,7 +135,9 @@ int zkhol_cuda_interpolate(ZkholContext*, const uint32_t* in, size_t n,
 // Resident FRI prefix. Serialize the entire begin/step/open sequence.
 // Reserve extra words for indices and packed openings. Each step returns
 // either the next root or m/2 Ext4 values for the CPU tail.
-int zkhol_cuda_fri_begin(ZkholContext*, size_t n, size_t extra, const uint32_t* in, uint32_t* root);
+// Supply exactly one of the host layer and a resident DEEP request.
+int zkhol_cuda_fri_begin(ZkholContext*, size_t n, size_t extra, const uint32_t* in,
+                         const ZkholDeep* deep, uint32_t* root);
 int zkhol_cuda_fri_step(ZkholContext*, size_t n, size_t m, const uint32_t* gamma,
                         uint32_t first, uint32_t step, uint32_t* root, uint32_t* tail);
 int zkhol_cuda_fri_open(ZkholContext*, size_t n, unsigned rounds, unsigned count,

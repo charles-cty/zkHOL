@@ -119,7 +119,7 @@ def profile_data(text):
         data["cuda_jobs"] = {
             name: int(count) for name, count in re.findall(
                 r"(CUDA batches|Fused commitments|CUDA errors|CUDA LogUp|AIR|Interpolation|"
-                r"OOD|DEEP|FRI folds|Resident folds|Resident quotients): (\d+)", text)
+                r"OOD|DEEP|FRI folds|Resident folds|Resident quotients|Resident DEEP): (\d+)", text)
         }
     return data
 

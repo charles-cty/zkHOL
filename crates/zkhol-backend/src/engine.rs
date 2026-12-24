@@ -32,6 +32,7 @@ pub struct GpuStats {
     pub resident_quotients: u64,
     pub evaluations: u64,
     pub deep: u64,
+    pub resident_deep: u64,
     pub folds: u64,
     pub resident_folds: u64,
     pub trace_reused_bytes: u64,
@@ -171,6 +172,14 @@ pub struct DeepBatch<'a> {
     pub gz: Ext4,
     pub z_sum: Ext4,
     pub gz_sum: Ext4,
+}
+
+/// Input to the first FRI commitment. A resident job evaluates DEEP under
+/// the same device lock as the folds and the opening gather.
+#[derive(Clone, Copy)]
+pub enum FriInput<'a> {
+    Host(&'a [Ext4]),
+    Resident(&'a ResidentAux, &'a ResidentQuotient, &'a DeepBatch<'a>),
 }
 
 /// Unified compute backend interface supporting Tier-0 (CUDA GPU) and Tier-1 (CPU + AVX2 SIMD).
@@ -399,7 +408,18 @@ pub trait ComputeBackend: Send + Sync {
     /// known. A failed submission leaves the transcript unchanged.
     fn try_fri_prefix(
         &self,
-        _evals: &[Ext4],
+        evals: &[Ext4],
+        shift: BabyBear,
+        transcript: &mut Transcript,
+        queries: usize,
+        finish: &mut FriTail<'_>,
+    ) -> Option<FriPrefix> {
+        self.try_fri_from(FriInput::Host(evals), shift, transcript, queries, finish)
+    }
+
+    fn try_fri_from(
+        &self,
+        _input: FriInput<'_>,
         _shift: BabyBear,
         _transcript: &mut Transcript,
         _queries: usize,

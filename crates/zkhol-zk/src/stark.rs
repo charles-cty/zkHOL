@@ -375,32 +375,7 @@ fn prove_attempt(
     let traverse = |deep: Option<Composition<'_>>| -> Result<Vec<Ext4>, StarkError> {
         let aux_lde = match &aux_data {
             Aux::Host(lde, _) => lde,
-            Aux::Device(resident) => {
-                let d = deep.ok_or(StarkError::AuxUnavailable)?;
-                let (weights, z_sum, gz_sum) =
-                    Deep::weights(d.eta, d.at_z, d.at_gz, NUM_QUOTIENT_CHUNKS * 4);
-                let mut batch = zkhol_backend::DeepBatch {
-                    lease: None,
-                    columns: &[],
-                    common: num_main_cols + num_aux_cols,
-                    points: &device_points,
-                    weights: &weights,
-                    z: d.z,
-                    gz: d.gz,
-                    z_sum,
-                    gz_sum,
-                };
-                return match d.quotient {
-                    Quotient::Device(q) => backend.try_device_deep(resident, q, &batch),
-                    Quotient::Host(lde, _) => {
-                        let window = lde.window(0, lde_size, 0)?;
-                        let slices = window.as_slices();
-                        batch.columns = &slices;
-                        backend.try_resident_deep(resident, &batch)
-                    }
-                }
-                .ok_or(StarkError::AuxUnavailable);
-            }
+            Aux::Device(_) => return Err(StarkError::AuxUnavailable),
         };
         let Prepared::Host(Commitment { lde: main_lde, .. }) = &main else {
             return Err(StarkError::AuxUnavailable);
@@ -631,21 +606,81 @@ fn prove_attempt(
     phase("ood");
     // 6. DEEP composition polynomial D(X) over coset D
     let eta = transcript.challenge_ext4();
-    let deep_evals = traverse(Some(Composition {
+    let d = Composition {
         quotient: &quotient,
         z,
         gz,
         eta,
         at_z: &[main_at_z.as_slice(), &aux_at_z, &quot_at_z].concat(),
         at_gz: &[main_at_gz.as_slice(), &aux_at_gz].concat(),
-    }))?;
+    };
 
+    // 7. With all three commitments resident, DEEP writes FRI layer zero.
+    // A failed trial leaves the transcript untouched for the host path.
+    enum DeepOutput {
+        Host(Vec<Ext4>),
+        Committed(FriProof, Vec<usize>),
+    }
+    let output = match &aux_data {
+        Aux::Host(..) => DeepOutput::Host(traverse(Some(d))?),
+        Aux::Device(resident) => {
+            let (weights, z_sum, gz_sum) =
+                Deep::weights(d.eta, d.at_z, d.at_gz, NUM_QUOTIENT_CHUNKS * 4);
+            let mut batch = zkhol_backend::DeepBatch {
+                lease: None,
+                columns: &[],
+                common: num_main_cols + num_aux_cols,
+                points: &device_points,
+                weights: &weights,
+                z: d.z,
+                gz: d.gz,
+                z_sum,
+                gz_sum,
+            };
+            match d.quotient {
+                Quotient::Device(q) => {
+                    if let Some((proof, indices)) = crate::fri::try_prefix(
+                        zkhol_backend::engine::FriInput::Resident(resident, q, &batch),
+                        shift,
+                        fri_cfg,
+                        &mut transcript,
+                        backend,
+                    ) {
+                        DeepOutput::Committed(proof, indices)
+                    } else {
+                        DeepOutput::Host(
+                            backend
+                                .try_device_deep(resident, q, &batch)
+                                .ok_or(StarkError::AuxUnavailable)?,
+                        )
+                    }
+                }
+                Quotient::Host(lde, _) => {
+                    let window = lde.window(0, lde_size, 0)?;
+                    let slices = window.as_slices();
+                    batch.columns = &slices;
+                    DeepOutput::Host(
+                        backend
+                            .try_resident_deep(resident, &batch)
+                            .ok_or(StarkError::AuxUnavailable)?,
+                    )
+                }
+            }
+        }
+    };
     drop(device_points);
-    phase("deep");
-    // 7. Run FRI on DEEP composition polynomial D(X)
-    let (fri, query_indices) = fri_prove(deep_evals, shift, fri_cfg, &mut transcript, backend);
-
-    phase("fri");
+    let (fri, query_indices) = match output {
+        DeepOutput::Committed(proof, indices) => {
+            phase("deep_fri");
+            (proof, indices)
+        }
+        DeepOutput::Host(evals) => {
+            phase("deep");
+            let result = fri_prove(evals, shift, fri_cfg, &mut transcript, backend);
+            phase("fri");
+            result
+        }
+    };
     // 8. Open main, aux, and quotient Merkle trees at every FRI query index (batched for SSD)
     let main_rows = match &main {
         Prepared::Host(data) => data
@@ -1089,6 +1124,7 @@ fn cuda_main_retry_matches_cpu_and_checks_high_coefficients() {
     }
     assert_eq!(gpu.gpu_stats().air, 1);
     assert_eq!(gpu.gpu_stats().resident_quotients, 1);
+    assert_eq!(gpu.gpu_stats().resident_deep, 1);
     cols[zkhol_ir::eq_cols::ACTIVE][n / 2] = F::TWO;
     assert!(matches!(
         prove(&cols, gpu, Some(Prepared::Device(commit(&cols)))),

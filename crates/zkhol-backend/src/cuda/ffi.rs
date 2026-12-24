@@ -170,6 +170,7 @@ unsafe extern "C" {
         n: usize,
         extra: usize,
         input: *const u32,
+        deep: *const Deep,
         root: *mut u32,
     ) -> c_int;
     pub fn zkhol_cuda_fri_step(

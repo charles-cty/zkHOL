@@ -122,7 +122,7 @@ fn memory_report(rt: &HeterogeneousRuntime) {
             mib(stats.max_vram_bytes)
         );
         println!(
-            "CUDA LogUp: {} | AIR: {} | Interpolation: {} | OOD: {} | DEEP: {} | FRI folds: {} | Resident folds: {} | Resident quotients: {} | Reused trace bytes: {}",
+            "CUDA LogUp: {} | AIR: {} | Interpolation: {} | OOD: {} | DEEP: {} | FRI folds: {} | Resident folds: {} | Resident quotients: {} | Resident DEEP: {} | Reused trace bytes: {}",
             gpu.logup,
             gpu.air,
             gpu.interpolations,
@@ -131,6 +131,7 @@ fn memory_report(rt: &HeterogeneousRuntime) {
             gpu.folds,
             gpu.resident_folds,
             gpu.resident_quotients,
+            gpu.resident_deep,
             gpu.trace_reused_bytes
         );
     }

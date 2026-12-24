@@ -291,10 +291,16 @@ __global__ void deep_rows(const U* main, U split, const U* data, const U* quotie
                  mul(sub(trace, next_sum), inverse(sub(points[i], gz))));
 }
 
-int zkhol_cuda_deep(ZkholContext* ctx, const ZkholDeep* b) {
+static cudaError_t fri_commit(ZkholContext*, U*, size_t, U*);
+
+// With a resident quotient, put DEEP at the start of FRI layer zero.
+// The first tree overwrites points and weights only after deep_rows finishes.
+static int run_deep(ZkholContext* ctx, const ZkholDeep* b, size_t extra, U* root) {
     size_t n = b->n, width = b->width;
     if (b->quotient_id && (!b->aux_id || b->quotient_id != ctx->quotient_id ||
                            width != b->common + 12 || n != ctx->aux_rows))
+        return -1;
+    if (root && (!b->quotient_id || 40 * n + extra > ctx->quotient_offset))
         return -1;
     const auto* main = b->aux_id ? ctx->find_main(ctx->trace_main_id) : nullptr;
     if (b->aux_id && ctx->trace_main_id && !main)
@@ -315,12 +321,12 @@ int zkhol_cuda_deep(ZkholContext* ctx, const ZkholDeep* b) {
         const size_t words = (width - skip + 5) * n + 4 * width;
         if (b->quotient_id && words > ctx->quotient_offset)
             return cudaErrorInvalidValue;
-        CHECK(ctx->reserve(words));
+        CHECK(ctx->reserve(root ? 40 * n + extra : words));
         const U* data = ctx->pool + (reuse ? ctx->trace_offset : 0);
         const U* quotient = ctx->pool + (b->quotient_id ? ctx->quotient_offset : (b->common - skip) * n);
-        U* points = ctx->pool + (width - skip) * n;
+        U* points = ctx->pool + (root ? 4 : width - skip) * n;
         Ext* weights = reinterpret_cast<Ext*>(points + n);
-        Ext* out = weights + width;
+        Ext* out = root ? reinterpret_cast<Ext*>(ctx->pool) : weights + width;
         if (skip < width)
             CHECK(upload_columns(ctx, ctx->pool, b->columns + skip, width - skip, n, n));
         ctx->trace_reused += skip * n * sizeof(U);
@@ -332,8 +338,14 @@ int zkhol_cuda_deep(ZkholContext* ctx, const ZkholDeep* b) {
             data, quotient, points, weights, out, n, b->common, width, read_ext(b->params[0]),
             read_ext(b->params[1]), read_ext(b->params[2]), read_ext(b->params[3]));
         CHECK(cudaGetLastError());
+        if (root)
+            return fri_commit(ctx, ctx->pool, n, root);
         return cudaMemcpyAsync(b->out, out, n * sizeof(Ext), cudaMemcpyDeviceToHost, stream);
     });
+}
+
+int zkhol_cuda_deep(ZkholContext* ctx, const ZkholDeep* b) {
+    return run_deep(ctx, b, 0, nullptr);
 }
 
 __global__ void invert(Ext* x, U n) {
@@ -533,9 +545,14 @@ static cudaError_t fri_commit(ZkholContext* ctx, U* layer, size_t m, U* root) {
     return cudaMemcpyAsync(root, nodes + 8, 32, cudaMemcpyDeviceToHost, stream);
 }
 
-int zkhol_cuda_fri_begin(ZkholContext* ctx, size_t n, size_t extra, const U* in, U* root) {
+int zkhol_cuda_fri_begin(ZkholContext* ctx, size_t n, size_t extra, const U* in,
+                         const ZkholDeep* deep, U* root) {
     if (n < 2 || n > (1u << 27) || (n & (n - 1)) || extra > UINT32_MAX)
         return cudaErrorInvalidValue;
+    if (!root || (in == nullptr) == (deep == nullptr))
+        return cudaErrorInvalidValue;
+    if (deep)
+        return deep->n == n ? run_deep(ctx, deep, extra, root) : cudaErrorInvalidValue;
     return submit(ctx, [&](cudaStream_t stream) {
         CHECK(ctx->reserve(40 * n + extra));
         CHECK(cudaMemcpyAsync(ctx->pool, in, n * sizeof(Ext), cudaMemcpyHostToDevice, stream));

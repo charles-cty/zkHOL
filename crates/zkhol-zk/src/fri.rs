@@ -3,7 +3,7 @@ use crate::merkle::{MerkleProof, MerkleTree};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "prover")]
-use zkhol_backend::ComputeBackend;
+use zkhol_backend::{ComputeBackend, engine::FriInput};
 use zkhol_field::{BabyBear, Digest, Ext4, Transcript, poseidon2_hash};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -71,51 +71,65 @@ pub fn fri_prove(
     assert!(m0.is_power_of_two());
     assert!(cfg.blowup.is_power_of_two());
     assert!(m0 >= cfg.blowup);
-    if cfg.supported() {
-        let mut tail = None;
-        let prefix = backend.try_fri_prefix(
-            &evals,
-            shift,
-            transcript,
-            cfg.num_queries,
-            &mut |small, shift, trial| {
-                let (proof, indices) =
-                    prove_layers(small, shift, cfg, trial, &zkhol_backend::CpuSimdBackend, m0);
-                tail = Some(proof);
-                indices
-            },
-        );
-        if let Some(prefix) = prefix {
-            let mut proof = tail.expect("resident FRI requires a completed CPU tail");
-            let mut packed = prefix.openings.as_slice();
-            let mut indices = Vec::with_capacity(cfg.num_queries);
-            for query in &mut proof.queries {
-                indices.push(query.initial_idx);
-                let mut rounds = Vec::with_capacity(prefix.roots.len() + query.rounds.len());
-                for r in 0..prefix.roots.len() {
-                    let depth = m0.ilog2() as usize - r;
-                    let (data, rest) = packed.split_at(1 + 2 * depth);
-                    packed = rest;
-                    rounds.push(FriQueryRound {
-                        val: Ext4(data[0][..4].try_into().unwrap()),
-                        sib_val: Ext4(data[0][4..].try_into().unwrap()),
-                        val_proof: MerkleProof {
-                            siblings: data[1..=depth].to_vec(),
-                        },
-                        sib_proof: MerkleProof {
-                            siblings: data[depth + 1..].to_vec(),
-                        },
-                    });
-                }
-                rounds.append(&mut query.rounds);
-                query.rounds = rounds;
-            }
-            debug_assert!(packed.is_empty());
-            proof.layer_roots.splice(0..0, prefix.roots);
-            return (proof, indices);
-        }
+    try_prefix(FriInput::Host(&evals), shift, cfg, transcript, backend)
+        .unwrap_or_else(|| prove_layers(evals, shift, cfg, transcript, backend, m0))
+}
+
+#[cfg(feature = "prover")]
+pub(crate) fn try_prefix(
+    input: FriInput<'_>,
+    shift: BabyBear,
+    cfg: &FriConfig,
+    transcript: &mut Transcript,
+    backend: &dyn ComputeBackend,
+) -> Option<(FriProof, Vec<usize>)> {
+    let m0 = match input {
+        FriInput::Host(evals) => evals.len(),
+        FriInput::Resident(_, _, b) => b.points.len(),
+    };
+    if !cfg.supported() {
+        return None;
     }
-    prove_layers(evals, shift, cfg, transcript, backend, m0)
+    let mut tail = None;
+    let prefix = backend.try_fri_from(
+        input,
+        shift,
+        transcript,
+        cfg.num_queries,
+        &mut |small, shift, trial| {
+            let (proof, indices) =
+                prove_layers(small, shift, cfg, trial, &zkhol_backend::CpuSimdBackend, m0);
+            tail = Some(proof);
+            indices
+        },
+    )?;
+    let mut proof = tail.expect("resident FRI requires a completed CPU tail");
+    let mut packed = prefix.openings.as_slice();
+    let mut indices = Vec::with_capacity(cfg.num_queries);
+    for query in &mut proof.queries {
+        indices.push(query.initial_idx);
+        let mut rounds = Vec::with_capacity(prefix.roots.len() + query.rounds.len());
+        for r in 0..prefix.roots.len() {
+            let depth = m0.ilog2() as usize - r;
+            let (data, rest) = packed.split_at(1 + 2 * depth);
+            packed = rest;
+            rounds.push(FriQueryRound {
+                val: Ext4(data[0][..4].try_into().unwrap()),
+                sib_val: Ext4(data[0][4..].try_into().unwrap()),
+                val_proof: MerkleProof {
+                    siblings: data[1..=depth].to_vec(),
+                },
+                sib_proof: MerkleProof {
+                    siblings: data[depth + 1..].to_vec(),
+                },
+            });
+        }
+        rounds.append(&mut query.rounds);
+        query.rounds = rounds;
+    }
+    debug_assert!(packed.is_empty());
+    proof.layer_roots.splice(0..0, prefix.roots);
+    Some((proof, indices))
 }
 
 // A tail proof samples in the original domain. Reduction modulo each half
