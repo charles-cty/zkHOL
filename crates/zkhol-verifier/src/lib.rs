@@ -11,8 +11,8 @@ use std::{
 use zkhol_field::Digest;
 use zkhol_ir::PublicStatement;
 use zkhol_zk::{
-    AggregationTree, FriConfig, SegmentProof, ZkHolProof, recursion::fold_aggregation_tree,
-    verify_zkhol_proof, verify_zkhol_proof_against,
+    AggregationTree, FriConfig, RecursiveKey, RecursiveProof, SegmentProof, ZkHolProof,
+    recursion::fold_aggregation_tree, verify_zkhol_proof,
 };
 
 mod axioms;
@@ -20,6 +20,7 @@ mod hol_light;
 pub use axioms::print_axioms;
 
 const MAGIC: &[u8] = b"zkHOL\x07STARK\0";
+const RECURSIVE: &[u8] = b"zkHOL\0RECURSIVE\0";
 const MAX_FILE: usize = 256 << 20;
 const MAX_STATEMENT: usize = 16 << 20;
 
@@ -105,21 +106,48 @@ pub fn encode_into(proof: &ZkHolProof, mut out: impl std::io::Write) -> Result<u
     let mut leaves = Vec::new();
     flatten(&proof.tree, &mut leaves);
     let body = (&proof.fri_cfg, proof.root_digest, leaves);
-    let header = MAGIC.len() + 4 + statement.len();
     let size = codec().serialized_size(&body)? as usize;
-    ensure!(size <= MAX_FILE - header, "proof exceeds size limit");
-    out.write_all(MAGIC)?;
-    out.write_all(&(statement.len() as u32).to_le_bytes())?;
-    out.write_all(&statement)?;
+    let header = write_header(&mut out, MAGIC, &statement, size)?;
     codec().serialize_into(&mut out, &body)?;
     out.flush()?;
     Ok(header + size)
 }
 
-pub fn decode(bytes: &[u8]) -> Result<ZkHolProof> {
+/// The recursive body contains no child proofs or verification key.
+pub fn encode_recursive_into(
+    statement: &PublicStatement,
+    cfg: &FriConfig,
+    cap: usize,
+    proof: &RecursiveProof,
+    mut out: impl std::io::Write,
+) -> Result<usize> {
+    let statement = statement_json(statement, false)?;
+    let body = (cfg, cap, proof);
+    let size = codec().serialized_size(&body)? as usize;
+    let header = write_header(&mut out, RECURSIVE, &statement, size)?;
+    codec().serialize_into(&mut out, &body)?;
+    out.flush()?;
+    Ok(header + size)
+}
+
+fn write_header(
+    out: &mut impl std::io::Write,
+    magic: &[u8],
+    statement: &[u8],
+    size: usize,
+) -> Result<usize> {
+    let header = magic.len() + 4 + statement.len();
+    ensure!(size <= MAX_FILE - header, "proof exceeds size limit");
+    out.write_all(magic)?;
+    out.write_all(&(statement.len() as u32).to_le_bytes())?;
+    out.write_all(statement)?;
+    Ok(header)
+}
+
+fn read_header<'a>(bytes: &'a [u8], magic: &[u8]) -> Result<(PublicStatement, &'a [u8])> {
     ensure!(bytes.len() <= MAX_FILE, "proof too large");
     let bytes = bytes
-        .strip_prefix(MAGIC)
+        .strip_prefix(magic)
         .context("invalid zkHOL proof header")?;
     let (size, bytes) = bytes
         .split_first_chunk::<4>()
@@ -130,7 +158,19 @@ pub fn decode(bytes: &[u8]) -> Result<ZkHolProof> {
         "invalid statement length"
     );
     let (json, tail) = bytes.split_at(len);
-    let statement = serde_json::from_slice(json)?;
+    Ok((serde_json::from_slice(json)?, tail))
+}
+
+pub fn decode_recursive(
+    bytes: &[u8],
+) -> Result<(PublicStatement, FriConfig, usize, RecursiveProof)> {
+    let (statement, tail) = read_header(bytes, RECURSIVE)?;
+    let (cfg, cap, proof) = codec().deserialize(tail)?;
+    Ok((statement, cfg, cap, proof))
+}
+
+pub fn decode(bytes: &[u8]) -> Result<ZkHolProof> {
+    let (statement, tail) = read_header(bytes, MAGIC)?;
     let (fri_cfg, root_digest, leaves): (FriConfig, Digest, Vec<Box<SegmentProof>>) =
         codec().deserialize(tail)?;
     let tree = fold_aggregation_tree(leaves.into_iter().map(AggregationTree::Leaf).collect())?;
@@ -168,6 +208,12 @@ pub struct VerifyArgs {
     /// Require the ZK profile and verify its hiding commitments.
     #[arg(long)]
     pub require_zk: bool,
+    /// Accept only a binary recursive root.
+    #[arg(long)]
+    pub require_recursive: bool,
+    /// Upper bound for estimated recursive key generation workspace in MiB.
+    #[arg(long)]
+    pub key_memory_mb: Option<u64>,
     /// Local FRI query floor (the file cannot relax this policy).
     #[arg(long,default_value_t=24,value_parser=clap::value_parser!(u16).range(1..=256))]
     pub min_queries: u16,
@@ -179,37 +225,55 @@ impl VerifyArgs {
             self.statement.is_some() != self.embedded,
             "select --statement or --embedded"
         );
-        let proof = decode(&read(&self.proof, MAX_FILE)?)?;
+        let bytes = read(&self.proof, MAX_FILE)?;
+        if bytes.starts_with(RECURSIVE) {
+            let (statement, cfg, cap, proof) = decode_recursive(&bytes)?;
+            self.policy(&statement, &cfg)?;
+            let limit = self
+                .key_memory_mb
+                .map_or(u64::MAX, |m| m.saturating_mul(1 << 20));
+            let key = RecursiveKey::with_memory_limit(&statement, &cfg, cap, limit)?;
+            key.verify(&proof, &statement)?;
+            Ok(statement)
+        } else {
+            ensure!(!self.require_recursive, "expected a recursive root proof");
+            let proof = decode(&bytes)?;
+            self.policy(&proof.statement, &proof.fri_cfg)?;
+            verify_zkhol_proof(&proof)?;
+            Ok(proof.statement)
+        }
+    }
+
+    fn policy(&self, statement: &PublicStatement, cfg: &FriConfig) -> Result<()> {
         ensure!(
-            self.min_queries > 0 && proof.fri_cfg.num_queries >= self.min_queries as usize,
+            cfg.supported() && self.min_queries > 0 && cfg.num_queries >= self.min_queries as usize,
             "proof does not meet the local FRI query floor"
         );
         ensure!(
-            !self.deny_axioms || proof.statement.axioms_used.is_empty(),
+            !self.require_zk || cfg.zero_knowledge,
+            "the proof lacks the required ZK profile"
+        );
+        ensure!(
+            !self.deny_axioms || statement.axioms_used.is_empty(),
             "--deny-axioms requires an empty axiom list"
         );
         if self.hol_light_axioms {
             ensure!(
-                self.statement.is_some() && hol_light::allowed(&proof.statement.axioms_used),
+                self.statement.is_some() && hol_light::allowed(&statement.axioms_used),
                 "HOL Light policy requires a pinned statement and only approved HOL Light axioms"
             );
         }
         ensure!(
-            !self.deny_compute || proof.statement.semantics.calls.is_empty(),
+            !self.deny_compute || statement.semantics.calls.is_empty(),
             "CV computations denied by policy"
         );
         if let Some(path) = &self.statement {
             let expected: PublicStatement = serde_json::from_slice(&read(path, MAX_STATEMENT)?)?;
-            verify_zkhol_proof_against(&proof, &expected)?;
-        } else {
-            verify_zkhol_proof(&proof)?;
+            ensure!(statement == &expected, "unexpected public statement");
         }
-        ensure!(
-            !self.require_zk || proof.fri_cfg.zero_knowledge,
-            "the proof lacks the required ZK profile"
-        );
-        Ok(proof.statement)
+        Ok(())
     }
+
     pub fn run(&self) -> Result<()> {
         let statement = self.verify()?;
         let label = if self.embedded {

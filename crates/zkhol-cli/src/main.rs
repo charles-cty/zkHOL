@@ -59,6 +59,9 @@ enum Command {
         /// Hide the private trace. Table bounds, step counts and CV paths stay public.
         #[arg(long, conflicts_with = "statement_only")]
         require_zk: bool,
+        /// Prove independent rule segments and publish one recursive root.
+        #[arg(long, conflicts_with = "statement_only")]
+        recursive: bool,
         /// Write a reviewable JSON statement to -o instead of generating a proof.
         #[arg(long)]
         statement_only: bool,
@@ -170,6 +173,7 @@ fn main() -> Result<()> {
             max_segment_rows,
             queries,
             require_zk,
+            recursive,
             statement_only,
             compute,
         } => {
@@ -265,6 +269,13 @@ fn main() -> Result<()> {
             let cap = if statement_only {
                 anyhow::ensure!(max_segment_rows > 0, "invalid segment limit");
                 max_segment_rows.min(zkhol_ir::PublicStatement::MAX_TABLE_ROWS)
+            } else if recursive {
+                zkhol_zk::schedule::recursive_segment_rows(
+                    kernel.steps().len(),
+                    max_segment_rows,
+                    &fri_cfg,
+                    &rt.budget,
+                )?
             } else {
                 zkhol_zk::schedule::segment_rows(
                     kernel.steps().len(),
@@ -298,19 +309,39 @@ fn main() -> Result<()> {
             // The prover checks the global lookup balance with the transcript
             // challenges. A separate diagnostic pass would read every table twice.
             let t_prove = Instant::now();
-            let proof = prove_zkhol_program(&mut ir, fri_cfg, &rt)?;
+            enum Artifact {
+                Direct(Box<zkhol_zk::ZkHolProof>),
+                Recursive(Box<(zkhol_ir::PublicStatement, zkhol_zk::RecursiveProof)>),
+            }
+            let domains = ir.segments.len();
+            let artifact = if recursive {
+                let key = zkhol_zk::RecursiveKey::for_prover(&ir.statement, &fri_cfg, cap, &rt)?;
+                Artifact::Recursive(Box::new((ir.statement.clone(), key.prove(ir, &rt)?)))
+            } else {
+                let proof = prove_zkhol_program(&mut ir, fri_cfg.clone(), &rt)?;
+                drop(ir);
+                Artifact::Direct(Box::new(proof))
+            };
             let proved = Instant::now();
             let prove_ms = (proved - t_prove).as_secs_f64() * 1000.0;
 
-            drop(ir);
             let dir = output
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or_else(|| std::path::Path::new("."));
             let serialize = Instant::now();
             let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-            let bytes =
-                zkhol_verifier::encode_into(&proof, std::io::BufWriter::new(tmp.as_file_mut()))?;
+            let writer = std::io::BufWriter::new(tmp.as_file_mut());
+            let (statement, bytes) = match &artifact {
+                Artifact::Direct(proof) => (
+                    &proof.statement,
+                    zkhol_verifier::encode_into(proof, writer)?,
+                ),
+                Artifact::Recursive(pair) => (
+                    &pair.0,
+                    zkhol_verifier::encode_recursive_into(&pair.0, &fri_cfg, cap, &pair.1, writer)?,
+                ),
+            };
             tmp.persist(&output)
                 .with_context(|| format!("failed to write {}", output.display()))?;
             if std::env::var_os("ZKHOL_PROFILE").is_some() {
@@ -329,10 +360,10 @@ fn main() -> Result<()> {
             }
             memory_report(&rt);
             println!(
-                "[zkHOL] Proved {} HOL+ steps ({} compute steps, proof domains: {}) in {:.2} ms (total {:.2} ms)",
-                proof.statement.total_proof_steps,
-                proof.statement.total_compute_steps,
-                proof.tree.num_leaves(),
+                "[zkHOL] Proved {} HOL+ steps ({} compute steps, lowering segments: {}) in {:.2} ms (total {:.2} ms)",
+                statement.total_proof_steps,
+                statement.total_compute_steps,
+                domains,
                 prove_ms,
                 t0.elapsed().as_secs_f64() * 1000.0
             );
@@ -341,8 +372,8 @@ fn main() -> Result<()> {
                 output.display(),
                 bytes as f64 / 1024.
             );
-            zkhol_verifier::print_axioms(&proof.statement.axioms_used);
-            for thm in &proof.statement.exported_theorems {
+            zkhol_verifier::print_axioms(&statement.axioms_used);
+            for thm in &statement.exported_theorems {
                 println!("  Exported theorem [{}]: {}", thm.name, thm.pretty);
             }
         }
