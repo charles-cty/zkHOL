@@ -2,7 +2,7 @@
 use super::*;
 #[cfg(target_arch = "x86_64")]
 use crate::{
-    packed::{Packed8, Packed16, PackedBabyBear},
+    packed::{Packed8, Packed16},
     simd,
 };
 use rayon::prelude::*;
@@ -97,7 +97,7 @@ unsafe fn run16(input: Input<'_>, start: usize, out: &mut [Digest]) {
 
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-fn run<V: PackedBabyBear>(input: Input<'_>, start: usize, out: &mut [Digest]) {
+fn run<V: PackedSbox>(input: Input<'_>, start: usize, out: &mut [Digest]) {
     let zero = V::splat(BabyBear::ZERO);
     let mut state = [zero; WIDTH];
     let mut lanes = [BabyBear::ZERO; 16];
@@ -339,7 +339,7 @@ unsafe fn permute_soa16(tile: &mut [BabyBear], tlen: usize, off: usize) {
 
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-fn permute_soa<V: PackedBabyBear>(tile: &mut [BabyBear], tlen: usize, off: usize) {
+fn permute_soa<V: PackedSbox>(tile: &mut [BabyBear], tlen: usize, off: usize) {
     let zero = V::splat(BabyBear::ZERO);
     let mut state: [V; WIDTH] = std::array::from_fn(|k| V::load(&tile[k * tlen + off..]));
     permute_packed(&mut state, zero);

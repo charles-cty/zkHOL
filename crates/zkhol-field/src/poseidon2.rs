@@ -100,8 +100,7 @@ fn sbox<F: Copy + Mul<Output = F>>(x: F) -> F {
     x3 * x4
 }
 
-/// Apply 4x4 MDS block matrix M_4 = [[2,3,1,1],[1,2,3,1],[1,1,2,3],[3,1,1,2]]
-/// using the Poseidon2 minimal-addition linear layer.
+/// Apply the Poseidon2 4x4 block with row sums 16, 12, 16 and 12.
 #[inline(always)]
 fn apply_m4<F: Copy + Add<Output = F>>(x: &mut [F; 4]) {
     let double = |x: F| x + x;
@@ -137,46 +136,45 @@ fn external_linear_layer<F: Copy + Add<Output = F>>(state: &mut [F; WIDTH]) {
     }
 }
 
-/// Poseidon2 internal linear layer: state[i] = sum(state) + diag[i] * state[i].
+// The block sums are below 16P. Outer diffusion adds four such
+// sums to one block word, so all intermediate values are below 80P.
 #[inline(always)]
-fn internal_linear_layer<F: Copy + Add<Output = F> + Mul<Output = F>>(
-    state: &mut [F; WIDTH],
-    diag_m1: &[BabyBear; WIDTH],
-    broadcast: impl Fn(BabyBear) -> F,
-) {
-    let mut sum = state[0];
-    for &x in &state[1..] {
-        sum = sum + x;
-    }
-    for i in 0..WIDTH {
-        state[i] = sum + state[i] * broadcast(diag_m1[i]);
-    }
+fn external_scalar(state: &mut [BabyBear; WIDTH]) {
+    let mut wide = state.map(BabyBear::as_u64);
+    external_linear_layer(&mut wide);
+    *state = wide.map(BabyBear::from_u64);
 }
 
 /// Full Poseidon2 permutation over [BabyBear; 16].
 pub fn poseidon2_permute(state: &mut [BabyBear; WIDTH]) {
-    permute(state, |x| x);
-}
-
-#[inline(always)]
-fn permute<F: Copy + Add<Output = F> + Mul<Output = F>>(
-    state: &mut [F; WIDTH],
-    broadcast: impl Copy + Fn(BabyBear) -> F,
-) {
     let c = constants();
-    let half_f = ROUNDS_F / 2;
-    external_linear_layer(state);
+    external_scalar(state);
     for (r, round) in c.ext_rc.iter().enumerate() {
-        if r == half_f {
+        if r == ROUNDS_F / 2 {
             for &rc in &c.int_rc {
-                state[0] = sbox(state[0] + broadcast(rc));
-                internal_linear_layer(state, &c.int_diag_m1, broadcast);
+                let tail = state[1..].iter().map(|x| x.as_u64()).sum::<u64>();
+                let first = sbox(state[0] + rc).as_u64();
+                let sum = tail + first;
+                // J + diag(-2, 2, 4, ..., 2^15). The largest intermediate
+                // is below (16 + 2^15)P. Reduce once per output word.
+                state[0] = BabyBear::from_u64(tail + P as u64 - first);
+                for (i, x) in state.iter_mut().enumerate().skip(1) {
+                    *x = BabyBear::from_u64(sum + (x.as_u64() << i));
+                }
             }
         }
         for (word, &rc) in state.iter_mut().zip(round) {
-            *word = sbox(*word + broadcast(rc));
+            *word = sbox(*word + rc);
         }
-        external_linear_layer(state);
+        external_scalar(state);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) trait PackedSbox: crate::packed::PackedBabyBear {
+    #[inline(always)]
+    fn add_sbox(self, rc: Self) -> Self {
+        sbox(self + rc)
     }
 }
 
@@ -184,21 +182,19 @@ fn permute<F: Copy + Add<Output = F> + Mul<Output = F>>(
 /// multiplication-free handling of small power-of-two internal diagonals.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-fn permute_packed<V: crate::packed::PackedBabyBear>(state: &mut [V; WIDTH], witness: V) {
+fn permute_packed<V: PackedSbox>(state: &mut [V; WIDTH], witness: V) {
     let c = constants();
     let half_f = ROUNDS_F / 2;
     external_linear_layer(state);
     for (r, round) in c.ext_rc_monty.iter().enumerate() {
         if r == half_f {
             for &rc in &c.int_rc_monty {
-                state[0] = sbox(state[0] + witness.broadcast_monty(rc));
-                let mut sum = state[0];
-                for &x in &state[1..] {
-                    sum = sum + x;
-                }
-                // diag_m1[0] = P - 2 = -2; diag_m1[1..4] = 2, 4, 8
-                let d0 = state[0] + state[0];
-                state[0] = sum - d0;
+                // Sum the other state words while the S-box runs.
+                let first = state[0].add_sbox(witness.broadcast_monty(rc));
+                let group = |i: usize| (state[i] + state[i + 1]) + (state[i + 2] + state[i + 3]);
+                let tail = ((state[1] + state[2]) + state[3] + group(4)) + (group(8) + group(12));
+                let sum = tail + first;
+                state[0] = tail - first;
                 let d1 = state[1] + state[1];
                 state[1] = sum + d1;
                 let d2 = state[2] + state[2];
@@ -212,7 +208,7 @@ fn permute_packed<V: crate::packed::PackedBabyBear>(state: &mut [V; WIDTH], witn
             }
         }
         for (word, &rc) in state.iter_mut().zip(round) {
-            *word = sbox(*word + witness.broadcast_monty(rc));
+            *word = word.add_sbox(witness.broadcast_monty(rc));
         }
         external_linear_layer(state);
     }
@@ -255,16 +251,26 @@ pub fn poseidon2_hash(input: &[BabyBear]) -> Digest {
 
 /// Hash arbitrary bytes by packing 3 bytes per BabyBear element (lossless).
 pub fn poseidon2_hash_bytes(bytes: &[u8]) -> Digest {
-    let mut elems = Vec::with_capacity(bytes.len().div_ceil(3) + 1);
-    elems.push(BabyBear::from_u64(bytes.len() as u64));
+    // The first rate word holds the byte count. The capacity tag counts
+    // packed words, including that first word, even for an empty input.
+    let mut state = [BabyBear::ZERO; WIDTH];
+    state[WIDTH - 1] = BabyBear::from_u64(bytes.len().div_ceil(3) as u64 + 1);
+    state[0] = BabyBear::from_u64(bytes.len() as u64);
+    let mut pos = 1;
     for chunk in bytes.chunks(3) {
-        let mut v = 0u32;
-        for (i, &b) in chunk.iter().enumerate() {
-            v |= (b as u32) << (8 * i);
+        let mut word = [0; 4];
+        word[..chunk.len()].copy_from_slice(chunk);
+        state[pos] += BabyBear::new_checked(u32::from_le_bytes(word));
+        pos += 1;
+        if pos == RATE {
+            poseidon2_permute(&mut state);
+            pos = 0;
         }
-        elems.push(BabyBear::new_checked(v));
     }
-    poseidon2_hash(&elems)
+    if pos != 0 {
+        poseidon2_permute(&mut state);
+    }
+    state[..RATE].try_into().unwrap()
 }
 
 /// Fiat-Shamir Duplex Sponge Transcript powered by Poseidon2 over BabyBear.
@@ -343,5 +349,98 @@ impl Transcript {
         debug_assert!(bound.is_power_of_two());
         let mask = bound - 1;
         (self.challenge_base().as_u32() as usize) & mask
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reference(state: &mut [BabyBear; WIDTH]) {
+        let c = constants();
+        external_linear_layer(state);
+        for (r, round) in c.ext_rc.iter().enumerate() {
+            if r == ROUNDS_F / 2 {
+                for &rc in &c.int_rc {
+                    state[0] = sbox(state[0] + rc);
+                    let sum: BabyBear = state.iter().copied().sum();
+                    for (x, &d) in state.iter_mut().zip(&c.int_diag_m1) {
+                        *x = sum + *x * d;
+                    }
+                }
+            }
+            for (x, &rc) in state.iter_mut().zip(round) {
+                *x = sbox(*x + rc);
+            }
+            external_linear_layer(state);
+        }
+    }
+
+    #[test]
+    fn scalar_matches_field_arithmetic_in_all_lanes() {
+        let mut seed = 19u32;
+        for i in 0..256 {
+            let mut state = std::array::from_fn(|j| match i {
+                0 => BabyBear::ZERO,
+                1 => BabyBear::NEG_ONE,
+                2 => BabyBear::from(j % 2 == 0) * BabyBear::NEG_ONE,
+                _ => {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    BabyBear::new(seed)
+                }
+            });
+            let mut expected = state;
+            reference(&mut expected);
+            poseidon2_permute(&mut state);
+            assert_eq!(state, expected);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn packed_rounds_match_field_arithmetic() {
+        fn check<V: PackedSbox>() {
+            let mut seed = 11u32;
+            let mut rows = [[BabyBear::ZERO; WIDTH]; 16];
+            for _ in 0..32 {
+                for row in &mut rows[1..V::WIDTH - 1] {
+                    for word in row {
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        *word = BabyBear::new(seed);
+                    }
+                }
+                rows[0].fill(BabyBear::ZERO);
+                rows[V::WIDTH - 1].fill(BabyBear::NEG_ONE);
+                let mut state = std::array::from_fn(|i| V::load(&rows.map(|row| row[i])));
+                permute_packed(&mut state, V::splat(BabyBear::ZERO));
+                for row in &mut rows[..V::WIDTH] {
+                    reference(row);
+                }
+                for (i, word) in state.into_iter().enumerate() {
+                    let mut actual = [BabyBear::ZERO; 16];
+                    word.store(&mut actual);
+                    assert_eq!(&actual[..V::WIDTH], &rows.map(|row| row[i])[..V::WIDTH]);
+                }
+            }
+        }
+        if crate::simd::has_avx2() {
+            check::<crate::packed::Packed8>();
+        }
+        if crate::simd::has_avx512() {
+            check::<crate::packed::Packed16>();
+        }
+    }
+
+    #[test]
+    fn byte_sponge_matches_length_tagged_words() {
+        let data: Vec<_> = (0..=255u8).rev().collect();
+        for n in 0..=data.len() {
+            let mut words = vec![BabyBear::from(n)];
+            for chunk in data[..n].chunks(3) {
+                let value = chunk.iter().rev().fold(0u32, |v, &b| v * 256 + b as u32);
+                words.push(BabyBear::new_checked(value));
+            }
+            assert_eq!(poseidon2_hash_bytes(&data[..n]), poseidon2_hash(&words));
+        }
     }
 }

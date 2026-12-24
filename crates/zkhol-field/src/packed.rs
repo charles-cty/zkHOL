@@ -324,6 +324,43 @@ mod x86 {
             )
         }
     }
+    // Process even and odd words separately until the last multiply.
+    // If |a|, |b| <= P and t is the signed low word of -ab/P mod 2^32,
+    // |(ab + tP)/2^32| <= P^2/2^32 + P/2 < P. The next signed multiply
+    // can use that word directly, including when its sign bit is set.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn sbox8(x: __m256i, rc: __m256i) -> __m256i {
+        let p = _mm256_set1_epi32(P as i32);
+        let mu = _mm256_set1_epi32(MONTY_NEG_INV as i32);
+        let mul = |a, b| {
+            let prod = _mm256_mul_epi32(a, b);
+            let t = _mm256_mul_epi32(prod, mu);
+            _mm256_add_epi64(prod, _mm256_mul_epi32(t, p))
+        };
+        let power = |v| {
+            let v2 = _mm256_srli_epi64::<32>(mul(v, v));
+            let v3 = _mm256_srli_epi64::<32>(mul(v2, v));
+            let v4 = _mm256_srli_epi64::<32>(mul(v2, v2));
+            mul(v3, v4)
+        };
+        let centered = _mm256_sub_epi32(_mm256_add_epi32(x, rc), p);
+        let even = power(centered);
+        let odd = power(_mm256_srli_epi64::<32>(centered));
+        let result = _mm256_blend_epi32::<0xaa>(_mm256_srli_epi64::<32>(even), odd);
+        _mm256_min_epu32(result, _mm256_add_epi32(result, p))
+    }
+
+    impl crate::poseidon2::PackedSbox for Packed8 {
+        #[inline(always)]
+        fn add_sbox(self, rc: Self) -> Self {
+            // SAFETY: constructing Packed8 requires AVX2.
+            unsafe { Self(sbox8(self.0, rc.0)) }
+        }
+    }
+
+    impl crate::poseidon2::PackedSbox for Packed16 {}
+
     packed!(
         Packed8,
         __m256i,
