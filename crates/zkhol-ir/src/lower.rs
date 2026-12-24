@@ -1131,6 +1131,13 @@ impl RelationalIrProgram {
         self.dag.evaluate(zeta)
     }
 
+    /// The prover can borrow tables for scheduling while it evaluates the immutable DAG.
+    pub fn proving_inputs(
+        &mut self,
+    ) -> (&PublicStatement, &mut [IrSegment], impl FnOnce(Ext4) -> AstDigestLookup + '_) {
+        (&self.statement, &mut self.segments, |zeta| self.dag.evaluate(zeta))
+    }
+
     pub fn digest_bytes(&self) -> u64 {
         self.dag.digest_bytes()
     }

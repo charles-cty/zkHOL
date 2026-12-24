@@ -2,7 +2,7 @@
 
 The zkHOL prover checks formal proofs in higher-order logic (HOL) and produces transparent STARK proofs that a separate, small verifier can easily check. It accepts native HOL+ scripts (`.holp`) and HOL Light proofs in HOLTrace format (`.50`). We plan to support more HOL family theorem provers in the future, including HOL4 and Isabelle/HOL. The prover runs on the CPU and supports GPU acceleration through CUDA. The standalone verifier runs on a CPU.
 
-zkHOL compiles derivations into typed relational tables. Its native STARK uses BabyBear arithmetic, LogUp and FRI. It proves at most 18 tables regardless of how many segments the prover uses to build the witness.
+zkHOL compiles derivations into typed relational tables. Its native STARK uses BabyBear arithmetic, LogUp and FRI. The prover can [split the rule rows](docs/guides/cpu.md#plan-segments-and-storage) for storage and parallel lookup work. The verifier checks at most 18 table proofs. The step count and the table types determine that limit.
 
 Use `--require-zk` for both proving and verification to select the [zero-knowledge profile](docs/design/zero-knowledge.md). The default public profile can reveal witness data. The ZK profile keeps the statement, step counts, table bounds and CV paths public. The protocol needs independent security review.
 
@@ -44,6 +44,7 @@ The verifier checks the proof against the entire approved statement. With `--den
 | Check inference rules, sorts and definitions | [HOL+ semantics](docs/design/hol-semantics.md) |
 | Inspect table constraints and public inputs | [Algebraic intermediate representation](docs/design/air.md) |
 | Check the hiding protocol and proof size bounds | [Zero knowledge and proof size](docs/design/zero-knowledge.md) |
+| Compare costs for independent segment proofs | [Segment aggregation](docs/design/aggregation.md) |
 | Review assumptions, disclosures and verifier options | [Trust model](docs/design/trust-model.md) |
 
 ## Workspace

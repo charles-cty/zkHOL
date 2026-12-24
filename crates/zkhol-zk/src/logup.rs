@@ -1,7 +1,9 @@
+use crate::recursion::layout::{RuleRows, RuleWindow};
 use rayon::prelude::*;
 use zkhol_backend::ComputeBackend;
 use zkhol_field::{BabyBear as F, Ext4};
 use zkhol_ir::{AstDigestLookup, ChipKind, eval_chip_logup_slots_into};
+use zkhol_store::SsdError;
 
 pub(crate) const BLOCK: usize = 256;
 
@@ -41,6 +43,66 @@ impl ChipAuxTrace {
             }
         }
         cols
+    }
+
+    /// Each task owns a disjoint tile and computes a local exclusive sum.
+    /// The only data shared between tiles are the ordered totals.
+    pub(crate) fn from_segments(
+        rows: &RuleRows<'_>,
+        n: usize,
+        digests: &AstDigestLookup,
+        alpha: Ext4,
+        beta: Ext4,
+        backend: &dyn ComputeBackend,
+        parallel: bool,
+    ) -> Result<Self, SsdError> {
+        let chip = ChipKind::ProofRuleTable;
+        let width = chip.num_aux_cols();
+        let mut cols = vec![vec![F::ZERO; n]; width];
+        let mut windows = rows.windows();
+        let (lanes, _permit) = if parallel { rows.workers() } else { (1, None) };
+        let mut total = Ext4::ZERO;
+        let mut cursor = 0;
+        let scan = |window: &RuleWindow<'_>| {
+            window.with_columns(|main| {
+                Self::from_slices(chip, main, digests, alpha, beta, backend, false, None)
+            })
+        };
+        // A bounded wave keeps at most one output tile per worker. Rayon
+        // preserves the index order when the jobs finish out of order.
+        loop {
+            let wave: Vec<_> = windows.by_ref().take(lanes).collect();
+            if wave.is_empty() {
+                break;
+            }
+            let results = if wave.len() > 1 {
+                wave.par_iter().map(scan).collect::<Result<Vec<_>, _>>()?
+            } else {
+                vec![scan(&wave[0])?]
+            };
+            for (window, mut local) in wave.into_iter().zip(results) {
+                debug_assert_eq!(window.start, cursor);
+                let end = cursor + window.count;
+                for (column, carry) in local.cols[width - 4..].iter_mut().zip(total.0) {
+                    for v in column {
+                        *v += carry;
+                    }
+                }
+                for (dst, column) in cols.iter_mut().zip(local.cols) {
+                    dst[cursor..end].copy_from_slice(&column);
+                }
+                total += local.claimed_sum;
+                cursor = end;
+            }
+        }
+        // Padded rows have zero slot contributions and keep the last prefix.
+        for (column, carry) in cols[width - 4..].iter_mut().zip(total.0) {
+            column[cursor..].fill(carry);
+        }
+        Ok(Self {
+            cols,
+            claimed_sum: total,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]

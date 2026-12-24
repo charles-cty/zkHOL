@@ -4,7 +4,7 @@ Use `--require-zk` on both commands in the [quick start](../../README.md#quick-s
 
 ## Proof domains
 
-The [layout code](../../crates/zkhol-zk/src/recursion/layout.rs) reads the rule rows in step order. It removes padding between lowering segments. A segment cap controls input storage. It has no effect on the number of commitments.
+The [layout code](../../crates/zkhol-zk/src/recursion/layout.rs) maps active rule rows from each lowering segment into a logical domain. It checks that discarded padding is zero. The prover applies each trace mask once per logical column. Each LogUp tile starts with a local sum of zero. The prover adds the preceding totals before it commits to the auxiliary columns. Changing the segment cap preserves the statement, commitment count and challenge order.
 
 The fourfold extension of a BabyBear trace permits at most $2^{25}$ rows per table. The public step count is less than $2^{26}$. The first domain contains the global tables and up to $2^{25}$ rule rows. Only the remaining rule rows can use a second domain. The verifier checks the exact ranges, table order, presence and heights. This permits at most 18 table proofs for the 17 table types.
 

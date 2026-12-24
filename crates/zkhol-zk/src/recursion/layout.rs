@@ -1,18 +1,182 @@
-//! Lowering tiles are local to the prover. A fourfold BabyBear extension
-//! supports 2^25 trace rows. The step limit permits at most two rule domains.
+//! Logical STARK domains borrow physical IR segments. Only the column being
+//! transformed or the LogUp block being scanned needs contiguous storage.
 use super::*;
 use zkhol_ir::IrSegment;
-use zkhol_store::SoaTable;
+use zkhol_store::ssd::BLOCK as TILE;
+use zkhol_store::{SoaTable, SsdError, SsdStreamStore};
 
-pub(super) fn prove(
-    ir: &mut RelationalIrProgram,
-    cfg: &FriConfig,
-    rt: &HeterogeneousRuntime,
-) -> Result<Vec<AggregationTree>, StarkError> {
-    let total = ir.statement.total_proof_steps;
+pub(super) struct Domain<'a> {
+    pub segment_id: usize,
+    pub proof_step_range: (usize, usize),
+    pub tables: Vec<(ChipKind, Table<'a>)>,
+}
+
+pub(super) enum Table<'a> {
+    Single(&'a mut SoaTable),
+    Split(RuleRows<'a>),
+}
+
+pub(crate) enum MainTrace<'a> {
+    Columns(Vec<&'a [BabyBear]>),
+    Split(&'a RuleRows<'a>),
+}
+
+impl MainTrace<'_> {
+    pub fn width(&self) -> usize {
+        match self {
+            Self::Columns(cols) => cols.len(),
+            Self::Split(rows) => rows.parts[0].table.num_cols(),
+        }
+    }
+}
+
+impl Table<'_> {
+    pub fn num_rows(&self) -> usize {
+        match self {
+            Self::Single(t) => t.num_rows(),
+            Self::Split(rows) => rows.height,
+        }
+    }
+
+    pub fn reload_bytes(&self) -> u64 {
+        match self {
+            Self::Single(t) => t.reload_bytes(),
+            Self::Split(_) => 0,
+        }
+    }
+
+    pub fn input(&self) -> Result<MainTrace<'_>, StarkError> {
+        match self {
+            Self::Single(t) => t
+                .all_col_slices()
+                .map(MainTrace::Columns)
+                .ok_or_else(invalid_layout),
+            Self::Split(rows) => Ok(MainTrace::Split(rows)),
+        }
+    }
+}
+
+pub(crate) struct RuleRows<'a> {
+    height: usize,
+    tile: usize,
+    window_count: usize,
+    rt: &'a HeterogeneousRuntime,
+    parts: Vec<Part<'a>>,
+}
+
+struct Part<'a> {
+    table: &'a SoaTable,
+    source: usize,
+    start: usize,
+    end: usize,
+}
+
+impl RuleRows<'_> {
+    pub fn tile(&self) -> usize {
+        self.tile
+    }
+
+    pub fn workers(&self) -> (usize, Option<zkhol_store::Reservation>) {
+        crate::schedule::rule_workers(&self.rt.budget, self.tile, self.window_count)
+    }
+
+    pub fn windows(&self) -> impl Iterator<Item = RuleWindow<'_>> {
+        self.parts.iter().flat_map(move |p| {
+            (p.start..p.end).step_by(TILE).map(move |start| RuleWindow {
+                table: p.table,
+                ssd: &self.rt.ssd,
+                offset: p.source + start - p.start,
+                start,
+                count: (p.end - start).min(TILE),
+            })
+        })
+    }
+
+    /// Read one logical column directly into the interpolation buffer.
+    pub fn read_column(&self, col: usize, dst: &mut [BabyBear]) -> Result<(), SsdError> {
+        for part in &self.parts {
+            part.table.read_col_into(
+                &self.rt.ssd,
+                col,
+                part.source,
+                &mut dst[part.start..part.end],
+            )?;
+        }
+        dst[self.parts.last().unwrap().end..].fill(BabyBear::ZERO);
+        Ok(())
+    }
+}
+
+pub(crate) struct RuleWindow<'a> {
+    table: &'a SoaTable,
+    ssd: &'a SsdStreamStore,
+    offset: usize,
+    pub start: usize,
+    pub count: usize,
+}
+
+impl RuleWindow<'_> {
+    /// Borrow resident columns. Allocate scratch only for spilled columns.
+    pub fn with_columns<T>(&self, scan: impl FnOnce(&[&[BabyBear]]) -> T) -> Result<T, SsdError> {
+        let mut scratch = Vec::new();
+        if self.table.is_spilled() {
+            for j in 0..self.table.num_cols() {
+                let mut values = vec![BabyBear::ZERO; self.count];
+                self.table
+                    .read_col_into(self.ssd, j, self.offset, &mut values)?;
+                scratch.push(values);
+            }
+        }
+        let cols = if scratch.is_empty() {
+            let end = self.offset + self.count;
+            (0..self.table.num_cols())
+                .map(|j| &self.table.col_slice(j).unwrap()[self.offset..end])
+                .collect::<Vec<_>>()
+        } else {
+            scratch.iter().map(Vec::as_slice).collect()
+        };
+        Ok(scan(&cols))
+    }
+}
+
+fn validate_padding(
+    table: &SoaTable,
+    active: usize,
+    ssd: &SsdStreamStore,
+) -> Result<(), StarkError> {
+    if active == table.num_rows() {
+        return Ok(());
+    }
+    let mut buffer = [BabyBear::ZERO; TILE];
+    for col in 0..table.num_cols() {
+        if let Some(values) = table.col_slice(col) {
+            if values[active..].iter().any(|v| !v.is_zero()) {
+                return Err(invalid_layout());
+            }
+        } else {
+            for start in (active..table.num_rows()).step_by(buffer.len()) {
+                let count = buffer.len().min(table.num_rows() - start);
+                table.read_col_into(ssd, col, start, &mut buffer[..count])?;
+                if buffer[..count].iter().any(|v| !v.is_zero()) {
+                    return Err(invalid_layout());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn domains<'a, const LIMIT: usize>(
+    source: &'a mut [IrSegment],
+    total: usize,
+    rt: &'a HeterogeneousRuntime,
+    prepare_split: impl FnOnce(&mut [IrSegment]) -> Result<(), StarkError>,
+) -> Result<Vec<Domain<'a>>, StarkError> {
+    let kind = ChipKind::ProofRuleTable;
+    let width = kind.num_cols();
     let mut cursor = 0;
-    let mut rules = Vec::new();
-    for (id, seg) in ir.segments.iter().enumerate() {
+    let mut aligned = true;
+    for (id, seg) in source.iter().enumerate() {
         let (start, end) = seg.proof_step_range;
         if id != seg.segment_id
             || start != cursor
@@ -27,100 +191,96 @@ pub(super) fn prove(
         {
             return Err(invalid_layout());
         }
-        let mut tables = seg
+        let (_, table) = seg
             .tables
             .iter()
-            .enumerate()
-            .filter(|(_, (k, _))| *k == ChipKind::ProofRuleTable);
-        let (slot, (_, table)) = tables.next().ok_or_else(invalid_layout)?;
-        if tables.next().is_some()
-            || table.num_rows() != (end - start).max(8).next_power_of_two()
-            || table.num_cols() != ChipKind::ProofRuleTable.num_cols()
+            .find(|(k, _)| *k == kind)
+            .ok_or_else(invalid_layout)?;
+        if table.num_rows() != (end - start).max(8).next_power_of_two() || table.num_cols() != width
         {
             return Err(invalid_layout());
         }
-        rules.push(slot);
+        aligned &= end == (start + LIMIT).min(total);
         cursor = end;
     }
-    if cursor != total || rules.is_empty() {
+    if cursor != total || source.is_empty() {
         return Err(invalid_layout());
     }
-    if ir.segments.iter().all(|seg| {
-        seg.proof_step_range
-            == (
-                seg.segment_id * MAX_RULE_ROWS,
-                ((seg.segment_id + 1) * MAX_RULE_ROWS).min(total),
-            )
-    }) {
-        return cpu::prove(ir, cfg, rt);
-    }
-    let kind = ChipKind::ProofRuleTable;
-    let mut groups = Vec::new();
-    for start in (0..total).step_by(MAX_RULE_ROWS) {
-        let end = (start + MAX_RULE_ROWS).min(total);
-        let table = SoaTable::try_new(
-            kind.name(),
-            kind.col_names(),
-            end - start,
-            rt.budget.clone(),
-        )?;
-        groups.push(IrSegment {
-            segment_id: groups.len(),
-            proof_step_range: (start, end),
-            tables: vec![(kind, table)],
-        });
+    if aligned {
+        return Ok(source
+            .iter_mut()
+            .map(|seg| Domain {
+                segment_id: seg.segment_id,
+                proof_step_range: seg.proof_step_range,
+                tables: seg
+                    .tables
+                    .iter_mut()
+                    .map(|(chip, t)| (*chip, Table::Single(t)))
+                    .collect(),
+            })
+            .collect());
     }
 
-    // Copy only the active prefix. A spilled input is read in bounded tiles.
-    let mut row = vec![BabyBear::ZERO; kind.num_cols()];
-    let tile = 1024.min(
-        ir.segments
-            .iter()
-            .map(|s| s.proof_step_range.1 - s.proof_step_range.0)
-            .max()
-            .unwrap()
-            .max(8)
-            .next_power_of_two(),
-    );
-    let _scratch = rt
-        .budget
-        .try_reserve((tile * kind.num_cols() * 4) as u64, "rule input tiles")?;
-    for (seg, &slot) in ir.segments.iter().zip(&rules) {
-        let (start, end) = seg.proof_step_range;
-        let mut invalid = false;
-        seg.tables[slot]
-            .1
-            .stream_row_tiles(Some(&rt.ssd), tile, |offset, cols| {
-                for i in 0..cols[0].len() {
-                    let index = start + offset + i;
-                    if index >= end {
-                        invalid |= cols.iter().any(|col| !col[i].is_zero());
-                        continue;
-                    }
-                    for (out, col) in row.iter_mut().zip(cols) {
-                        *out = col[i];
-                    }
-                    groups[index / MAX_RULE_ROWS].tables[0].1.push_row(&row);
-                }
-            })?;
-        if invalid {
-            return Err(invalid_layout());
+    prepare_split(source)?;
+    let mut global = Vec::new();
+    let mut groups: Vec<_> = (0..total)
+        .step_by(LIMIT)
+        .map(|start| {
+            let end = (start + LIMIT).min(total);
+            RuleRows {
+                rt,
+                window_count: 0,
+                height: (end - start).max(8).next_power_of_two(),
+                tile: 0,
+                parts: Vec::new(),
+            }
+        })
+        .collect();
+    let mut slot = 0;
+    for seg in source {
+        for (chip, table) in &mut seg.tables {
+            if *chip != kind {
+                global.push((*chip, Table::Single(table)));
+                continue;
+            }
+            if seg.segment_id == 0 {
+                slot = global.len();
+            }
+            let (start, end) = seg.proof_step_range;
+            validate_padding(table, end - start, &rt.ssd)?;
+            let mut row = start;
+            while row < end {
+                let id = row / LIMIT;
+                let base = id * LIMIT;
+                let stop = end.min(base + LIMIT);
+                let group = &mut groups[id];
+                group.window_count += (stop - row).div_ceil(TILE);
+                group.tile = group.tile.max((stop - row).min(TILE));
+                group.parts.push(Part {
+                    table,
+                    source: row - start,
+                    start: row - base,
+                    end: stop - base,
+                });
+                row = stop;
+            }
         }
     }
-    drop(_scratch);
-    for group in &mut groups {
-        group.tables[0].1.try_pad(8)?;
-    }
-    // Borrow the global tables without duplicating them. Restore the original
-    // IR layout even if proving or a budget reservation fails.
-    let slot = rules[0];
-    let joined = groups[0].tables.pop().unwrap();
-    groups[0].tables = std::mem::take(&mut ir.segments[0].tables);
-    let original = std::mem::replace(&mut groups[0].tables[slot], joined);
-    std::mem::swap(&mut ir.segments, &mut groups);
-    let result = cpu::prove(ir, cfg, rt);
-    std::mem::swap(&mut ir.segments, &mut groups);
-    groups[0].tables[slot] = original;
-    ir.segments[0].tables = std::mem::take(&mut groups[0].tables);
-    result
+    Ok(groups
+        .into_iter()
+        .enumerate()
+        .map(|(id, rows)| {
+            let mut tables = std::mem::take(&mut global);
+            tables.insert(if id == 0 { slot } else { 0 }, (kind, Table::Split(rows)));
+            let start = id * LIMIT;
+            Domain {
+                segment_id: id,
+                proof_step_range: (start, (start + LIMIT).min(total)),
+                tables,
+            }
+        })
+        .collect())
 }
+
+#[cfg(test)]
+mod tests;

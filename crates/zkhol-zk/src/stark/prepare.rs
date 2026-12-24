@@ -1,4 +1,5 @@
 use super::Mask;
+use crate::recursion::layout::MainTrace;
 use std::sync::Arc;
 use zkhol_store::{SpilledMatrix, SsdError, SsdStreamStore};
 
@@ -29,14 +30,34 @@ impl Plans {
         }
     }
 
-    fn interpolate(&self, src: &[F], index: usize, seed: Option<[u8; 32]>) -> Vec<F> {
-        let mut coeffs = if src.len() == self.n.n {
-            self.n.inverse_column_from_slice(src)
-        } else {
-            let mut padded = src.to_vec();
-            padded.resize(self.n.n, F::ZERO);
-            self.n.inverse_column(&mut padded);
-            padded
+    fn main_column(
+        &self,
+        input: &MainTrace<'_>,
+        index: usize,
+        seed: Option<[u8; 32]>,
+        device_inverse: bool,
+    ) -> Result<Vec<F>, SsdError> {
+        let mut coeffs = match input {
+            MainTrace::Columns(cols) if cols[index].len() == self.n.n => {
+                if device_inverse {
+                    return Ok(cols[index].to_vec());
+                }
+                self.n.inverse_column_from_slice(cols[index])
+            }
+            _ => {
+                let mut values = vec![F::ZERO; self.n.n];
+                match input {
+                    MainTrace::Columns(cols) => {
+                        values[..cols[index].len()].copy_from_slice(cols[index])
+                    }
+                    MainTrace::Split(rows) => rows.read_column(index, &mut values)?,
+                }
+                if device_inverse {
+                    return Ok(values);
+                }
+                self.n.inverse_column(&mut values);
+                values
+            }
         };
         if let Some(seed) = seed {
             Mask {
@@ -45,7 +66,7 @@ impl Plans {
             }
             .apply(index, &mut coeffs);
         }
-        coeffs
+        Ok(coeffs)
     }
 
     pub fn extend(&self, cols: &[Vec<F>]) -> Vec<Vec<F>> {
@@ -63,28 +84,26 @@ impl Plans {
         }
     }
 
-    /// Compute only the Merkle root of the main LDE matrix using bounded in-memory
-    /// column streaming (`RowHashState`) with zero SSD I/O and no retained coefficients
-    /// or full Merkle tree.
-    pub fn commit_root_only(
+    /// Keep one bounded batch of output columns for hashing or disk storage.
+    fn extend_batch(
         &self,
-        cols: &[&[F]],
-        seed: Option<[u8; 32]>,
-        max_batch_cols: usize,
+        cols: &mut [Vec<F>],
+        interpolate: bool,
         backend: &dyn ComputeBackend,
-    ) -> Digest {
-        if seed.is_none()
-            && let Some(root) = backend.try_root(cols, &self.n, &self.lde, &self.powers)
+    ) -> Vec<Vec<F>> {
+        let powers = &self.powers[..cols[0].len()];
+        if let Some(extended) =
+            backend.try_extend(cols, interpolate.then_some(&self.n), &self.lde, powers)
         {
-            return root;
+            return extended;
         }
-        let lde_n = self.lde.n;
-        let batch_cols = max_batch_cols.clamp(1, 8);
-        let mut hasher = RowHashState::new(lde_n, cols.len());
-        let transform_one = |src: &&[F], index, parallel_inner: bool| {
-            let coeffs = self.interpolate(src, index, seed);
-            let mut out = vec![F::ZERO; lde_n];
-            zkhol_field::simd::mul_slice(&mut out[..coeffs.len()], &coeffs, &self.powers);
+        let parallel_inner = cols.len() == 1 || self.n.n < 64;
+        let transform = |c: &mut Vec<F>| {
+            if interpolate {
+                self.n.inverse_column(c);
+            }
+            let mut out = vec![F::ZERO; self.lde.n];
+            zkhol_field::simd::mul_slice(&mut out[..c.len()], c, powers);
             if parallel_inner {
                 self.lde.forward(&mut out);
             } else {
@@ -92,23 +111,47 @@ impl Plans {
             }
             out
         };
-        for (batch, chunk) in cols.chunks(batch_cols).enumerate() {
-            let start = batch * batch_cols;
-            if chunk.len() > 1 && self.n.n >= 64 {
-                let batch: Vec<Vec<F>> = chunk
-                    .par_iter()
-                    .enumerate()
-                    .map(|(i, c)| transform_one(c, start + i, false))
-                    .collect();
-                hasher.absorb_columns(&batch);
-            } else {
-                for (i, c) in chunk.iter().enumerate() {
-                    let col = transform_one(c, start + i, true);
-                    hasher.absorb_column(&col);
-                }
-            }
+        if parallel_inner {
+            cols.iter_mut().map(transform).collect()
+        } else {
+            cols.par_iter_mut().map(transform).collect()
         }
-        hasher.finish_root()
+    }
+
+    /// Compute only the Merkle root of the main LDE matrix using bounded in-memory
+    /// column streaming (`RowHashState`) with no LDE writes, retained coefficients
+    /// or full Merkle tree.
+    pub fn commit_root_only(
+        &self,
+        input: &MainTrace<'_>,
+        seed: Option<[u8; 32]>,
+        max_batch_cols: usize,
+        backend: &dyn ComputeBackend,
+    ) -> Result<Digest, SsdError> {
+        if seed.is_none()
+            && let MainTrace::Columns(cols) = input
+            && let Some(root) = backend.try_root(cols, &self.n, &self.lde, &self.powers)
+        {
+            return Ok(root);
+        }
+        let width = input.width();
+        let batch_cols = max_batch_cols.clamp(1, 4);
+        let mut hasher = RowHashState::new(self.lde.n, width);
+        let device_inverse = seed.is_none() && backend.gpu_available(self.n.n);
+        let column = |i| self.main_column(input, i, seed, device_inverse);
+        for start in (0..width).step_by(batch_cols) {
+            let indices = start..(start + batch_cols).min(width);
+            let mut batch: Vec<_> = if indices.len() > 1 && self.n.n >= 64 {
+                indices
+                    .into_par_iter()
+                    .map(column)
+                    .collect::<Result<_, _>>()?
+            } else {
+                indices.map(column).collect::<Result<_, _>>()?
+            };
+            hasher.absorb_columns(&self.extend_batch(&mut batch, device_inverse, backend));
+        }
+        Ok(hasher.finish_root())
     }
 
     pub fn encode(
@@ -121,34 +164,27 @@ impl Plans {
         self.prepare(coeffs, false, backend, ssd, stream_batch_cols)
     }
 
-    /// Commit directly from borrowed evaluation slices, fusing the initial copy
-    /// and bit-reversal permutation on CPU.
-    pub fn commit_slices(
+    /// Interpolate each input directly into its coefficient buffer.
+    pub fn commit_main(
         &self,
-        eval_slices: &[&[F]],
+        input: &MainTrace<'_>,
         seed: Option<[u8; 32]>,
         backend: &dyn ComputeBackend,
         ssd: Option<&Arc<SsdStreamStore>>,
         stream_batch_cols: usize,
     ) -> Result<Commitment, SsdError> {
-        if seed.is_none() && backend.gpu_available(self.n.n) {
-            let owned = eval_slices.iter().map(|c| c.to_vec()).collect();
-            return self.prepare(owned, true, backend, ssd, stream_batch_cols);
-        }
-        let coeffs: Vec<Vec<F>> = if self.n.n >= 256 {
-            eval_slices
-                .par_iter()
-                .enumerate()
-                .map(|(i, c)| self.interpolate(c, i, seed))
-                .collect()
+        let device_inverse = seed.is_none() && backend.gpu_available(self.n.n);
+        let column = |i| self.main_column(input, i, seed, device_inverse);
+        let indices = 0..input.width();
+        let coeffs = if self.n.n >= 256 {
+            indices
+                .into_par_iter()
+                .map(column)
+                .collect::<Result<_, _>>()?
         } else {
-            eval_slices
-                .iter()
-                .enumerate()
-                .map(|(i, c)| self.interpolate(c, i, seed))
-                .collect()
+            indices.map(column).collect::<Result<_, _>>()?
         };
-        self.prepare(coeffs, false, backend, ssd, stream_batch_cols)
+        self.prepare(coeffs, device_inverse, backend, ssd, stream_batch_cols)
     }
 
     fn prepare(
@@ -193,44 +229,12 @@ impl Plans {
             let mut writer = store.create_matrix("lde", coeffs.len(), n)?;
             let mut hasher = RowHashState::new(n, coeffs.len());
             let batch_cols = stream_batch_cols.clamp(1, 8);
-            let extend_col = |c: &Vec<F>, parallel_inner: bool| {
-                assert!(c.len() <= n);
-                let mut col = vec![F::ZERO; n];
-                zkhol_field::simd::mul_slice(&mut col[..c.len()], c, &self.powers[..c.len()]);
-                if parallel_inner {
-                    self.lde.forward(&mut col);
-                } else {
-                    self.lde.forward_column(&mut col);
-                }
-                col
-            };
             for chunk in coeffs.chunks_mut(batch_cols) {
-                if let Some(cols) =
-                    backend.try_extend(chunk, interpolate.then_some(&self.n), &self.lde, powers)
-                {
-                    for col in &cols {
-                        writer.push_column(col)?;
-                    }
-                    hasher.absorb_columns(&cols);
-                    continue;
+                let cols = self.extend_batch(chunk, interpolate, backend);
+                for col in &cols {
+                    writer.push_column(col)?;
                 }
-                if interpolate {
-                    chunk.par_iter_mut().for_each(invert);
-                }
-                if chunk.len() > 1 && self.n.n >= 64 {
-                    let cols: Vec<Vec<F>> =
-                        chunk.par_iter().map(|c| extend_col(c, false)).collect();
-                    for col in &cols {
-                        writer.push_column(col)?;
-                    }
-                    hasher.absorb_columns(&cols);
-                } else {
-                    for c in chunk {
-                        let col = extend_col(c, true);
-                        writer.push_column(&col)?;
-                        hasher.absorb_column(&col);
-                    }
-                }
+                hasher.absorb_columns(&cols);
             }
             let matrix = Matrix::File(writer.finish()?);
             let mut leaves = vec![zkhol_field::ZERO_DIGEST; n];
@@ -279,7 +283,7 @@ pub(crate) struct Commitment {
     pub tree: MerkleTree,
 }
 
-pub(crate) const TILE: usize = 4096;
+pub(crate) use zkhol_store::ssd::BLOCK as TILE;
 
 pub(crate) enum Matrix {
     Memory(Vec<Vec<F>>),

@@ -63,10 +63,27 @@ mod tests {
 
         let ram_before_spill = budget.live_ram_bytes();
         assert!(ram_before_spill > 0);
+        let check_ranges = |table: &SoaTable| {
+            let mut buf = [BabyBear::ZERO; 3];
+            table.read_col_into(&ssd, 0, 198, &mut buf).unwrap();
+            assert_eq!(
+                buf,
+                [BabyBear::new(198), BabyBear::new(199), BabyBear::ZERO]
+            );
+            table.read_col_into(&ssd, 2, 256, &mut []).unwrap();
+            for (col, start) in [(3, 0), (2, 254), (0, usize::MAX)] {
+                assert!(matches!(
+                    table.read_col_into(&ssd, col, start, &mut buf),
+                    Err(SsdError::InvalidColumn)
+                ));
+            }
+        };
+        check_ranges(&table);
 
         // Spill to SSD Tier-2
         let freed = table.spill_to_ssd(&ssd).unwrap();
         assert!(freed > 0);
+        check_ranges(&table);
         assert!(table.is_spilled());
         assert_eq!(budget.live_ram_bytes(), 0);
 
@@ -75,13 +92,13 @@ mod tests {
         table
             .stream_row_tiles(Some(&ssd), 37, |offset, cols| {
                 assert_eq!(cols.len(), 3);
-                for j in 0..cols[0].len() {
+                for (j, &value) in cols[0].iter().enumerate() {
                     let row_i = offset + j;
                     if row_i < 200 {
-                        assert_eq!(cols[0][j], BabyBear::new(row_i as u32));
+                        assert_eq!(value, BabyBear::new(row_i as u32));
                         assert_eq!(cols[1][j], BabyBear::new(row_i as u32 * 3 + 1));
                     } else {
-                        assert_eq!(cols[0][j], BabyBear::ZERO);
+                        assert_eq!(value, BabyBear::ZERO);
                     }
                     seen += 1;
                 }

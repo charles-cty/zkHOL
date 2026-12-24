@@ -24,11 +24,11 @@ use crate::air::{ConstraintFolder, NUM_QUOTIENT_CHUNKS, eval_chip_full_air};
 #[cfg(feature = "prover")]
 use crate::fri::fri_prove;
 use crate::fri::{FriConfig, FriProof, fri_verify};
-#[cfg(feature = "prover")]
-use crate::logup::ChipAuxTrace;
 use crate::merkle::MerkleProof;
 #[cfg(feature = "prover")]
 use crate::merkle::MerkleTree;
+#[cfg(feature = "prover")]
+use crate::{logup::ChipAuxTrace, recursion::layout::MainTrace};
 #[cfg(feature = "prover")]
 use coset::{Challenges, Coset, Deep};
 #[cfg(feature = "prover")]
@@ -174,7 +174,7 @@ pub fn prove_chip_stark(
     let mask_seed = fri_cfg.zero_knowledge.then(random_mask_seed).transpose()?;
     prove_prepared(
         chip,
-        &slices,
+        &MainTrace::Columns(slices),
         digests,
         zeta,
         alpha,
@@ -196,7 +196,7 @@ pub fn prove_chip_stark(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prove_prepared(
     chip: ChipKind,
-    main_cols: &[&[BabyBear]],
+    input: &MainTrace<'_>,
     digests: &AstDigestLookup,
     zeta: Ext4,
     alpha: Ext4,
@@ -214,7 +214,7 @@ pub(crate) fn prove_prepared(
 ) -> Result<ChipStarkProof, StarkError> {
     let result = prove_attempt(
         chip,
-        main_cols,
+        input,
         digests,
         zeta,
         alpha,
@@ -243,7 +243,7 @@ pub(crate) fn prove_prepared(
     }
     prove_attempt(
         chip,
-        main_cols,
+        input,
         digests,
         zeta,
         alpha,
@@ -265,7 +265,7 @@ pub(crate) fn prove_prepared(
 #[allow(clippy::too_many_arguments)]
 fn prove_attempt(
     chip: ChipKind,
-    main_cols: &[&[BabyBear]],
+    input: &MainTrace<'_>,
     digests: &AstDigestLookup,
     zeta: Ext4,
     alpha: Ext4,
@@ -294,14 +294,16 @@ fn prove_attempt(
             *t = now;
         }
     };
-    let num_main_cols = main_cols.len();
+    let num_main_cols = input.width();
     assert_eq!(num_main_cols, chip.num_cols());
     let num_aux_cols = chip.num_aux_cols();
     let domain_size = plans.n.n;
     let padded;
     let slices;
-    let main_cols = if main_cols[0].len() < domain_size {
-        padded = main_cols
+    let input = if let MainTrace::Columns(cols) = input
+        && cols[0].len() < domain_size
+    {
+        padded = cols
             .iter()
             .map(|column| {
                 let mut col = column.to_vec();
@@ -309,10 +311,10 @@ fn prove_attempt(
                 col
             })
             .collect::<Vec<_>>();
-        slices = padded.iter().map(Vec::as_slice).collect::<Vec<_>>();
-        &slices[..]
+        slices = MainTrace::Columns(padded.iter().map(Vec::as_slice).collect());
+        &slices
     } else {
-        main_cols
+        input
     };
     let mask_seed = oracle.map(|v| v.secret.seed);
     if mask_seed.is_some() != fri_cfg.zero_knowledge {
@@ -340,8 +342,8 @@ fn prove_attempt(
     };
     let mut main = match prepared {
         Some(data) => data,
-        None => Prepared::Host(plans.commit_slices(
-            main_cols,
+        None => Prepared::Host(plans.commit_main(
+            input,
             mask_seed,
             backend,
             ssd_main,
@@ -373,7 +375,8 @@ fn prove_attempt(
         Device(zkhol_backend::engine::ResidentAux),
     }
     let mut prefetched = prefetched;
-    let fused = if stream_mode == StreamMode::None
+    let fused = if let MainTrace::Columns(main_cols) = input
+        && stream_mode == StreamMode::None
         && domain_size >= 2048
         && backend.gpu_available(domain_size)
     {
@@ -412,9 +415,20 @@ fn prove_attempt(
         if device_main.is_some() {
             return Err(StarkError::AuxUnavailable);
         }
-        let aux = ChipAuxTrace::from_slices(
-            chip, main_cols, digests, alpha, beta, backend, parallel, prefetched,
-        );
+        let aux = match input {
+            MainTrace::Columns(main_cols) => ChipAuxTrace::from_slices(
+                chip, main_cols, digests, alpha, beta, backend, parallel, prefetched,
+            ),
+            MainTrace::Split(rows) => ChipAuxTrace::from_segments(
+                rows,
+                domain_size,
+                digests,
+                alpha,
+                beta,
+                backend,
+                parallel,
+            )?,
+        };
         phase("logup");
         assert_eq!(aux.cols.len(), num_aux_cols);
         let Commitment { coeffs, lde, tree } =
@@ -1185,7 +1199,7 @@ fn check_spilled_proofs(rt: &zkhol_backend::HeterogeneousRuntime, zero_knowledge
         let slices: Vec<_> = cols.iter().map(Vec::as_slice).collect();
         prove_prepared(
             chip,
-            &slices,
+            &MainTrace::Columns(slices),
             &digests,
             zeta,
             alpha,
@@ -1288,7 +1302,7 @@ fn check_cuda_main(zero_knowledge: bool) {
         let input: Vec<_> = cols.iter().map(Vec::as_slice).collect();
         prove_prepared(
             chip,
-            &input,
+            &MainTrace::Columns(input),
             &digests,
             zeta,
             alpha,

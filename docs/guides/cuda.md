@@ -72,6 +72,8 @@ For masked resident commitments, the host generates the random coefficients. The
 
 The GPU retains the trace for LogUp, extended columns for AIR and DEEP, coefficients for openings and the Merkle tree for query extraction. A generation ID identifies each cached region. An overlapping write invalidates that generation. A new pool invalidates all generations.
 
+The fused main and auxiliary path requires a contiguous input table of the domain height. For a rule domain that spans multiple input segments, the host reads columns into transform buffers and schedules separate LogUp tiles. CUDA can process eligible tiles and column batches. The host combines tile totals in step order. The AIR, DEEP and FRI stages use the same logical domain for both layouts.
+
 For tables stored on disk, the host supplies batches of columns and windows of rows. The GPU can transform the batches and evaluate AIR and DEEP on each window. The last AIR window includes the first transition rows.
 
 ### Quotient and FRI

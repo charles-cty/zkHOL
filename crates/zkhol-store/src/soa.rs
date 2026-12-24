@@ -116,7 +116,7 @@ impl AlignedColumn {
 
     #[inline]
     pub fn is_64byte_aligned(&self) -> bool {
-        self.blocks.is_empty() || (self.blocks.as_ptr() as usize) % 64 == 0
+        self.blocks.is_empty() || (self.blocks.as_ptr() as usize).is_multiple_of(64)
     }
 }
 
@@ -357,6 +357,27 @@ impl SoaTable {
         match &self.columns[col_idx] {
             ColumnResidency::InRam(c) => Some(c.as_slice()),
             ColumnResidency::Spilled(_) => None,
+        }
+    }
+
+    /// Read a column range into the caller's buffer without reloading a table.
+    pub fn read_col_into(
+        &self,
+        ssd: &SsdStreamStore,
+        col: usize,
+        start: usize,
+        dst: &mut [BabyBear],
+    ) -> Result<(), SsdError> {
+        let end = start
+            .checked_add(dst.len())
+            .filter(|&v| v <= self.num_rows)
+            .ok_or(SsdError::InvalidColumn)?;
+        match self.columns.get(col).ok_or(SsdError::InvalidColumn)? {
+            ColumnResidency::InRam(src) => {
+                dst.copy_from_slice(&src.as_slice()[start..end]);
+                Ok(())
+            }
+            ColumnResidency::Spilled(handle) => ssd.read_into(handle, start, dst),
         }
     }
 

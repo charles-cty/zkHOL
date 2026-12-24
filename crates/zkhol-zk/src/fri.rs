@@ -17,7 +17,12 @@ pub struct FriConfig {
 }
 
 impl FriConfig {
-    pub(crate) fn trace_rows(&self, rows: usize) -> usize {
+    /// Apply the minimum height to a row count. The caller rounds up to a power of two.
+    ///
+    /// # Panics
+    /// Panics for an unsupported configuration.
+    pub fn trace_rows(&self, rows: usize) -> usize {
+        assert!(self.supported());
         // Main and next-row values at q coset points, two quartic OOD
         // evaluations, and eight extra coefficients for hidden leaves.
         rows.max(if self.zero_knowledge {
@@ -37,8 +42,8 @@ impl FriConfig {
         transcript.absorb_u64(self.zero_knowledge as u64);
     }
 
-    // With masking, fold a bound of 5n/4 to five coefficients on 16 points.
-    fn tail(&self) -> (usize, usize) {
+    /// With masking, fold a bound of 5n/4 to five coefficients on 16 points.
+    pub fn tail(&self) -> (usize, usize) {
         if self.zero_knowledge { (16, 5) } else { (4, 1) }
     }
 

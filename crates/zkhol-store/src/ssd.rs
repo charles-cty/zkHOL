@@ -8,7 +8,8 @@ use tempfile::TempDir;
 use thiserror::Error;
 use zkhol_field::BabyBear;
 
-const BLOCK: usize = 4096;
+/// Number of field elements covered by one checksum.
+pub const BLOCK: usize = 4096;
 
 fn memory_backed(path: &Path) -> bool {
     let Ok(mounts) = std::fs::read_to_string("/proc/self/mountinfo") else {

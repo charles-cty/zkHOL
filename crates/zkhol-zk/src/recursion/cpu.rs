@@ -1,6 +1,7 @@
+use super::layout::{Domain, MainTrace, Table};
 use super::*;
 use crate::{
-    schedule::Cost,
+    schedule::{Cost, split_proof_bytes},
     stark::{
         Commitment, Mask, Oracle, Plans, Prepared, Secrets, StreamMode, prove_prepared,
         random_mask_seed,
@@ -8,9 +9,9 @@ use crate::{
 };
 use rayon::prelude::*;
 use std::{collections::BTreeMap, sync::Arc};
-use zkhol_store::{MemoryPressure, Reservation, SoaTable};
+use zkhol_store::{MemoryPressure, Reservation};
 
-type Task<'a> = (usize, ChipKind, &'a mut SoaTable, &'a mut Entry);
+type Task<'a, 'b> = (usize, ChipKind, &'a mut Table<'b>, &'a mut Entry);
 type Admission = (Arc<Plans>, Reservation, StreamMode, usize);
 type PlanCache = BTreeMap<usize, (Arc<Plans>, Reservation)>;
 
@@ -101,7 +102,7 @@ fn evict_for(
 }
 
 fn evict_tasks_for(
-    tasks: &mut [Task<'_>],
+    tasks: &mut [Task<'_, '_>],
     plans: &mut PlanCache,
     rt: &HeterogeneousRuntime,
     need: u64,
@@ -134,6 +135,18 @@ fn evict_tasks_for(
     }
 }
 
+fn table_cost(
+    table: &Table<'_>,
+    chip: ChipKind,
+    n: usize,
+    cfg: &FriConfig,
+) -> Result<Cost, StarkError> {
+    match table {
+        Table::Single(_) => Cost::new(chip, n, cfg),
+        Table::Split(rows) => Cost::split_rules(n, rows.tile(), cfg),
+    }
+}
+
 struct Commitments {
     entries: Vec<Option<Entry>>,
     plans: PlanCache,
@@ -141,7 +154,7 @@ struct Commitments {
 }
 
 fn commit_tables(
-    segments: &mut [zkhol_ir::IrSegment],
+    segments: &mut [Domain<'_>],
     cfg: &FriConfig,
     rt: &HeterogeneousRuntime,
     digest_bytes: u64,
@@ -156,8 +169,8 @@ fn commit_tables(
     for seg in segments.iter() {
         for (chip, table) in &seg.tables {
             let n = cfg.trace_rows(table.num_rows());
-            let cost = Cost::new(*chip, n, cfg)?;
-            let required = cost.workspace.min(cost.aux_streamed).min(cost.streamed);
+            let cost = table_cost(table, *chip, n, cfg)?;
+            let required = cost.minimum_workspace();
             if required > rt.budget.max_ram_bytes() {
                 return Err(zkhol_store::BudgetError {
                     phase: format!("{} workspace ({} padded rows)", chip.name(), n),
@@ -172,7 +185,10 @@ fn commit_tables(
         let tables: Vec<_> = segments
             .iter()
             .flat_map(|seg| &seg.tables)
-            .map(|(chip, table)| (*chip, cfg.trace_rows(table.num_rows())))
+            .filter_map(|(chip, table)| match table {
+                Table::Single(t) => Some((*chip, cfg.trace_rows(t.num_rows()))),
+                Table::Split(_) => None,
+            })
             .collect();
         rt.backend.plan_main(&tables, cfg.zero_knowledge)
     } else {
@@ -184,19 +200,23 @@ fn commit_tables(
     // streaming root path so we never write and immediately delete LDE files.
     for seg in segments {
         for (chip, tbl) in &mut seg.tables {
-            let slot = slots.next().flatten();
-            let was_spilled = tbl.is_spilled();
-            if was_spilled {
-                let need = tbl.reload_bytes() + largest;
-                evict_for(&mut entries, &mut plans, rt, need, None);
-                tbl.reload_from_ssd(&rt.ssd)?;
-            }
-            if !tbl.col_slice(0).unwrap().iter().any(|x| !x.is_zero()) {
-                entries.push(None);
-                continue;
+            let mut slot = None;
+            let mut was_spilled = false;
+            if let Table::Single(table) = tbl {
+                slot = slots.next().flatten();
+                was_spilled = table.is_spilled();
+                if was_spilled {
+                    let need = table.reload_bytes() + largest;
+                    evict_for(&mut entries, &mut plans, rt, need, None);
+                    table.reload_from_ssd(&rt.ssd)?;
+                }
+                if !table.col_slice(0).unwrap().iter().any(|x| !x.is_zero()) {
+                    entries.push(None);
+                    continue;
+                }
             }
             let n = cfg.trace_rows(tbl.num_rows());
-            let cost = Cost::new(*chip, n, cfg)?;
+            let cost = table_cost(tbl, *chip, n, cfg)?;
             largest = largest.max(cost.workspace);
             let plan_need = if plans.contains_key(&n) { 0 } else { cost.plan };
             let min_need = cost.root_only + cost.proof + plan_need + digest_bytes;
@@ -210,9 +230,12 @@ fn commit_tables(
                     MemoryPressure::Normal | MemoryPressure::LimitCache
                 )
                 && rt.budget.available() >= cost.main + largest + digest_bytes;
-            let cols = tbl.all_col_slices().unwrap();
+            let input = tbl.input()?;
             let mask_seed = cfg.zero_knowledge.then(random_mask_seed).transpose()?;
             let device = slot.and_then(|slot| {
+                let MainTrace::Columns(cols) = &input else {
+                    return None;
+                };
                 let _permit = if mask_seed.is_some() {
                     Some(
                         rt.budget
@@ -230,7 +253,7 @@ fn commit_tables(
                     .matrix(n, chip.num_cols())
                 });
                 rt.backend
-                    .try_commit_main(slot, &cols, &p.n, &p.lde, &p.powers, mask.as_deref())
+                    .try_commit_main(slot, cols, &p.n, &p.lde, &p.powers, mask.as_deref())
             });
             let (root, cached) = if let Some(main) = &device {
                 (main.root, None)
@@ -238,7 +261,7 @@ fn commit_tables(
                 match rt.budget.try_reserve(cost.main, chip.name()) {
                     Ok(permit) => {
                         let main =
-                            p.commit_slices(&cols, mask_seed, rt.backend.as_ref(), None, 1)?;
+                            p.commit_main(&input, mask_seed, rt.backend.as_ref(), None, 1)?;
                         let root = main.tree.root();
                         let keep = matches!(
                             rt.budget.pressure(),
@@ -250,7 +273,7 @@ fn commit_tables(
                         let _permit = rt.budget.try_reserve(cost.root_only, chip.name())?;
                         let batch = stream_batch_cols(rt.budget.pressure());
                         (
-                            p.commit_root_only(&cols, mask_seed, batch, rt.backend.as_ref()),
+                            p.commit_root_only(&input, mask_seed, batch, rt.backend.as_ref())?,
                             None,
                         )
                     }
@@ -259,7 +282,7 @@ fn commit_tables(
                 let batch = stream_batch_cols(pressure);
                 let _permit = rt.budget.try_reserve(cost.root_only, chip.name())?;
                 (
-                    p.commit_root_only(&cols, mask_seed, batch, rt.backend.as_ref()),
+                    p.commit_root_only(&input, mask_seed, batch, rt.backend.as_ref())?,
                     None,
                 )
             };
@@ -284,14 +307,15 @@ fn commit_tables(
                     Some(n),
                 );
             }
-            if was_spilled
-                || rt.budget.available() < largest + digest_bytes
-                || matches!(
-                    rt.budget.pressure(),
-                    MemoryPressure::HardSpill | MemoryPressure::Critical
-                )
+            if let Table::Single(table) = tbl
+                && (was_spilled
+                    || rt.budget.available() < largest + digest_bytes
+                    || matches!(
+                        rt.budget.pressure(),
+                        MemoryPressure::HardSpill | MemoryPressure::Critical
+                    ))
             {
-                tbl.spill_to_ssd(&rt.ssd)?;
+                table.spill_to_ssd(&rt.ssd)?;
             }
         }
     }
@@ -321,6 +345,34 @@ fn commit_tables(
     })
 }
 
+/// Make room before borrowing the split input. The first segment owns
+/// the global tables, so release later rule segments first.
+fn spill_rule_inputs(
+    source: &mut [zkhol_ir::IrSegment],
+    public: &PublicStatement,
+    digest_bytes: u64,
+    cfg: &FriConfig,
+    rt: &HeterogeneousRuntime,
+) -> Result<(), StarkError> {
+    let cap = source
+        .iter()
+        .map(|seg| seg.proof_step_range.1 - seg.proof_step_range.0)
+        .max()
+        .unwrap();
+    let need = split_proof_bytes(public, cap, cfg)? + digest_bytes;
+    for seg in source.iter_mut().rev() {
+        if rt.budget.available() >= need {
+            break;
+        }
+        for (chip, table) in &mut seg.tables {
+            if *chip == ChipKind::ProofRuleTable && table.resident_bytes() != 0 {
+                table.spill_to_ssd(&rt.ssd)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn prove(
     ir: &mut RelationalIrProgram,
     cfg: &FriConfig,
@@ -328,10 +380,18 @@ pub(super) fn prove(
 ) -> Result<Vec<AggregationTree>, StarkError> {
     let profile = std::env::var_os("ZKHOL_PROFILE").is_some();
     let digest_bytes = ir.digest_bytes();
+    let (public, source, evaluate) = ir.proving_inputs();
+    let _index = rt
+        .budget
+        .try_reserve(source.len() as u64 * 128, "rule segment index")?;
+    let mut segments =
+        layout::domains::<MAX_RULE_ROWS>(source, public.total_proof_steps, rt, |source| {
+            spill_rule_inputs(source, public, digest_bytes, cfg, rt)
+        })?;
     let statement = || {
         let start = std::time::Instant::now();
         let mut transcript = Transcript::new(PROGRAM_DOMAIN);
-        absorb_statement(&mut transcript, &ir.statement, cfg);
+        absorb_statement(&mut transcript, public, cfg);
         if profile {
             eprintln!(
                 "[zkHOL] Statement transcript {:.2} ms",
@@ -352,9 +412,9 @@ pub(super) fn prove(
         }
         let mut peak = 0;
         let mut retained = digest_bytes.checked_add(TRANSCRIPT_BYTES)?;
-        for (chip, table) in ir.segments.iter().flat_map(|seg| &seg.tables) {
+        for (chip, table) in segments.iter().flat_map(|seg| &seg.tables) {
             let n = cfg.trace_rows(table.num_rows());
-            let cost = Cost::new(*chip, n, cfg).ok()?;
+            let cost = table_cost(table, *chip, n, cfg).ok()?;
             peak = peak.max(cost.workspace);
             retained = retained.checked_add(cost.plan + cost.proof + table.reload_bytes())?;
         }
@@ -366,7 +426,7 @@ pub(super) fn prove(
             .ok()
     };
     let permit = overlap();
-    let mut commit = || commit_tables(&mut ir.segments, cfg, rt, digest_bytes);
+    let mut commit = || commit_tables(&mut segments, cfg, rt, digest_bytes);
     let (mut transcript, commitments) = if permit.is_some() {
         rayon::join(statement, commit)
     } else {
@@ -379,7 +439,7 @@ pub(super) fn prove(
         largest,
     } = commitments?;
     let mut domains = [0; ChipKind::ALL.len()];
-    for ((kind, table), entry) in ir.segments[0].tables.iter().zip(&entries) {
+    for ((kind, table), entry) in segments[0].tables.iter().zip(&entries) {
         if entry.is_some() {
             if domains[*kind as usize] != 0 {
                 return Err(invalid_layout());
@@ -387,8 +447,8 @@ pub(super) fn prove(
             domains[*kind as usize] = table.num_rows();
         }
     }
-    if domains != ir.statement.table_domains
-        || (ir.segments.len() == 2 && entries.last().is_none_or(Option::is_none))
+    if domains != public.table_domains
+        || (segments.len() == 2 && entries.last().is_none_or(Option::is_none))
     {
         return Err(invalid_layout());
     }
@@ -408,7 +468,7 @@ pub(super) fn prove(
         }
     }
     // Replay exactly the order used by the verifier, skipping inactive tables.
-    let tables = ir.segments.iter().flat_map(|seg| {
+    let tables = segments.iter().flat_map(|seg| {
         seg.tables
             .iter()
             .map(move |(chip, table)| (seg.segment_id, chip, cfg.trace_rows(table.num_rows())))
@@ -446,11 +506,9 @@ pub(super) fn prove(
     let beta = transcript.challenge_ext4();
     evict_for(&mut entries, &mut plans, rt, largest + digest_bytes, None);
     let _digests = rt.budget.try_reserve(digest_bytes, "DAG digests")?;
-    let digests = ir.compute_ast_digests(zeta);
-    let mut results: Vec<Vec<ChipStarkProof>> =
-        (0..ir.segments.len()).map(|_| Vec::new()).collect();
-    let mut tasks: Vec<_> = ir
-        .segments
+    let digests = evaluate(zeta);
+    let mut results: Vec<Vec<ChipStarkProof>> = (0..segments.len()).map(|_| Vec::new()).collect();
+    let mut tasks: Vec<_> = segments
         .iter_mut()
         .enumerate()
         .flat_map(|(idx, seg)| {
@@ -505,7 +563,9 @@ pub(super) fn prove(
             {
                 break;
             }
-            if table.is_spilled() {
+            if let Table::Single(table) = table
+                && table.is_spilled()
+            {
                 table.reload_from_ssd(&rt.ssd)?;
             }
             let p = plan(&mut plans, rt, n, cost, cfg)?;
@@ -542,7 +602,7 @@ pub(super) fn prove(
         }
         let count = batch.len();
         let work = |((_, kind, table, entry), (p, _permit, mode, stream_cols)): (
-            &mut Task<'_>,
+            &mut Task<'_, '_>,
             Admission,
         )| {
             let began = std::time::Instant::now();
@@ -557,7 +617,7 @@ pub(super) fn prove(
                 }
             });
             let cached = main.is_some();
-            let cols = table.all_col_slices().unwrap();
+            let input = table.input()?;
             let (cached_mask, _mask_permit) = entry.hiding.take().unzip();
             let oracle = cached_mask.or_else(|| {
                 entry
@@ -566,7 +626,7 @@ pub(super) fn prove(
             });
             let proof = prove_prepared(
                 *kind,
-                &cols,
+                &input,
                 &digests,
                 zeta,
                 alpha,
@@ -619,7 +679,7 @@ pub(super) fn prove(
         let proofs = if rayon::current_num_threads() > 1
             && pressure == MemoryPressure::Normal
             && rt.plan.active_cuda_device.is_some()
-            && let Some((_, kind, table, entry)) = tasks.first_mut()
+            && let Some((_, kind, Table::Single(table), entry)) = tasks.first_mut()
             && !table.is_spilled()
             && kind.num_aux_digests() != 0
             && table.num_rows() >= 2048
@@ -642,13 +702,15 @@ pub(super) fn prove(
         for ((idx, _, table, entry), proof) in current.iter_mut().zip(proofs) {
             results[*idx].push(proof?);
             entry.proof.mark_resident();
-            if !tasks.is_empty() && rt.budget.available() < tasks[0].3.cost.workspace {
+            if !tasks.is_empty()
+                && rt.budget.available() < tasks[0].3.cost.workspace
+                && let Table::Single(table) = table
+            {
                 table.spill_if_under_pressure(&rt.ssd)?;
             }
         }
     }
-    let leaves: Vec<_> = ir
-        .segments
+    let leaves: Vec<_> = segments
         .iter()
         .zip(results)
         .map(|(seg, chip_proofs)| {
@@ -665,7 +727,7 @@ pub(super) fn prove(
         })
         .collect();
     // Close the global lookup balance with the original challenges.
-    let sum = ir.statement.public_logup_sum(zeta, alpha, beta);
+    let sum = public.public_logup_sum(zeta, alpha, beta);
     if !(leaves.iter().map(AggregationTree::logup_sum).sum::<Ext4>() + sum).is_zero() {
         return Err(StarkError::VerificationFailed(
             "unbalanced program lookups".into(),

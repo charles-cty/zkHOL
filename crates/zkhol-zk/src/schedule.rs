@@ -1,8 +1,43 @@
 //! Plan the padded domains before sampling global challenges. After that
 //! barrier only cache residency and independent work batches may change.
 use crate::{FriConfig, StarkError, logup::BLOCK, recursion::MAX_RULE_ROWS};
-use zkhol_ir::ChipKind;
-use zkhol_store::{BudgetError, MemoryBudget};
+use std::sync::Arc;
+use zkhol_ir::{ChipKind, PublicStatement};
+use zkhol_store::{BudgetError, MemoryBudget, Reservation};
+
+fn rule_tile_bytes(rows: usize) -> u64 {
+    let rule = ChipKind::ProofRuleTable;
+    // Input read from disk and the local output. Vector headers and row
+    // scratch fit in the per-worker allowance in the table workspace.
+    (4 * (rule.num_cols() + rule.num_aux_cols()) * rows) as u64
+}
+
+fn extra_worker_bytes(rows: usize) -> u64 {
+    let slots = ChipKind::ProofRuleTable.num_logup_slots();
+    rule_tile_bytes(rows) + (slots * rows.min(BLOCK) * 112) as u64
+}
+
+/// One worker already fits in the admitted table workspace. Do not wait
+/// for optional memory held by other tasks in the same Rayon pool.
+pub(crate) fn rule_workers(
+    budget: &Arc<MemoryBudget>,
+    rows: usize,
+    windows: usize,
+) -> (usize, Option<Reservation>) {
+    let per_worker = extra_worker_bytes(rows);
+    let limit = rayon::current_num_threads().min(windows);
+    let mut extra = (limit - 1) as u64;
+    if extra > 0 {
+        extra = extra.min(budget.available() / per_worker);
+    }
+    while extra > 0 {
+        if let Ok(permit) = budget.try_reserve(extra * per_worker, "parallel rule tiles") {
+            return (1 + extra as usize, Some(permit));
+        }
+        extra /= 2;
+    }
+    (1, None)
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Cost {
@@ -17,6 +52,22 @@ pub(crate) struct Cost {
 }
 
 impl Cost {
+    pub fn minimum_workspace(&self) -> u64 {
+        self.workspace.min(self.aux_streamed).min(self.streamed)
+    }
+
+    pub fn split_rules(n: usize, segment: usize, cfg: &FriConfig) -> Result<Self, StarkError> {
+        let rule = ChipKind::ProofRuleTable;
+        let mut cost = Self::new(rule, n, cfg)?;
+        // The mandatory reservation covers one window. Additional windows
+        // hold optional permits only during the lookup scan.
+        let bytes = rule_tile_bytes(zkhol_store::ssd::BLOCK.min(segment).min(n));
+        cost.workspace += bytes;
+        cost.aux_streamed += bytes;
+        cost.streamed += bytes;
+        Ok(cost)
+    }
+
     pub fn new(chip: ChipKind, n: usize, cfg: &FriConfig) -> Result<Self, StarkError> {
         if !cfg.supported() || !n.is_power_of_two() || !(8..=1 << 25).contains(&n) {
             return Err(StarkError::VerificationFailed(
@@ -61,8 +112,8 @@ impl Cost {
         let active = n.min(workers * BLOCK as u64);
         let auxiliary = main + 4 * a * n + active * slots * 112;
         let workspace = late.max(auxiliary) + 65536 + workers.min(n) * 32768;
-        let tile = (n * 4).min(4096);
-        // Phase-1 zero-SSD column-streaming root: SoA sponge state (256*n)
+        let tile = (n * 4).min(zkhol_store::ssd::BLOCK as u64);
+        // Root-only column streaming: SoA sponge state (256*n)
         // plus bounded working column batch (up to 4 columns = 80*n).
         let root_only = n * 336 + 4 * mask_bytes + 65536;
         // Hybrid mode: keep main and quotient LDE in RAM, stream only the wide aux LDE.
@@ -99,8 +150,76 @@ impl Cost {
     }
 }
 
-/// Budget proof storage per logical domain and IR metadata per lowering segment.
-/// Smaller lowering tiles cannot reduce the logical proof workspace.
+/// Each table retains a proof. Only one table must fit at a time.
+#[derive(Default)]
+struct ProofMemory {
+    retained: u64,
+    workspace: u64,
+}
+
+impl ProofMemory {
+    fn rules(steps: usize, split_cap: Option<usize>, cfg: &FriConfig) -> Result<Self, StarkError> {
+        let mut proof = Self::default();
+        for start in (0..steps.max(1)).step_by(MAX_RULE_ROWS) {
+            let n = cfg.trace_rows((steps - start).clamp(8, MAX_RULE_ROWS).next_power_of_two());
+            proof.include(match split_cap {
+                Some(rows) => Cost::split_rules(n, rows, cfg)?,
+                None => Cost::new(ChipKind::ProofRuleTable, n, cfg)?,
+            });
+        }
+        Ok(proof)
+    }
+
+    fn include(&mut self, cost: Cost) {
+        self.retained += cost.proof + cost.plan;
+        self.workspace = self.workspace.max(cost.minimum_workspace());
+    }
+
+    fn bytes(&self) -> u64 {
+        self.retained + self.workspace
+    }
+}
+
+/// Recheck the bound with the actual global table heights after lowering.
+pub(crate) fn split_proof_bytes(
+    public: &PublicStatement,
+    cap: usize,
+    cfg: &FriConfig,
+) -> Result<u64, StarkError> {
+    let mut proof = ProofMemory::rules(public.total_proof_steps, Some(cap), cfg)?;
+    for chip in ChipKind::ALL {
+        let rows = public.table_domains[chip as usize];
+        if rows > 0 && chip != ChipKind::ProofRuleTable {
+            proof.include(Cost::new(chip, cfg.trace_rows(rows), cfg)?);
+        }
+    }
+    Ok(proof.bytes())
+}
+
+fn segment_bytes(steps: usize, rows: usize, cfg: &FriConfig) -> Result<u64, StarkError> {
+    let count = zkhol_ir::lower::proof_segment_count(steps, rows);
+    let split = count > 1 && (rows != MAX_RULE_ROWS || count > 2);
+    let proof = ProofMemory::rules(steps, split.then_some(rows), cfg)?;
+
+    // Lowering can finish before proof allocation. During proving a split
+    // trace can keep just the first input resident and read the rest from SSD.
+    let row_bytes = 4 * ChipKind::ProofRuleTable.num_cols() as u64;
+    let table_bytes = |len: usize| row_bytes * len.max(16).next_power_of_two() as u64;
+    let tail = steps % rows;
+    let source = (steps / rows) as u64 * table_bytes(rows)
+        + if tail != 0 || steps == 0 {
+            table_bytes(tail)
+        } else {
+            0
+        };
+    let lowering = source + steps as u64 * 96;
+    let resident = if split { table_bytes(rows) } else { source };
+    let metadata = count as u64 * 8192 + (2 << 20);
+    Ok(metadata + lowering.max(resident + proof.bytes()))
+}
+
+/// Try the requested cap, then smaller power-of-two caps. The logical
+/// domain stays fixed. The prover checks the actual global tables later.
 pub fn segment_rows(
     steps: usize,
     cap: usize,
@@ -113,24 +232,18 @@ pub fn segment_rows(
         ));
     }
     let available = budget.available();
-    let rows = steps.max(1).min(cap).min(MAX_RULE_ROWS);
-    let count = zkhol_ir::lower::proof_segment_count(steps, rows) as u64;
-    let mut workspace = 0;
-    let mut retained = count * 8192 + (2 << 20);
-    let width = ChipKind::ProofRuleTable.num_cols() as u64;
-    for start in (0..steps.max(1)).step_by(MAX_RULE_ROWS) {
-        let domain = (steps - start).clamp(8, MAX_RULE_ROWS).next_power_of_two();
-        let cost = Cost::new(ChipKind::ProofRuleTable, cfg.trace_rows(domain), cfg)?;
-        workspace = workspace.max(cost.workspace.min(cost.aux_streamed).min(cost.streamed));
-        retained += cost.plan + cost.proof + 4 * width * domain.max(16) as u64;
-    }
-    // Retain the source IR during the merge. A single table is used in place.
-    if count > 1 {
-        retained += 4 * width * count * rows.max(16).next_power_of_two() as u64;
-    }
-    let minimum = retained + workspace.max(steps as u64 * 96);
-    if minimum <= available / 5 * 4 {
-        return Ok(rows);
+    let mut rows = steps.max(1).min(cap).min(MAX_RULE_ROWS);
+    let mut minimum = u64::MAX;
+    loop {
+        let required = segment_bytes(steps, rows, cfg)?;
+        minimum = minimum.min(required);
+        if required.saturating_mul(5).div_ceil(4) <= available {
+            return Ok(rows);
+        }
+        if rows <= 16 {
+            break;
+        }
+        rows = 1 << (rows - 1).ilog2();
     }
     Err(BudgetError {
         phase: "segment planning (including safety margin)".into(),
@@ -143,6 +256,49 @@ pub fn segment_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn logup_parallelism_follows_available_memory() {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap()
+            .install(|| {
+                let slot = extra_worker_bytes(1024);
+                let budget = MemoryBudget::new(3 * slot, 0);
+                assert_eq!(rule_workers(&budget, 1024, 2).0, 2);
+                let busy = budget.try_reserve(slot, "other job").unwrap();
+                let (workers, permit) = rule_workers(&budget, 1024, 10);
+                assert_eq!(workers, 3);
+                assert_eq!(rule_workers(&budget, 1024, 10).0, 1);
+                drop((busy, permit));
+                assert_eq!(rule_workers(&budget, 1024, 10).0, 4);
+                assert_eq!(budget.stats().reserved_bytes, 0);
+            });
+    }
+
+    #[test]
+    fn planner_reduces_the_cap_before_rejecting_a_job() {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap()
+            .install(|| {
+                let steps = 16384;
+                for zero_knowledge in [false, true] {
+                    let cfg = FriConfig {
+                        zero_knowledge,
+                        ..FriConfig::default()
+                    };
+                    let bytes = segment_bytes(steps, 2048, &cfg).unwrap();
+                    let budget = MemoryBudget::new((5 * bytes).div_ceil(4), 0);
+                    assert_eq!(segment_rows(steps, steps, &cfg, &budget).unwrap(), 2048);
+                    assert_eq!(segment_rows(steps, 4096, &cfg, &budget).unwrap(), 2048);
+                    let _busy = budget.try_reserve(1, "other task").unwrap();
+                    assert!(segment_rows(steps, steps, &cfg, &budget).unwrap() < 2048);
+                }
+            });
+    }
+
     #[test]
     fn padding_and_budget() {
         let cfg = FriConfig::default();

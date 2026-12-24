@@ -6,6 +6,10 @@ use zkhol_ir::{ChipKind, RelationalIrProgram};
 use zkhol_zk::{FriConfig, StarkError, prove_zkhol_program, verify_zkhol_proof};
 
 fn chain(rt: &HeterogeneousRuntime, n: usize) -> RelationalIrProgram {
+    segmented_chain(rt, n, n)
+}
+
+fn segmented_chain(rt: &HeterogeneousRuntime, n: usize, cap: usize) -> RelationalIrProgram {
     let mut kernel = HolKernel::new();
     let x = kernel.terms.mk_fvar("x", kernel.types.ty_num);
     let mut t = kernel.rule_refl(x).unwrap();
@@ -16,7 +20,7 @@ fn chain(rt: &HeterogeneousRuntime, n: usize) -> RelationalIrProgram {
         &kernel,
         &[],
         &[("chain".to_owned(), t)],
-        n,
+        cap,
         rt.budget.clone(),
         Some(&rt.ssd),
     )
@@ -154,28 +158,20 @@ fn fresh_masks_bind_the_same_statement_after_spill() {
 
 #[test]
 fn logical_proof_is_independent_of_lowering_tiles() {
-    let rt = HeterogeneousRuntime::cpu_with_budget(64 << 20).unwrap();
-    let mut kernel = HolKernel::new();
-    let x = kernel.terms.mk_fvar("x", kernel.types.ty_num);
-    let mut t = kernel.rule_refl(x).unwrap();
-    for _ in 1..33 {
-        t = kernel.rule_trans(t, t).unwrap();
-    }
     let build = |cap| {
-        let mut ir = RelationalIrProgram::try_lower(
-            &kernel,
-            &[],
-            &[("chain".to_owned(), t)],
-            cap,
-            rt.budget.clone(),
-            Some(&rt.ssd),
-        )
-        .unwrap();
+        let rt = HeterogeneousRuntime::cpu_with_budget(64 << 20).unwrap();
+        let mut ir = segmented_chain(&rt, 33, cap);
         let count = ir.segments.len();
         if count > 1 {
             ir.segments[1].tables[0].1.spill_to_ssd(&rt.ssd).unwrap();
         }
+        let peak = rt.budget.peak_ram_bytes();
         let proof = prove_zkhol_program(&mut ir, FriConfig::default(), &rt).unwrap();
+        assert_eq!(rt.budget.peak_ram_bytes(), peak);
+        assert_eq!(rt.budget.stats().reserved_bytes, 0);
+        if count > 1 {
+            assert!(ir.segments[1].tables[0].1.is_spilled());
+        }
         assert_eq!(ir.segments.len(), count);
         assert!(ir.check_bus_conservation(Some(&rt.ssd)).unwrap());
         assert_eq!(proof.tree.num_leaves(), 1);
@@ -185,4 +181,24 @@ fn logical_proof_is_independent_of_lowering_tiles() {
     let expected = build(33);
     assert_eq!(build(1), expected);
     assert_eq!(build(11), expected);
+}
+
+#[test]
+fn discarded_padding_is_checked_in_memory_and_on_disk() {
+    let rt = HeterogeneousRuntime::cpu_with_budget(64 << 20).unwrap();
+    let mut ir = segmented_chain(&rt, 33, 11);
+    ir.segments[1].tables[0].1.col_slice_mut(4).unwrap()[11] = zkhol_field::BabyBear::ONE;
+    for spilled in [false, true] {
+        if spilled {
+            ir.segments[1].tables[0].1.spill_to_ssd(&rt.ssd).unwrap();
+        }
+        let result = prove_zkhol_program(&mut ir, FriConfig::default(), &rt);
+        assert!(matches!(
+            result,
+            Err(StarkError::VerificationFailed(msg)) if msg == "invalid logical table layout"
+        ));
+        assert_eq!(ir.segments[1].proof_step_range, (11, 22));
+        assert_eq!(ir.segments[1].tables[0].1.is_spilled(), spilled);
+        assert_eq!(rt.budget.stats().reserved_bytes, 0);
+    }
 }

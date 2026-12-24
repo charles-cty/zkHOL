@@ -2,7 +2,7 @@ use crate::fri::FriConfig;
 #[cfg(feature = "prover")]
 mod cpu;
 #[cfg(feature = "prover")]
-mod layout;
+pub(crate) mod layout;
 use crate::stark::{ChipStarkProof, StarkError, verify_chip_stark};
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "prover")]
@@ -172,7 +172,7 @@ pub fn prove_zkhol_program(
             "invalid public theory or CV program".into(),
         ));
     }
-    let leaves = layout::prove(ir, &fri_cfg, rt)?;
+    let leaves = cpu::prove(ir, &fri_cfg, rt)?;
     let tree = fold_aggregation_tree(leaves)?;
     let root_digest = tree.digest();
 
