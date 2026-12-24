@@ -4,8 +4,8 @@ use crate::tables::{
 };
 use zkhol_field::AirField;
 
-pub(super) fn links<E: AirField>(k: K, r: &[E], emit: &mut Emit<E>) {
-    let c = E::from_u32;
+pub(super) fn links<E: zkhol_field::packed::LookupValue>(k: K, r: &[E], emit: &mut Emit<E>) {
+    let c = E::constant;
     let (z, one, a) = (c(0), c(1), r[0]);
     match k {
         K::TypeTable => {

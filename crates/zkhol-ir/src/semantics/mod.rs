@@ -82,7 +82,7 @@ enum Flow {
     Once,
 }
 type Emit<'a, E> = dyn FnMut(B, E, &[E], Flow) + 'a;
-fn links<E: AirField>(k: K, r: &[E], emit: &mut Emit<E>) {
+fn links<E: zkhol_field::packed::LookupValue>(k: K, r: &[E], emit: &mut Emit<E>) {
     if k == K::Rom {
         emit(B::PublicRom, r[0], &r[rom::TAG..rom::MULT], Flow::Read);
         emit(
@@ -139,40 +139,45 @@ pub(crate) fn append<E: AirField>(
     });
 }
 
-// Count exact tuples, not compressed field denominators. ROM keys are zero-padded.
+// All planned tuples fit in a ROM row or a ten-field type shape. Keep
+// every field, including internal zeros, and pad short keys on the right.
 #[cfg(feature = "lowering")]
-fn key(bus: B, values: &[Ext4]) -> (B, Vec<u32>) {
-    let mut v: Vec<_> = values.iter().map(|x| x.0[0].as_u32()).collect();
-    while v.last() == Some(&0) {
-        v.pop();
-    }
-    (bus, v)
+type Key = (B, [F; 10]);
+
+#[cfg(feature = "lowering")]
+fn key(bus: B, values: &[F]) -> Key {
+    let mut fields = [F::ZERO; 10];
+    fields[..values.len()].copy_from_slice(values);
+    (bus, fields)
 }
 
 #[cfg(feature = "lowering")]
-pub(crate) type Reads = HashMap<(B, Vec<u32>), u32>;
+pub(crate) type Reads = HashMap<Key, u32>;
 
 #[cfg(feature = "lowering")]
 pub(crate) fn count(segment: &IrSegment, reads: &mut Reads) {
     for (k, t) in &segment.tables {
-        if slot_count(*k) == 0 {
+        // Term rows only supply Variable and TermSymbol lookups.
+        if *k == K::TermTable || slot_count(*k) == 0 {
             continue;
         }
         let columns = t.all_col_slices().unwrap();
-        let mut r = vec![Ext4::ZERO; columns.len()];
+        let mut r = vec![F::ZERO; columns.len()];
         for i in 0..t.num_rows() {
             if columns[0][i].is_zero() {
                 break;
             }
-            // Only term and type instantiations emit semantic reads on this chip.
+            // Only type instantiation and free-variable term substitution
+            // can enable the semantic read gates on this chip.
             if *k == K::SubstTable
-                && columns[crate::subst_cols::K_TSUB][i].is_zero()
+                && (columns[crate::subst_cols::K_TSUB][i].is_zero()
+                    || columns[crate::subst_cols::SRC_FVAR][i].is_zero())
                 && columns[crate::subst_cols::K_TINST][i].is_zero()
             {
                 continue;
             }
             for (value, col) in r.iter_mut().zip(&columns) {
-                *value = Ext4::from_base(col[i]);
+                *value = col[i];
             }
             links(*k, &r, &mut |bus, g, v, flow| {
                 if matches!(flow, Flow::Read)
@@ -218,15 +223,15 @@ pub(crate) fn plan(first: &mut IrSegment, mut reads: Reads) {
         ) {
             continue;
         }
-        let mut r = vec![Ext4::ZERO; t.num_cols()];
+        let mut r = vec![F::ZERO; t.num_cols()];
         for i in 0..t.num_rows() {
             if t.col_slice(0).unwrap()[i].is_zero() {
                 break;
             }
             for (j, value) in r.iter_mut().enumerate() {
-                *value = Ext4::from_base(t.col_slice(j).unwrap()[i]);
+                *value = t.col_slice(j).unwrap()[i];
             }
-            let mut put = |bus, g: Ext4, v: &[Ext4], flow| {
+            let mut put = |bus, g: F, v: &[F], flow| {
                 if let Flow::Write(col) = flow
                     && !g.is_zero()
                     && let Some(m) = reads.remove(&key(bus, v))
@@ -267,4 +272,32 @@ pub(crate) fn plan(first: &mut IrSegment, mut reads: Reads) {
             }
         }
     }
+}
+
+#[cfg(all(test, feature = "lowering"))]
+#[test]
+fn base_field_lookup_planning_matches_extension_expressions() {
+    for k in K::ALL {
+        let row: Vec<_> = (0..k.num_cols())
+            .map(|i| F::new(3 * i as u32 + 1))
+            .collect();
+        let ext: Vec<_> = row.iter().copied().map(Ext4::from_base).collect();
+        let mut expected = Vec::new();
+        links(k, &ext, &mut |bus, g, v, _| {
+            expected.push((bus, g, v.to_vec()));
+        });
+        let mut expected = expected.into_iter();
+        links(k, &row, &mut |bus, g, v, _| {
+            let (tag, gate, fields) = expected.next().unwrap();
+            assert_eq!(bus, tag);
+            assert_eq!(Ext4::from_base(g), gate);
+            assert_eq!(
+                v.iter().copied().map(Ext4::from_base).collect::<Vec<_>>(),
+                fields
+            );
+        });
+        assert!(expected.next().is_none());
+    }
+    assert_eq!(key(B::Rom, &[F::ONE]), key(B::Rom, &[F::ONE, F::ZERO]));
+    assert_ne!(key(B::Rom, &[F::ONE]), key(B::Rom, &[F::ZERO, F::ONE]));
 }

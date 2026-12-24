@@ -17,8 +17,31 @@ pub const TAG_HYP_CONS: u32 = 9;
 /// Eliminates all dependence on internal prover-assigned integer symbol IDs!
 #[inline]
 pub fn symbol_fingerprint(name: &str) -> (BabyBear, BabyBear) {
-    let d = poseidon2_hash_bytes(name.as_bytes());
-    (d[0], d[1])
+    fn compute(name: &str) -> (BabyBear, BabyBear) {
+        let d = poseidon2_hash_bytes(name.as_bytes());
+        (d[0], d[1])
+    }
+    // Type constructors, sorts and constant instances repeat across ASTs.
+    // Only the exact UTF-8 name determines this value. Never cache a digest
+    // that depends on the challenge, a type ID or the current theory.
+    thread_local! {
+        static NAMES: std::cell::RefCell<hashbrown::HashMap<Box<str>, (BabyBear, BabyBear)>> =
+            std::cell::RefCell::new(hashbrown::HashMap::new());
+    }
+    if name.len() > 64 {
+        return compute(name);
+    }
+    NAMES.with_borrow_mut(|names| {
+        if let Some(&pair) = names.get(name) {
+            return pair;
+        }
+        let pair = compute(name);
+        if names.len() == 512 {
+            names.clear();
+        }
+        names.insert(name.into(), pair);
+        pair
+    })
 }
 
 /// Canonicalize a sort into a deterministic string key for symbol fingerprinting.
@@ -312,5 +335,17 @@ impl PublicHypSetAst {
             acc = hash_hyp_cons_fields(h.hash(zeta), acc, zeta);
         }
         acc
+    }
+}
+
+#[test]
+fn symbol_cache_preserves_exact_utf8_names_across_eviction() {
+    for i in 0..1100 {
+        let unique = format!("variable{i}");
+        let long = "x".repeat(65);
+        for name in [unique.as_str(), "type", "α", "a", "", long.as_str()] {
+            let d = poseidon2_hash_bytes(name.as_bytes());
+            assert_eq!(symbol_fingerprint(name), (d[0], d[1]));
+        }
     }
 }

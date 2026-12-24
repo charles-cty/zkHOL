@@ -34,6 +34,24 @@ impl AirField for Ext4 {
     }
 }
 
+/// Lookup expressions need only base constants. The planner evaluates
+/// them directly on a trace row. AIR can use extension or packed values.
+pub trait LookupValue: Copy + Add<Output = Self> + Sub<Output = Self> + Mul<Output = Self> {
+    fn constant(x: u32) -> Self;
+}
+
+impl<E: AirField> LookupValue for E {
+    fn constant(x: u32) -> Self {
+        E::from_u32(x)
+    }
+}
+
+impl LookupValue for BabyBear {
+    fn constant(x: u32) -> Self {
+        Self::new(x)
+    }
+}
+
 /// One canonical scalar lane or one Montgomery SIMD register. Implementations
 /// process the first `WIDTH` elements of slices, with `WIDTH` in 1..=16.
 pub trait PackedBabyBear:

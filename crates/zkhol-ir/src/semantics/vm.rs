@@ -243,8 +243,8 @@ pub(super) fn fill(call: &Call, trace: &ComputeTrace) -> Vec<Gate> {
 
 // For each nontrivial natural equation a*b+c=d check the low and high
 // base-2^15 digits separately. The high-high product must vanish.
-fn equations<E: AirField>(r: &[E], mut push: impl FnMut(E, [E; 4])) {
-    let (one, z) = (E::from_u32(1), E::from_u32(0));
+fn equations<E: zkhol_field::packed::LookupValue>(r: &[E], mut push: impl FnMut(E, [E; 4])) {
+    let (one, z) = (E::constant(1), E::constant(0));
     let (x, y, d, a, b) = (r[c::ARG0], r[c::ARG1], r[c::OUT], r[c::AUX0], r[c::AUX1]);
     push(r[c::IS_ADD], [x, one, y, d]);
     push(r[c::IS_MUL], [x, y, z, d]);
@@ -260,19 +260,13 @@ fn equations<E: AirField>(r: &[E], mut push: impl FnMut(E, [E; 4])) {
 #[cfg(feature = "lowering")]
 pub(super) fn naturals(r: &[F]) -> Vec<[F; n::WIDTH]> {
     let mut rows = Vec::new();
-    // Use scalar extension arithmetic to share the exact lookup expressions.
-    let ext: Vec<_> = r
-        .iter()
-        .copied()
-        .map(zkhol_field::Ext4::from_base)
-        .collect();
-    equations(&ext, |gate, args| {
+    equations(r, |gate, args| {
         if gate.is_zero() {
             return;
         }
         let mut row = [F::ZERO; n::WIDTH];
         row[0] = F::ONE;
-        let vals = args.map(|v| v.0[0].as_u32());
+        let vals = args.map(F::as_u32);
         for (i, v) in vals.into_iter().enumerate() {
             row[n::A + i] = F::new(v);
             for (j, shift) in [0, 8, 15, 23].into_iter().enumerate() {
@@ -289,7 +283,7 @@ pub(super) fn naturals(r: &[F]) -> Vec<[F; n::WIDTH]> {
     rows
 }
 
-pub(super) fn links<E: AirField>(k: K, r: &[E], emit: &mut Emit<E>) {
+pub(super) fn links<E: zkhol_field::packed::LookupValue>(k: K, r: &[E], emit: &mut Emit<E>) {
     let a = r[0];
     match k {
         K::ComputeTable => {
